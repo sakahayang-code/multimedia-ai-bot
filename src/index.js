@@ -2449,7 +2449,7 @@ small{color:#94a3b8}
 <body>
 
 <!-- VIEW: LOGIN CARD -->
-<div id="loginView" style="display:none;padding:12px">
+<div id="loginView" style="display:block;padding:12px">
   <div class="login-box">
     <div style="text-align:center;margin-bottom:22px">
       <div style="display:inline-flex;align-items:center;justify-content:center;width:60px;height:60px;background:#1e293b;border:2px solid #3b82f6;border-radius:16px;font-size:30px;margin-bottom:12px;box-shadow:0 8px 20px rgba(37,99,235,0.25)">🤖</div>
@@ -2772,7 +2772,7 @@ function renderOtherWebsites(list) {
       '<td>' + (i + 1) + '</td>' +
       '<td><strong>' + esc(w.name) + '</strong></td>' +
       '<td><a href="' + esc(w.url) + '" target="_blank" style="color:#60a5fa;text-decoration:none;word-break:break-all">' + esc(w.url) + '</a></td>' +
-      '<td style="text-align:center"><button onclick="deleteOtherWeb(\'' + esc(w.id) + '\')" style="background:#ef4444;width:auto;margin:0;padding:5px 12px;font-size:12px;border-radius:6px">Hapus</button></td>' +
+      '<td style="text-align:center"><button data-id="' + esc(w.id) + '" onclick="deleteOtherWeb(this.dataset.id)" style="background:#ef4444;width:auto;margin:0;padding:5px 12px;font-size:12px;border-radius:6px">Hapus</button></td>' +
       '</tr>';
   }).join("");
 }
@@ -2972,7 +2972,7 @@ async function broadcast() {
   }
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+function startApp() {
   const p = document.getElementById("loginPassword");
   if (p) {
     p.addEventListener("keydown", (e) => {
@@ -2980,7 +2980,13 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
   init();
-});
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", startApp);
+} else {
+  startApp();
+}
 </script>
 </body>
 </html>`;
