@@ -28,6 +28,32 @@ function adminAuthorized(request, env) {
   } catch { return false; }
 }
 
+async function getDailyLimit(env) {
+  try {
+    if (env.DB) {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key='daily_limit'").first();
+      if (row?.value && !isNaN(Number(row.value))) {
+        return Math.max(1, Number(row.value));
+      }
+    }
+  } catch (e) {
+    console.error("Gagal membaca daily_limit dari settings:", e);
+  }
+  return Math.max(1, Number(env.DAILY_FREE_LIMIT || 30));
+}
+
+async function hasCustomDailyLimit(env) {
+  try {
+    if (env.DB) {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key='daily_limit'").first();
+      return Boolean(row?.value && !isNaN(Number(row.value)));
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 async function ensureUser(env, from) {
   await env.DB.prepare(`
     INSERT INTO users(telegram_id, username, first_name)
@@ -59,7 +85,7 @@ async function allowed(env, id, admin) {
   const user = await env.DB.prepare("SELECT is_blocked FROM users WHERE telegram_id=?")
     .bind(String(id)).first();
   if (user?.is_blocked) return false;
-  const limit = Math.max(1, Number(env.DAILY_FREE_LIMIT || 30));
+  const limit = await getDailyLimit(env);
   const row = await env.DB.prepare(
     "SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?"
   ).bind(String(id), today()).first();
@@ -132,7 +158,7 @@ async function handleMessage(env, message) {
   const admin = isAdmin(env, userId);
   const text = (message.text || "").trim();
 
-  // Mode interaktif khusus Admin (misalnya menunggu input API Key baru)
+  // Mode interaktif khusus Admin (misalnya menunggu input API Key atau Kuota baru)
   if (admin) {
     const adminStateRow = await env.DB.prepare("SELECT value FROM settings WHERE key=?")
       .bind(`admin_state_${userId}`).first();
@@ -141,18 +167,39 @@ async function handleMessage(env, message) {
     if (text === "/cancel") {
       if (adminState) {
         await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
-        await sendText(env, chatId, "Penggantian API Key telah dibatalkan.");
+        await sendText(env, chatId, "Operasi admin telah dibatalkan.");
         return;
       }
     }
 
     if (adminState === "awaiting_gemini_key") {
       if (text.startsWith("/")) {
-        // Jika memasukkan command lain, batalkan state dan lanjutkan pemrosesan command tersebut
         await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
       } else {
         await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
         await handleSaveApiKey(env, chatId, text);
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_daily_limit") {
+      if (text.startsWith("/")) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      } else {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        const num = parseInt(text, 10);
+        if (isNaN(num) || num < 1 || num > 100000) {
+          await sendText(env, chatId, "❌ Masukkan angka kuota yang valid (antara 1 sampai 100000). Contoh: 50\nKetik /setkuota lagi untuk mengulang.");
+          return;
+        }
+        await env.DB.prepare(`
+          INSERT INTO settings(key, value) VALUES('daily_limit', ?)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        `).bind(String(num)).run();
+        await sendText(env, chatId,
+          `✅ Kuota harian pengguna non-admin berhasil diatur ke ${num} pesan/hari!\n\n` +
+          `Semua pengguna selain admin kini dibatasi maksimal ${num} pesan per hari. Anda dapat mengeceknya dengan /getkuota atau mengembalikannya ke default dengan /resetkuota.`
+        );
         return;
       }
     }
@@ -161,33 +208,139 @@ async function handleMessage(env, message) {
   if (text.startsWith("/start")) {
     let msg = `Halo ${message.from.first_name || ""}! Saya ${env.APP_NAME || "Multimedia AI Bot"}.\n\n` +
       "Saya bisa membantu chat AI, coding, analisis gambar, PDF, dan audio.\n\n" +
-      "Perintah:\n/chat - mulai bertanya\n/reset - reset konteks percakapan\n/forget - hapus memori jangka panjang\n/usage - cek kuota\n/help - panduan";
+      "Perintah:\n/chat - mulai bertanya\n/reset - reset konteks percakapan\n/forget - hapus memori jangka panjang\n/usage - cek kuota penggunaan\n/help - panduan";
     if (admin) {
       msg += "\n\nPerintah Admin:\n" +
+        "/setkuota - Atur batas kuota pengguna harian\n" +
+        "/getkuota - Cek statistik & kuota pengguna\n" +
+        "/resetkuota - Reset kuota ke default Cloudflare\n" +
         "/setkey - Ganti API Key Gemini bot\n" +
         "/getkey - Cek API Key yang aktif\n" +
         "/resetkey - Reset ke API Key default Cloudflare\n" +
-        "/admin - Dashboard web admin";
+        "/admin - Dashboard web & info admin";
     }
     await sendText(env, chatId, msg);
     return;
   }
 
   if (text.startsWith("/help")) {
-    let msg = "Kirim teks, foto, file PDF, atau pesan suara. Untuk coding, tempel kode dan jelaskan masalahnya.\n/reset menghapus riwayat percakapan pendek.\n/forget menghapus memori jangka panjang.";
+    let msg = "Kirim teks, foto, file PDF, atau pesan suara. Untuk coding, tempel kode dan jelaskan masalahnya.\n/reset menghapus riwayat percakapan pendek.\n/forget menghapus memori jangka panjang.\n/usage cek kuota harian Anda.";
     if (admin) {
-      msg += "\n\nPerintah Khusus Admin:\n" +
-        "• /setkey <KEY> : Ganti API Key Gemini langsung\n" +
-        "• /setkey : Masuk mode interaktif untuk input API Key\n" +
+      msg += "\n\nPerintah Khusus Administrator:\n" +
+        "• /setkuota <JUMLAH> : Atur batas kuota harian pengguna (contoh: /setkuota 50)\n" +
+        "• /getkuota : Cek batas kuota pengguna & statistik pemakaian\n" +
+        "• /resetkuota : Kembalikan batas kuota ke default Cloudflare\n" +
+        "• /resetuser <ID> : Reset pemakaian hari ini untuk ID user tertentu\n" +
+        "• /setkey <KEY> : Ganti API Key Gemini bot langsung atau interaktif\n" +
         "• /getkey : Cek status & sumber API Key yang aktif\n" +
         "• /resetkey : Hapus API Key kustom & kembali ke default Cloudflare\n" +
-        "• /cancel : Batalkan proses penggantian API Key\n" +
-        "• /admin : Dashboard web admin";
+        "• /admin atau /dashboard : Tautan dashboard web admin\n" +
+        "• /cancel : Batalkan input interaktif";
     }
     await sendText(env, chatId, msg);
     return;
   }
 
+  // Pengaturan Kuota oleh Admin
+  if (text.startsWith("/setkuota") || text.startsWith("/setlimit")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length > 1) {
+      const num = parseInt(parts[1], 10);
+      if (isNaN(num) || num < 1 || num > 100000) {
+        await sendText(env, chatId, "❌ Format salah. Masukkan angka antara 1 sampai 100000.\nContoh: /setkuota 50");
+        return;
+      }
+      await env.DB.prepare(`
+        INSERT INTO settings(key, value) VALUES('daily_limit', ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+      `).bind(String(num)).run();
+      await sendText(env, chatId,
+        `✅ Kuota harian pengguna non-admin berhasil diatur ke ${num} pesan/hari!\n\n` +
+        `Semua pengguna selain admin kini memiliki batas ${num} pesan per hari.`
+      );
+      return;
+    }
+
+    // Mode interaktif
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_daily_limit')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_daily_limit'
+    `).bind(`admin_state_${userId}`).run();
+
+    const currentLimit = await getDailyLimit(env);
+    const isCustom = await hasCustomDailyLimit(env);
+
+    await sendText(env, chatId,
+      `📊 Pengaturan Kuota Harian Pengguna Non-Admin\n\n` +
+      `• Kuota aktif: ${currentLimit} pesan/hari\n` +
+      `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Variable)"}\n\n` +
+      `Silakan kirimkan jumlah kuota baru (contoh: 50 atau 100).\n\n` +
+      `Tips:\n` +
+      `• Ketik /cancel untuk membatalkan.\n` +
+      `• Ketik /resetkuota untuk kembali ke default (${env.DAILY_FREE_LIMIT || 30} pesan/hari).\n` +
+      `• Atau gunakan langsung: /setkuota <jumlah>`
+    );
+    return;
+  }
+
+  if (text.startsWith("/getkuota") || text.startsWith("/getlimit")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const currentLimit = await getDailyLimit(env);
+    const isCustom = await hasCustomDailyLimit(env);
+    const totalUsers = await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first();
+    const activeToday = await env.DB.prepare("SELECT COUNT(*) AS n FROM usage_daily WHERE usage_date=? AND message_count>0").bind(today()).first();
+    const messagesToday = await env.DB.prepare("SELECT COALESCE(SUM(message_count),0) AS n FROM usage_daily WHERE usage_date=?").bind(today()).first();
+
+    await sendText(env, chatId,
+      `📊 Informasi Kuota & Statistik Pengguna\n\n` +
+      `• Batas kuota pengguna reguler: ${currentLimit} pesan/hari\n` +
+      `• Sumber pengaturan: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Variable)"}\n` +
+      `• Pengguna aktif hari ini: ${activeToday?.n || 0} pengguna\n` +
+      `• Total pesan hari ini: ${messagesToday?.n || 0} pesan\n` +
+      `• Total pengguna terdaftar: ${totalUsers?.n || 0} pengguna\n\n` +
+      `Gunakan /setkuota <jumlah> untuk mengubah kuota, atau /resetkuota untuk kembali ke default.`
+    );
+    return;
+  }
+
+  if (text.startsWith("/resetkuota") || text.startsWith("/resetlimit")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    await env.DB.prepare("DELETE FROM settings WHERE key='daily_limit'").run();
+    await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+    const defaultLimit = Math.max(1, Number(env.DAILY_FREE_LIMIT || 30));
+    await sendText(env, chatId,
+      `✅ Kuota harian pengguna non-admin berhasil direset kembali ke default Cloudflare (${defaultLimit} pesan/hari).`
+    );
+    return;
+  }
+
+  if (text.startsWith("/resetuser")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length < 2) {
+      await sendText(env, chatId, "Gunakan format: /resetuser <ID_TELEGRAM_PENGGUNA>\nContoh: /resetuser 123456789");
+      return;
+    }
+    const targetId = parts[1].trim();
+    await env.DB.prepare("DELETE FROM usage_daily WHERE telegram_id=? AND usage_date=?").bind(targetId, today()).run();
+    await sendText(env, chatId, `✅ Kuota hari ini untuk pengguna ID ${targetId} telah berhasil direset.`);
+    return;
+  }
+
+  // Pengaturan API Key oleh Admin
   if (text.startsWith("/setkey") || text.startsWith("/apikey")) {
     if (!admin) {
       await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}\nTambahkan ID ini ke ADMIN_TELEGRAM_IDS pada environment variable Cloudflare.`);
@@ -264,11 +417,29 @@ async function handleMessage(env, message) {
     await sendText(env, chatId, "Memori jangka panjang akun ini telah dikosongkan.");
     return;
   }
-  if (text.startsWith("/usage")) {
+  if (text.startsWith("/usage") || text.startsWith("/kuota")) {
     const row = await env.DB.prepare("SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?")
       .bind(userId, today()).first();
-    const limit = Number(env.DAILY_FREE_LIMIT || 30);
-    await sendText(env, chatId, admin ? "Akun admin: kuota harian tidak dibatasi." : `Penggunaan hari ini: ${row?.message_count || 0}/${limit} pesan.`);
+    const limit = await getDailyLimit(env);
+    const count = Number(row?.message_count || 0);
+    const remaining = Math.max(0, limit - count);
+
+    if (admin) {
+      const isCustom = await hasCustomDailyLimit(env);
+      await sendText(env, chatId,
+        `📊 Status Penggunaan & Kuota (Akun Administrator)\n\n` +
+        `• Akun Anda: Tidak terbatas (Unlimited)\n` +
+        `• Kuota pengguna reguler: ${limit} pesan/hari (${isCustom ? "Kustom D1" : "Default Cloudflare"})\n\n` +
+        `Gunakan /setkuota <jumlah> untuk mengubah batas kuota pengguna, atau /getkuota untuk melihat statistik lengkap.`
+      );
+    } else {
+      await sendText(env, chatId,
+        `📊 Kuota Penggunaan Anda Hari Ini:\n\n` +
+        `• Terpakai: ${count}/${limit} pesan\n` +
+        `• Sisa kuota: ${remaining} pesan\n` +
+        `• Reset kuota: Setiap hari pukul 00:00 UTC`
+      );
+    }
     return;
   }
   if (text.startsWith("/myid") || text.startsWith("/id")) {
@@ -288,11 +459,15 @@ async function handleMessage(env, message) {
       await sendText(env, chatId,
         "👑 Menu Administrator Aktif\n\n" +
         `🌐 Tautan Dashboard Web Admin:\n${dashboardUrl}\n\n` +
-        "Perintah Bot:\n" +
+        "Perintah Pengaturan Bot:\n" +
+        "• /setkuota <JUMLAH> : Atur kuota pengguna non-admin\n" +
+        "• /getkuota : Cek batas kuota & statistik pemakaian\n" +
+        "• /resetkuota : Kembalikan batas kuota ke default\n" +
+        "• /resetuser <ID> : Reset pemakaian user tertentu hari ini\n" +
         "• /setkey [KEY] : Ganti API Key Gemini\n" +
         "• /getkey : Cek API Key yang aktif\n" +
-        "• /resetkey : Hapus key kustom (kembali ke default Cloudflare)\n" +
-        "• /usage : Cek kuota penggunaan bot\n" +
+        "• /resetkey : Hapus key kustom (kembali ke default)\n" +
+        "• /usage : Cek penggunaan & kuota\n" +
         "• /dashboard : Tampilkan tautan dashboard web"
       );
     } else {
@@ -316,7 +491,8 @@ async function handleMessage(env, message) {
     return;
   }
   if (!await allowed(env, userId, admin)) {
-    await sendText(env, chatId, user.is_blocked ? "Akses Anda dibatasi administrator." : `Kuota harian ${env.DAILY_FREE_LIMIT || 30} pesan telah habis. Coba lagi besok.`);
+    const limit = await getDailyLimit(env);
+    await sendText(env, chatId, user.is_blocked ? "Akses Anda dibatasi administrator." : `Kuota harian Anda (${limit} pesan) telah habis. Coba lagi besok setelah reset harian.`);
     return;
   }
 
@@ -359,18 +535,18 @@ async function handleMessage(env, message) {
       } catch (e) { console.error("Memory update failed", e); }
     }
   } catch (error) {
-  console.error("Message processing error:", JSON.stringify({
-    name: error?.name,
-    message: error?.message,
-    stack: error?.stack
-  }));
+    console.error("Message processing error:", JSON.stringify({
+      name: error?.name,
+      message: error?.message,
+      stack: error?.stack
+    }));
 
-  await sendText(
-    env,
-    chatId,
-    "Terjadi kendala saat memproses pesan. Silakan coba lagi nanti."
-  );
-}
+    await sendText(
+      env,
+      chatId,
+      "Terjadi kendala saat memproses pesan. Silakan coba lagi nanti."
+    );
+  }
 }
 
 const ADMIN_HTML = `<!doctype html>
@@ -389,6 +565,12 @@ small{color:#a8b5ca}@media(max-width:600px){main{padding:14px}.tablewrap{overflo
 <div class="grid"><div class="card"><small>Total pengguna</small><div class="num" id="users">—</div></div>
 <div class="card"><small>Pesan hari ini</small><div class="num" id="messages">—</div></div>
 <div class="card"><small>Pengguna aktif hari ini</small><div class="num" id="active">—</div></div></div>
+<div class="panel"><h3>Pengaturan Kuota Pengguna Non-Admin</h3>
+<p class="muted">Batas kuota harian saat ini: <strong id="activeQuota" style="color:#60a5fa">—</strong> pesan/hari (<span id="quotaSource">—</span>)</p>
+<input id="newQuota" type="number" placeholder="Masukkan batas kuota baru (contoh: 50)" />
+<button onclick="saveQuota()">Simpan Batas Kuota</button>
+<button onclick="resetQuota()" style="background:#475569;margin-top:6px">Reset ke Default Cloudflare</button>
+<p id="quotaMsg" class="muted"></p></div>
 <div class="panel"><h3>Pengaturan API Key Gemini</h3>
 <p class="muted">Key aktif: <strong id="activeKey" style="color:#60a5fa">—</strong> (<span id="keySource">—</span>) &bull; Model: <span id="activeModel">—</span></p>
 <input id="newKey" placeholder="Tempel API Key baru (AIzaSy...) atau kosongkan untuk reset" />
@@ -402,7 +584,11 @@ const auth="Basic "+btoa("admin:"+prompt("Masukkan password admin Cloudflare"));
 async function api(path,opts={}){const r=await fetch(path,{...opts,headers:{Authorization:auth,"Content-Type":"application/json",...(opts.headers||{})}});if(!r.ok){const err=await r.json().catch(()=>({}));throw new Error(err.error||"Akses gagal: "+r.status);}return r.json()}
 async function load(){try{const d=await api("/admin/api/stats");users.textContent=d.users;messages.textContent=d.messages;active.textContent=d.active;
 const u=await api("/admin/api/users");list.innerHTML=u.users.map(x=>'<tr><td>'+x.telegram_id+'</td><td>'+esc(x.first_name)+'</td><td>@'+esc(x.username)+'</td><td>'+(x.is_blocked?'Diblokir':'Aktif')+'</td></tr>').join("");
-await loadKey();}catch(e){status.textContent=e.message}}
+await loadKey();
+await loadQuota();}catch(e){status.textContent=e.message}}
+async function loadQuota(){try{const q=await api("/admin/api/quota");activeQuota.textContent=q.limit;quotaSource.textContent=q.isCustom?"Kustom (D1)":"Default (Cloudflare)";}catch(e){}}
+async function saveQuota(){const v=document.getElementById("newQuota").value.trim();if(!v){quotaMsg.textContent="Masukkan angka kuota terlebih dahulu.";return;}quotaMsg.textContent="Menyimpan...";try{await api("/admin/api/quota",{method:"POST",body:JSON.stringify({limit:v})});quotaMsg.textContent="Batas kuota berhasil diubah!";document.getElementById("newQuota").value="";await loadQuota();}catch(e){quotaMsg.textContent=e.message;}}
+async function resetQuota(){if(!confirm("Reset kuota ke default Cloudflare?"))return;quotaMsg.textContent="Mereset...";try{await api("/admin/api/quota",{method:"POST",body:JSON.stringify({reset:true})});quotaMsg.textContent="Berhasil direset ke default Cloudflare!";await loadQuota();}catch(e){quotaMsg.textContent=e.message;}}
 async function loadKey(){try{const k=await api("/admin/api/key");activeKey.textContent=k.key;keySource.textContent=k.isCustom?"Kustom (D1)":"Default (Cloudflare)";activeModel.textContent=k.model;}catch(e){}}
 async function saveKey(){const v=document.getElementById("newKey").value.trim();if(!v){keyMsg.textContent="Masukkan API Key terlebih dahulu.";return;}keyMsg.textContent="Memverifikasi & menyimpan...";try{const r=await api("/admin/api/key",{method:"POST",body:JSON.stringify({key:v})});keyMsg.textContent="Berhasil diperbarui!";document.getElementById("newKey").value="";await loadKey();}catch(e){keyMsg.textContent=e.message;}}
 async function resetKey(){if(!confirm("Reset API Key ke default Cloudflare?"))return;keyMsg.textContent="Mereset...";try{await api("/admin/api/key",{method:"POST",body:JSON.stringify({key:""})});keyMsg.textContent="Berhasil direset ke default Cloudflare!";await loadKey();}catch(e){keyMsg.textContent=e.message;}}
@@ -423,6 +609,26 @@ async function adminApi(request, env, pathname) {
   if (pathname === "/admin/api/users" && request.method === "GET") {
     const { results } = await env.DB.prepare("SELECT telegram_id, username, first_name, is_blocked FROM users ORDER BY last_seen DESC LIMIT 100").all();
     return json({ users: results });
+  }
+  if (pathname === "/admin/api/quota" && request.method === "GET") {
+    const limit = await getDailyLimit(env);
+    const isCustom = await hasCustomDailyLimit(env);
+    return json({ limit, isCustom, defaultLimit: Number(env.DAILY_FREE_LIMIT || 30) });
+  }
+  if (pathname === "/admin/api/quota" && request.method === "POST") {
+    const body = await request.json();
+    if (body.reset) {
+      await env.DB.prepare("DELETE FROM settings WHERE key='daily_limit'").run();
+      const defaultLimit = Math.max(1, Number(env.DAILY_FREE_LIMIT || 30));
+      return json({ ok: true, reset: true, limit: defaultLimit, isCustom: false });
+    }
+    const num = parseInt(body.limit, 10);
+    if (isNaN(num) || num < 1 || num > 100000) return json({ ok: false, error: "Angka kuota tidak valid (1 - 100000)." }, 400);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES('daily_limit', ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(String(num)).run();
+    return json({ ok: true, limit: num, isCustom: true });
   }
   if (pathname === "/admin/api/key" && request.method === "GET") {
     const currentKey = await getActiveGeminiKey(env);

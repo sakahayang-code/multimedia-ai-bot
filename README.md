@@ -8,6 +8,7 @@ Telegram AI bot berbasis Cloudflare Workers + D1 + Gemini API. Source code dikel
 - Memori percakapan pendek dan ringkasan memori jangka panjang per pengguna
 - Perintah `/start`, `/help`, `/reset`, `/forget`, `/usage`
 - Penggantian API Key Gemini langsung via chat admin (`/setkey`, `/getkey`, `/resetkey`)
+- Pengaturan kuota harian pengguna langsung via chat admin (`/setkuota`, `/getkuota`, `/resetkuota`, `/resetuser`)
 - Kuota pesan harian dan daftar admin
 - Analisis foto, PDF, dan pesan suara melalui input multimodal Gemini
 - Dashboard admin dasar: statistik, daftar pengguna, broadcast
