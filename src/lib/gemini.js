@@ -9,7 +9,7 @@ function bytesToBase64(buffer) {
 }
 
 export async function askGemini(env, { prompt, history = [], memory = "", media = null }) {
-  const model = env.GEMINI_MODEL || "gemini-3.8-flash";
+  const model = env.GEMINI_MODEL || "gemini-3.5-flash";
   const contents = [];
   for (const item of history) {
     contents.push({
