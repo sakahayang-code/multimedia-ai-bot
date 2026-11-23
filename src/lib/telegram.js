@@ -1,0 +1,34 @@
+export async function telegram(env, method, payload) {
+  const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  const data = await response.json();
+  if (!response.ok || !data.ok) throw new Error(data.description || `Telegram ${method} failed`);
+  return data.result;
+}
+
+export async function sendText(env, chatId, text, extra = {}) {
+  // Telegram message text is limited; split conservatively.
+  const chunks = [];
+  for (let i = 0; i < text.length; i += 3900) chunks.push(text.slice(i, i + 3900));
+  for (const chunk of chunks) {
+    await telegram(env, "sendMessage", {
+      chat_id: chatId, text: chunk, disable_web_page_preview: true, ...extra
+    });
+  }
+}
+
+export async function getTelegramFile(env, fileId) {
+  const result = await telegram(env, "getFile", { file_id: fileId });
+  if (!result.file_path) throw new Error("File Telegram tidak memiliki file_path.");
+  const url = `https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${result.file_path}`;
+  const response = await fetch(url);
+  if (!response.ok) throw new Error("Gagal mengunduh file dari Telegram.");
+  return {
+    bytes: await response.arrayBuffer(),
+    path: result.file_path,
+    size: result.file_size || 0
+  };
+}

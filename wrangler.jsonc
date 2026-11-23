@@ -1,0 +1,22 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "multimedia-ai-bot",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-23",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "vars": {
+    "GEMINI_MODEL": "gemini-3.8-flash",
+    "DAILY_FREE_LIMIT": "30",
+    "MAX_FILE_MB": "2",
+    "APP_NAME": "Multimedia AI Bot"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "multimedia-ai-db",
+      "database_id": "GANTI_DENGAN_DATABASE_ID_DARI_CLOUDFLARE",
+      "migrations_dir": "migrations"
+    }
+  ]
+}
