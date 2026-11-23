@@ -271,8 +271,40 @@ async function handleMessage(env, message) {
     await sendText(env, chatId, admin ? "Akun admin: kuota harian tidak dibatasi." : `Penggunaan hari ini: ${row?.message_count || 0}/${limit} pesan.`);
     return;
   }
+  if (text.startsWith("/myid") || text.startsWith("/id")) {
+    await sendText(env, chatId,
+      `🆔 Informasi Akun Telegram Anda:\n\n` +
+      `• ID Telegram: ${userId}\n` +
+      `• Status: ${admin ? "✅ Administrator" : "Pengguna biasa"}\n\n` +
+      (admin
+        ? "Anda memiliki akses administrator penuh."
+        : "Untuk mendaftar sebagai admin, masukkan ID di atas ke variabel ADMIN_TELEGRAM_IDS di Cloudflare Worker Anda.")
+    );
+    return;
+  }
   if (text.startsWith("/admin")) {
-    await sendText(env, chatId, admin ? "Anda terdaftar sebagai admin. Kelola sistem melalui dashboard web /admin atau gunakan /setkey, /getkey, /resetkey." : "Perintah ini khusus administrator.");
+    if (admin) {
+      await sendText(env, chatId,
+        "👑 Menu Administrator Aktif\n\n" +
+        "Perintah yang dapat Anda gunakan:\n" +
+        "• /setkey [KEY] : Ganti API Key Gemini\n" +
+        "• /getkey : Cek API Key yang aktif\n" +
+        "• /resetkey : Hapus key kustom (kembali ke default Cloudflare)\n" +
+        "• /usage : Cek kuota penggunaan bot\n\n" +
+        "Dashboard web dapat diakses di: URL Worker + /admin"
+      );
+    } else {
+      await sendText(env, chatId,
+        `⚠️ Perintah ini khusus administrator.\n\n` +
+        `🆔 ID Telegram Anda: ${userId}\n\n` +
+        `Cara mengaktifkan akun Anda sebagai Admin:\n` +
+        `1. Salin ID Telegram Anda di atas: ${userId}\n` +
+        `2. Buka Cloudflare Dashboard > Workers & Pages > multimedia-ai-bot > Settings > Variables and Secrets.\n` +
+        `3. Tambahkan / perbarui variabel ADMIN_TELEGRAM_IDS dengan nilai ID di atas.\n` +
+        `4. Klik Save and Deploy.\n\n` +
+        `Setelah itu, coba ketik /admin kembali.`
+      );
+    }
     return;
   }
 
