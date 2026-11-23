@@ -1,5 +1,12 @@
 import { telegram, sendText, getTelegramFile } from "./lib/telegram.js";
-import { askGemini, summarizeMemory } from "./lib/gemini.js";
+import {
+  askGemini,
+  summarizeMemory,
+  getActiveGeminiKey,
+  hasCustomGeminiKey,
+  validateGeminiKey,
+  maskKey
+} from "./lib/gemini.js";
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -89,26 +96,164 @@ async function extractIncoming(env, message) {
   return { prompt: message.text || message.caption || "", media: null };
 }
 
+async function handleSaveApiKey(env, chatId, newKey) {
+  const cleanKey = String(newKey || "").trim();
+  await sendText(env, chatId, "⏳ Sedang memverifikasi API Key ke Google AI Studio...");
+
+  const test = await validateGeminiKey(cleanKey);
+  if (!test.ok) {
+    await sendText(env, chatId,
+      `❌ API Key tidak valid atau ditolak Google:\n${test.error}\n\n` +
+      "API Key tidak disimpan. Pastikan Anda menyalin API Key yang benar dari Google AI Studio, lalu coba lagi dengan /setkey."
+    );
+    return;
+  }
+
+  await env.DB.prepare(`
+    INSERT INTO settings(key, value) VALUES('gemini_api_key', ?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+  `).bind(cleanKey).run();
+
+  await sendText(env, chatId,
+    `✅ API Key Gemini berhasil diperbarui dan aktif!\n\n` +
+    `• Key aktif: ${maskKey(cleanKey)}\n` +
+    `• Sumber: Database D1 (Kustom)\n` +
+    `• Status: Terverifikasi valid\n\n` +
+    `Bot sekarang akan menggunakan API Key ini untuk semua interaksi AI.\n` +
+    `Gunakan /getkey untuk melihat info atau /resetkey untuk kembali ke default Cloudflare.`
+  );
+}
+
 async function handleMessage(env, message) {
   if (!message?.from || message.from.is_bot) return;
   const chatId = message.chat.id;
   const userId = String(message.from.id);
   const user = await ensureUser(env, message.from);
   const admin = isAdmin(env, userId);
-  const text = message.text || "";
+  const text = (message.text || "").trim();
+
+  // Mode interaktif khusus Admin (misalnya menunggu input API Key baru)
+  if (admin) {
+    const adminStateRow = await env.DB.prepare("SELECT value FROM settings WHERE key=?")
+      .bind(`admin_state_${userId}`).first();
+    const adminState = adminStateRow?.value;
+
+    if (text === "/cancel") {
+      if (adminState) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        await sendText(env, chatId, "Penggantian API Key telah dibatalkan.");
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_gemini_key") {
+      if (text.startsWith("/")) {
+        // Jika memasukkan command lain, batalkan state dan lanjutkan pemrosesan command tersebut
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      } else {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        await handleSaveApiKey(env, chatId, text);
+        return;
+      }
+    }
+  }
 
   if (text.startsWith("/start")) {
-    await sendText(env, chatId,
-      `Halo ${message.from.first_name || ""}! Saya ${env.APP_NAME || "Multimedia AI Bot"}.\n\n` +
+    let msg = `Halo ${message.from.first_name || ""}! Saya ${env.APP_NAME || "Multimedia AI Bot"}.\n\n` +
       "Saya bisa membantu chat AI, coding, analisis gambar, PDF, dan audio.\n\n" +
-      "Perintah:\n/chat - mulai bertanya\n/reset - reset konteks percakapan\n/forget - hapus memori jangka panjang\n/usage - cek kuota\n/help - panduan"
+      "Perintah:\n/chat - mulai bertanya\n/reset - reset konteks percakapan\n/forget - hapus memori jangka panjang\n/usage - cek kuota\n/help - panduan";
+    if (admin) {
+      msg += "\n\nPerintah Admin:\n" +
+        "/setkey - Ganti API Key Gemini bot\n" +
+        "/getkey - Cek API Key yang aktif\n" +
+        "/resetkey - Reset ke API Key default Cloudflare\n" +
+        "/admin - Dashboard web admin";
+    }
+    await sendText(env, chatId, msg);
+    return;
+  }
+
+  if (text.startsWith("/help")) {
+    let msg = "Kirim teks, foto, file PDF, atau pesan suara. Untuk coding, tempel kode dan jelaskan masalahnya.\n/reset menghapus riwayat percakapan pendek.\n/forget menghapus memori jangka panjang.";
+    if (admin) {
+      msg += "\n\nPerintah Khusus Admin:\n" +
+        "• /setkey <KEY> : Ganti API Key Gemini langsung\n" +
+        "• /setkey : Masuk mode interaktif untuk input API Key\n" +
+        "• /getkey : Cek status & sumber API Key yang aktif\n" +
+        "• /resetkey : Hapus API Key kustom & kembali ke default Cloudflare\n" +
+        "• /cancel : Batalkan proses penggantian API Key\n" +
+        "• /admin : Dashboard web admin";
+    }
+    await sendText(env, chatId, msg);
+    return;
+  }
+
+  if (text.startsWith("/setkey") || text.startsWith("/apikey")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}\nTambahkan ID ini ke ADMIN_TELEGRAM_IDS pada environment variable Cloudflare.`);
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length > 1) {
+      const directKey = parts.slice(1).join("").trim();
+      await handleSaveApiKey(env, chatId, directKey);
+      return;
+    }
+
+    // Masuk mode interaktif: simpan state ke database
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_gemini_key')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_gemini_key'
+    `).bind(`admin_state_${userId}`).run();
+
+    const currentKey = await getActiveGeminiKey(env);
+    const isCustom = await hasCustomGeminiKey(env);
+
+    await sendText(env, chatId,
+      `🔑 Pengaturan API Key Gemini\n\n` +
+      `• Key aktif: ${maskKey(currentKey)}\n` +
+      `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret)"}\n\n` +
+      `Silakan kirimkan API Key Gemini baru Anda sekarang pada chat ini.\n\n` +
+      `Tips:\n` +
+      `• Ketik /cancel untuk membatalkan.\n` +
+      `• Ketik /resetkey untuk kembali menggunakan API Key default dari Cloudflare.\n` +
+      `• Anda juga bisa langsung mengetik: /setkey <API_KEY>`
     );
     return;
   }
-  if (text.startsWith("/help")) {
-    await sendText(env, chatId, "Kirim teks, foto, file PDF, atau pesan suara. Untuk coding, tempel kode dan jelaskan masalahnya.\n/reset menghapus riwayat percakapan pendek.\n/forget menghapus memori jangka panjang.");
+
+  if (text.startsWith("/getkey") || text.startsWith("/cekkey")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const currentKey = await getActiveGeminiKey(env);
+    const isCustom = await hasCustomGeminiKey(env);
+    await sendText(env, chatId,
+      `🔑 Status API Key Gemini\n\n` +
+      `• Key aktif: ${maskKey(currentKey)}\n` +
+      `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret)"}\n` +
+      `• Model: ${env.GEMINI_MODEL || "gemini-3.8-flash"}\n\n` +
+      `Gunakan /setkey untuk mengganti atau /resetkey untuk kembali ke default.`
+    );
     return;
   }
+
+  if (text.startsWith("/resetkey") || text.startsWith("/delkey")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    await env.DB.prepare("DELETE FROM settings WHERE key='gemini_api_key'").run();
+    await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+    const defaultKey = env.GEMINI_API_KEY || "";
+    await sendText(env, chatId,
+      `✅ API Key kustom telah dihapus dari database D1.\n\n` +
+      `Bot kembali menggunakan API Key default dari Cloudflare Secret (${maskKey(defaultKey)}).`
+    );
+    return;
+  }
+
   if (text.startsWith("/reset")) {
     await env.DB.prepare("DELETE FROM messages WHERE telegram_id=?").bind(userId).run();
     await sendText(env, chatId, "Riwayat percakapan aktif sudah direset. Memori jangka panjang tetap tersimpan. Gunakan /forget untuk menghapusnya.");
@@ -127,7 +272,7 @@ async function handleMessage(env, message) {
     return;
   }
   if (text.startsWith("/admin")) {
-    await sendText(env, chatId, admin ? "Anda terdaftar sebagai admin. Kelola sistem melalui dashboard web /admin." : "Perintah ini khusus administrator.");
+    await sendText(env, chatId, admin ? "Anda terdaftar sebagai admin. Kelola sistem melalui dashboard web /admin atau gunakan /setkey, /getkey, /resetkey." : "Perintah ini khusus administrator.");
     return;
   }
 
@@ -210,13 +355,23 @@ small{color:#a8b5ca}@media(max-width:600px){main{padding:14px}.tablewrap{overflo
 <div class="grid"><div class="card"><small>Total pengguna</small><div class="num" id="users">—</div></div>
 <div class="card"><small>Pesan hari ini</small><div class="num" id="messages">—</div></div>
 <div class="card"><small>Pengguna aktif hari ini</small><div class="num" id="active">—</div></div></div>
+<div class="panel"><h3>Pengaturan API Key Gemini</h3>
+<p class="muted">Key aktif: <strong id="activeKey" style="color:#60a5fa">—</strong> (<span id="keySource">—</span>) &bull; Model: <span id="activeModel">—</span></p>
+<input id="newKey" placeholder="Tempel API Key baru (AIzaSy...) atau kosongkan untuk reset" />
+<button onclick="saveKey()">Simpan / Update API Key</button>
+<button onclick="resetKey()" style="background:#475569;margin-top:6px">Reset ke Default Cloudflare</button>
+<p id="keyMsg" class="muted"></p></div>
 <div class="panel"><h3>Broadcast Telegram</h3><textarea id="broadcast" rows="3" placeholder="Tulis pengumuman untuk seluruh pengguna..."></textarea><button onclick="broadcast()">Kirim broadcast</button><p id="status" class="muted"></p></div>
 <div class="panel"><h3>Pengguna terbaru</h3><div class="tablewrap"><table><thead><tr><th>ID Telegram</th><th>Nama</th><th>Username</th><th>Status</th></tr></thead><tbody id="list"></tbody></table></div></div>
 <script>
 const auth="Basic "+btoa("admin:"+prompt("Masukkan password admin Cloudflare"));
-async function api(path,opts={}){const r=await fetch(path,{...opts,headers:{Authorization:auth,"Content-Type":"application/json",...(opts.headers||{})}});if(!r.ok)throw new Error("Akses gagal: "+r.status);return r.json()}
+async function api(path,opts={}){const r=await fetch(path,{...opts,headers:{Authorization:auth,"Content-Type":"application/json",...(opts.headers||{})}});if(!r.ok){const err=await r.json().catch(()=>({}));throw new Error(err.error||"Akses gagal: "+r.status);}return r.json()}
 async function load(){try{const d=await api("/admin/api/stats");users.textContent=d.users;messages.textContent=d.messages;active.textContent=d.active;
-const u=await api("/admin/api/users");list.innerHTML=u.users.map(x=>'<tr><td>'+x.telegram_id+'</td><td>'+esc(x.first_name)+'</td><td>@'+esc(x.username)+'</td><td>'+(x.is_blocked?'Diblokir':'Aktif')+'</td></tr>').join("")}catch(e){status.textContent=e.message}}
+const u=await api("/admin/api/users");list.innerHTML=u.users.map(x=>'<tr><td>'+x.telegram_id+'</td><td>'+esc(x.first_name)+'</td><td>@'+esc(x.username)+'</td><td>'+(x.is_blocked?'Diblokir':'Aktif')+'</td></tr>').join("");
+await loadKey();}catch(e){status.textContent=e.message}}
+async function loadKey(){try{const k=await api("/admin/api/key");activeKey.textContent=k.key;keySource.textContent=k.isCustom?"Kustom (D1)":"Default (Cloudflare)";activeModel.textContent=k.model;}catch(e){}}
+async function saveKey(){const v=document.getElementById("newKey").value.trim();if(!v){keyMsg.textContent="Masukkan API Key terlebih dahulu.";return;}keyMsg.textContent="Memverifikasi & menyimpan...";try{const r=await api("/admin/api/key",{method:"POST",body:JSON.stringify({key:v})});keyMsg.textContent="Berhasil diperbarui!";document.getElementById("newKey").value="";await loadKey();}catch(e){keyMsg.textContent=e.message;}}
+async function resetKey(){if(!confirm("Reset API Key ke default Cloudflare?"))return;keyMsg.textContent="Mereset...";try{await api("/admin/api/key",{method:"POST",body:JSON.stringify({key:""})});keyMsg.textContent="Berhasil direset ke default Cloudflare!";await loadKey();}catch(e){keyMsg.textContent=e.message;}}
 function esc(s){return String(s||"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 async function broadcast(){try{const d=await api("/admin/api/broadcast",{method:"POST",body:JSON.stringify({text:broadcastText()})});status.textContent="Terkirim: "+d.sent+"; gagal: "+d.failed}catch(e){status.textContent=e.message}}
 function broadcastText(){return document.getElementById("broadcast").value}
@@ -234,6 +389,27 @@ async function adminApi(request, env, pathname) {
   if (pathname === "/admin/api/users" && request.method === "GET") {
     const { results } = await env.DB.prepare("SELECT telegram_id, username, first_name, is_blocked FROM users ORDER BY last_seen DESC LIMIT 100").all();
     return json({ users: results });
+  }
+  if (pathname === "/admin/api/key" && request.method === "GET") {
+    const currentKey = await getActiveGeminiKey(env);
+    const isCustom = await hasCustomGeminiKey(env);
+    return json({ key: maskKey(currentKey), isCustom, model: env.GEMINI_MODEL || "gemini-3.8-flash" });
+  }
+  if (pathname === "/admin/api/key" && request.method === "POST") {
+    const body = await request.json();
+    const newKey = String(body.key || "").trim();
+    if (!newKey) {
+      await env.DB.prepare("DELETE FROM settings WHERE key='gemini_api_key'").run();
+      const defaultKey = env.GEMINI_API_KEY || "";
+      return json({ ok: true, reset: true, key: maskKey(defaultKey), isCustom: false });
+    }
+    const test = await validateGeminiKey(newKey);
+    if (!test.ok) return json({ ok: false, error: test.error }, 400);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES('gemini_api_key', ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(newKey).run();
+    return json({ ok: true, key: maskKey(newKey), isCustom: true });
   }
   if (pathname === "/admin/api/broadcast" && request.method === "POST") {
     const body = await request.json();

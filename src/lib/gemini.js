@@ -25,14 +25,66 @@ function isTemporaryError(error) {
   );
 }
 
-async function requestGemini(env, model, contents) {
+export function maskKey(key) {
+  if (!key) return "(belum diatur)";
+  const trimmed = String(key).trim();
+  if (trimmed.length <= 8) return "********";
+  return trimmed.slice(0, 6) + "..." + trimmed.slice(-4);
+}
+
+export async function getActiveGeminiKey(env) {
+  try {
+    if (env.DB) {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key='gemini_api_key'").first();
+      if (row?.value && row.value.trim().length > 0) {
+        return row.value.trim();
+      }
+    }
+  } catch (e) {
+    console.error("Gagal membaca gemini_api_key dari settings:", e);
+  }
+  return env.GEMINI_API_KEY || "";
+}
+
+export async function hasCustomGeminiKey(env) {
+  try {
+    if (env.DB) {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key='gemini_api_key'").first();
+      return Boolean(row?.value && row.value.trim().length > 0);
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+export async function validateGeminiKey(apiKey) {
+  const key = String(apiKey || "").trim();
+  if (key.length < 15) {
+    return { ok: false, error: "Format API Key tidak valid atau terlalu pendek." };
+  }
+  try {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`;
+    const response = await fetch(url);
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      const message = data?.error?.message || `Google API error (${response.status})`;
+      return { ok: false, error: message };
+    }
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e.message || "Gagal menghubungi server Google." };
+  }
+}
+
+async function requestGemini(env, model, contents, apiKey) {
   const response = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
     {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-goog-api-key": env.GEMINI_API_KEY
+        "x-goog-api-key": apiKey
       },
       body: JSON.stringify({
         contents,
@@ -68,11 +120,16 @@ async function requestGemini(env, model, contents) {
 
 export async function askGemini(
   env,
-  { prompt, history = [], memory = "", media = null }
+  { prompt, history = [], memory = "", media = null, apiKey = null }
 ) {
   const primaryModel = env.GEMINI_MODEL || "gemini-3.8-flash";
   const fallbackModel =
     env.GEMINI_FALLBACK_MODEL || "gemini-3.5-flash-lite";
+
+  const activeKey = apiKey || (await getActiveGeminiKey(env));
+  if (!activeKey) {
+    throw new Error("API Key Gemini belum dikonfigurasi. Atur melalui perintah /setkey atau di Cloudflare Secret GEMINI_API_KEY.");
+  }
 
   const systemText = [
     "Anda adalah Multimedia AI Bot, asisten AI berbahasa Indonesia yang akurat, kritis, dan praktis.",
@@ -127,7 +184,7 @@ export async function askGemini(
           `Gemini request: ${model.name}, attempt ${attempt}`
         );
 
-        return await requestGemini(env, model.name, contents);
+        return await requestGemini(env, model.name, contents, activeKey);
 
       } catch (error) {
         lastError = error;
