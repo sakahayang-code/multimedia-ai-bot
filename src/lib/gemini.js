@@ -218,7 +218,7 @@ async function requestGemini(env, model, contents, apiKey) {
 
 export async function askGemini(
   env,
-  { prompt, history = [], memory = "", media = null, apiKey = null, role = "general" }
+  { prompt, history = [], memory = "", media = null, apiKey = null, role = "general", timezone = "Asia/Jakarta" }
 ) {
   const primaryModel = env.GEMINI_MODEL || "gemini-3.8-flash";
   const fallbackModel =
@@ -230,8 +230,31 @@ export async function askGemini(
   }
 
   const selectedRole = ROLE_CONFIG[role] || ROLE_CONFIG.general;
+
+  // Injeksi konteks waktu lokal pengguna agar AI selalu mengetahui hari, tanggal, dan jam saat ini
+  let timeContext = "";
+  try {
+    const now = new Date();
+    const formatter = new Intl.DateTimeFormat("id-ID", {
+      timeZone: timezone || "Asia/Jakarta",
+      weekday: "long",
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false
+    });
+    const localTimeString = formatter.format(now);
+    timeContext = `WAKTU & TANGGAL LOKAL PENGGUNA SAAT INI:\n${localTimeString} (${timezone || "Asia/Jakarta"})\n(PENTING: Selalu gunakan acuan waktu lokal ini sebagai informasi hari, tanggal, bulan, tahun, dan jam saat ini jika pengguna menanyakan waktu atau jika percakapan berkaitan dengan jadwal/waktu).`;
+  } catch (e) {
+    timeContext = `Waktu UTC saat ini: ${new Date().toISOString()}`;
+  }
+
   const systemText = [
     selectedRole.prompt,
+    timeContext,
     "Jika tidak yakin, katakan tidak yakin. Jangan mengarang fakta.",
     memory
       ? `MEMORI JANGKA PANJANG PENGGUNA:\n${memory}`

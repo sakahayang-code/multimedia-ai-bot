@@ -12,7 +12,217 @@ import {
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
 
-function today() { return new Date().toISOString().slice(0, 10); }
+export const TIMEZONE_OPTIONS = {
+  "Asia/Jakarta": {
+    tz: "Asia/Jakarta",
+    name: "WIB (Waktu Indonesia Barat)",
+    short: "WIB",
+    offset: "UTC+7",
+    flag: "🇮🇩",
+    coverage: "Jakarta, Jawa, Sumatra, Kalbar, Kalteng"
+  },
+  "Asia/Makassar": {
+    tz: "Asia/Makassar",
+    name: "WITA (Waktu Indonesia Tengah)",
+    short: "WITA",
+    offset: "UTC+8",
+    flag: "🇮🇩",
+    coverage: "Bali, NTB, NTT, Sulawesi, Kalsel, Kaltim, Kaltara"
+  },
+  "Asia/Jayapura": {
+    tz: "Asia/Jayapura",
+    name: "WIT (Waktu Indonesia Timur)",
+    short: "WIT",
+    offset: "UTC+9",
+    flag: "🇮🇩",
+    coverage: "Papua, Maluku"
+  },
+  "UTC": {
+    tz: "UTC",
+    name: "UTC (Waktu Universal)",
+    short: "UTC",
+    offset: "UTC+0",
+    flag: "🌐",
+    coverage: "Standar Internasional"
+  }
+};
+
+function today(timezone = "Asia/Jakarta") {
+  try {
+    return new Intl.DateTimeFormat("en-CA", { timeZone: timezone }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function formatUserDateTime(date = new Date(), timezone = "Asia/Jakarta") {
+  try {
+    return new Intl.DateTimeFormat("id-ID", {
+      timeZone: timezone,
+      dateStyle: "full",
+      timeStyle: "medium"
+    }).format(date);
+  } catch {
+    return date.toLocaleString("id-ID");
+  }
+}
+
+function getGreeting(timezone = "Asia/Jakarta") {
+  try {
+    const hourStr = new Intl.DateTimeFormat("en-US", {
+      timeZone: timezone,
+      hour: "numeric",
+      hour12: false
+    }).format(new Date());
+    const hour = parseInt(hourStr, 10);
+    if (hour >= 4 && hour < 11) return "Selamat Pagi 🌅";
+    if (hour >= 11 && hour < 15) return "Selamat Siang ☀️";
+    if (hour >= 15 && hour < 18) return "Selamat Sore 🌇";
+    return "Selamat Malam 🌙";
+  } catch {
+    return "Halo 👋";
+  }
+}
+
+function getTimezoneFromCoords(lat, lon) {
+  // Koordinat Indonesia: Lat ~ -11.5 s/d 6.5, Lon ~ 94.5 s/d 141.5
+  if (lat >= -11.5 && lat <= 6.5 && lon >= 94.5 && lon <= 141.5) {
+    if (lon >= 125.0) {
+      return {
+        tz: "Asia/Jayapura",
+        label: "WIT (Waktu Indonesia Timur, UTC+9)",
+        short: "WIT",
+        desc: "Papua, Maluku"
+      };
+    }
+    if (lon < 110.0) {
+      return {
+        tz: "Asia/Jakarta",
+        label: "WIB (Waktu Indonesia Barat, UTC+7)",
+        short: "WIB",
+        desc: "Sumatra, Jawa Barat/Tengah, Kalbar"
+      };
+    }
+    if (lat < -6.5 && lon <= 114.4) {
+      return {
+        tz: "Asia/Jakarta",
+        label: "WIB (Waktu Indonesia Barat, UTC+7)",
+        short: "WIB",
+        desc: "Jawa Timur, Madura"
+      };
+    }
+    if (lat >= -3.5 && lat <= 1.5 && lon <= 114.8) {
+      return {
+        tz: "Asia/Jakarta",
+        label: "WIB (Waktu Indonesia Barat, UTC+7)",
+        short: "WIB",
+        desc: "Kalimantan Tengah"
+      };
+    }
+    return {
+      tz: "Asia/Makassar",
+      label: "WITA (Waktu Indonesia Tengah, UTC+8)",
+      short: "WITA",
+      desc: "Bali, NTB, NTT, Sulawesi, Kalimantan Selatan/Timur/Utara"
+    };
+  }
+
+  // Negara tetangga Asia Tenggara & Asia Timur
+  if (lat >= 1.0 && lat <= 7.0 && lon >= 99.0 && lon <= 105.0) {
+    return { tz: "Asia/Singapore", label: "SGT (Singapore / Malaysia, UTC+8)", short: "SGT", desc: "Malaysia / Singapore" };
+  }
+  if (lat >= 5.0 && lat <= 21.0 && lon >= 97.0 && lon <= 106.0) {
+    return { tz: "Asia/Bangkok", label: "ICT (Indochina Time, UTC+7)", short: "ICT", desc: "Thailand, Vietnam, Kamboja" };
+  }
+  if (lat >= 4.0 && lat <= 22.0 && lon >= 116.0 && lon <= 127.0) {
+    return { tz: "Asia/Manila", label: "PHT (Philippine Time, UTC+8)", short: "PHT", desc: "Filipina" };
+  }
+  if (lat >= 30.0 && lat <= 46.0 && lon >= 126.0 && lon <= 146.0) {
+    return { tz: "Asia/Tokyo", label: "JST (Japan / Korea, UTC+9)", short: "JST", desc: "Jepang / Korea" };
+  }
+
+  // Estimasi umum berdasarkan bujur (Longitude offset)
+  const offset = Math.round(lon / 15);
+  if (offset === 7) return { tz: "Asia/Jakarta", label: "UTC+7", short: "UTC+7", desc: "Zona Bujur 105°E" };
+  if (offset === 8) return { tz: "Asia/Makassar", label: "UTC+8", short: "UTC+8", desc: "Zona Bujur 120°E" };
+  if (offset === 9) return { tz: "Asia/Jayapura", label: "UTC+9", short: "UTC+9", desc: "Zona Bujur 135°E" };
+  if (offset === 0) return { tz: "UTC", label: "UTC (GMT+0)", short: "UTC", desc: "Greenwich Mean Time" };
+
+  const gmtName = offset === 0 ? "UTC" : (offset > 0 ? `Etc/GMT-${offset}` : `Etc/GMT+${Math.abs(offset)}`);
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: gmtName }).format(new Date());
+    return { tz: gmtName, label: `UTC${offset >= 0 ? "+" + offset : offset}`, short: `UTC${offset >= 0 ? "+" + offset : offset}`, desc: `Zona Bujur ${Math.round(lon)}°` };
+  } catch {
+    return { tz: "Asia/Jakarta", label: "WIB (Default Indonesia)", short: "WIB", desc: "Default" };
+  }
+}
+
+async function getUserTimezone(env, userId) {
+  try {
+    if (env.DB) {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key=?").bind(`user_tz_${userId}`).first();
+      if (row?.value) {
+        return row.value;
+      }
+    }
+  } catch (e) {
+    console.error("Gagal membaca user timezone:", e);
+  }
+  return "Asia/Jakarta";
+}
+
+async function setUserTimezone(env, userId, timezone) {
+  try {
+    if (env.DB) {
+      await env.DB.prepare(`
+        INSERT INTO settings(key, value) VALUES(?, ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+      `).bind(`user_tz_${userId}`, timezone).run();
+    }
+  } catch (e) {
+    console.error("Gagal menyimpan user timezone:", e);
+  }
+}
+
+async function sendTimezoneMenu(env, chatId, userId) {
+  const userTz = await getUserTimezone(env, userId);
+  const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz, flag: "🌐", coverage: "" };
+  const nowFormatted = formatUserDateTime(new Date(), userTz);
+
+  const text =
+    `🕒 *Pengaturan Zona Waktu Pengguna*\n\n` +
+    `Bot otomatis menyesuaikan waktu percakapan AI, sapaan bot, dan batas reset kuota harian sesuai lokasi Anda.\n\n` +
+    `• 📍 **Zona Waktu Aktif:** ${tzMeta.flag} *${tzMeta.name}* (${userTz})\n` +
+    `• ⏰ **Waktu Lokal Anda:** *${nowFormatted}*\n` +
+    `• 🔄 **Reset Kuota Harian:** Pukul 00:00 ${tzMeta.short}\n\n` +
+    `Silakan pilih zona waktu Anda di bawah ini, atau gunakan tombol **Deteksi Lokasi GPS** untuk mencocokkan otomatis dari posisi Anda saat ini:`;
+
+  const inlineKeyboard = [
+    [
+      { text: (userTz === "Asia/Jakarta" ? "✅ " : "") + "🇮🇩 WIB (Jakarta/Jawa/Sumatra - UTC+7)", callback_data: "set_tz_Asia/Jakarta" }
+    ],
+    [
+      { text: (userTz === "Asia/Makassar" ? "✅ " : "") + "🇮🇩 WITA (Bali/Sulawesi/NT - UTC+8)", callback_data: "set_tz_Asia/Makassar" }
+    ],
+    [
+      { text: (userTz === "Asia/Jayapura" ? "✅ " : "") + "🇮🇩 WIT (Papua/Maluku - UTC+9)", callback_data: "set_tz_Asia/Jayapura" }
+    ],
+    [
+      { text: (userTz === "UTC" ? "✅ " : "") + "🌐 UTC (Internasional - UTC+0)", callback_data: "set_tz_UTC" }
+    ],
+    [
+      { text: "📍 Deteksi Lokasi Otomatis (GPS)", callback_data: "req_tz_gps" }
+    ],
+    [
+      { text: "⚙️ Pengaturan", callback_data: "menu_settings" },
+      { text: "🔙 Menu Utama", callback_data: "menu_home" }
+    ]
+  ];
+
+  await sendText(env, chatId, text, {
+    reply_markup: { inline_keyboard: inlineKeyboard }
+  });
+}
 function isAdmin(env, id) {
   if (!id || !env.ADMIN_TELEGRAM_IDS) return false;
   const adminIds = env.ADMIN_TELEGRAM_IDS.split(",")
@@ -345,9 +555,13 @@ async function sendStaffMenu(env, chatId, activeRole = "general", admin = false)
 async function sendStartMenu(env, chatId, user, admin) {
   const bannerUrl = env.BANNER_URL || "https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/assets/banner.jpg";
   const firstName = user?.first_name || "";
+  const userId = String(user?.telegram_id || chatId);
+  const userTz = await getUserTimezone(env, userId);
+  const greeting = getGreeting(userTz);
+  const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz, flag: "🇮🇩" };
   const caption =
-    `👋 *Selamat datang di Multimediatama Ai Bot*${firstName ? `, ${firstName}` : ""}!\n\n` +
-    "Saya adalah asisten AI cerdas yang siap membantu Anda kapan saja. Silakan pilih menu di bawah ini:";
+    `${greeting}, *Selamat datang di Multimediatama Ai Bot*${firstName ? `, ${firstName}` : ""}!\n\n` +
+    `Saya adalah asisten AI cerdas yang siap membantu Anda kapan saja (${tzMeta.short}). Silakan pilih menu di bawah ini:`;
 
   const inlineKeyboard = [
     [
@@ -405,23 +619,27 @@ async function getHistory(env, id) {
   return (results || []).reverse();
 }
 
-async function allowed(env, id, admin) {
+async function allowed(env, id, admin, timezone) {
   if (admin) return true;
   const user = await env.DB.prepare("SELECT is_blocked FROM users WHERE telegram_id=?")
     .bind(String(id)).first();
   if (user?.is_blocked) return false;
   const limit = await getDailyLimit(env);
+  const tz = timezone || (await getUserTimezone(env, id));
+  const userToday = today(tz);
   const row = await env.DB.prepare(
     "SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?"
-  ).bind(String(id), today()).first();
+  ).bind(String(id), userToday).first();
   return Number(row?.message_count || 0) < limit;
 }
 
-async function incrementUsage(env, id) {
+async function incrementUsage(env, id, timezone) {
+  const tz = timezone || (await getUserTimezone(env, id));
+  const userToday = today(tz);
   await env.DB.prepare(`
     INSERT INTO usage_daily(telegram_id, usage_date, message_count) VALUES(?,?,1)
     ON CONFLICT(telegram_id, usage_date) DO UPDATE SET message_count=message_count+1
-  `).bind(String(id), today()).run();
+  `).bind(String(id), userToday).run();
 }
 
 async function extractIncoming(env, message) {
@@ -842,13 +1060,16 @@ async function handleCallbackQuery(env, query) {
     const limit = await getDailyLimit(env);
     const activeRole = await getUserRole(env, userId);
     const current = ROLE_CONFIG[activeRole] || ROLE_CONFIG.general;
+    const userTz = await getUserTimezone(env, userId);
+    const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz, flag: "🌐" };
     const row = await env.DB.prepare("SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?")
-      .bind(userId, today()).first();
+      .bind(userId, today(userTz)).first();
     const count = Number(row?.message_count || 0);
 
     const settingsButtons = [
       [
-        { text: "👥 Ganti Karyawan AI", callback_data: "menu_staff" }
+        { text: "👥 Ganti Karyawan AI", callback_data: "menu_staff" },
+        { text: "🕒 Atur Zona Waktu", callback_data: "menu_timezone" }
       ],
       [
         { text: "🔄 Reset Obrolan Aktif", callback_data: "action_reset" },
@@ -871,13 +1092,69 @@ async function handleCallbackQuery(env, query) {
 
     await sendText(env, chatId,
       "⚙️ *Pengaturan & Preferensi Akun*\n\n" +
-      `• 🆔 **ID Telegram:** \`${userId}\`\n` +
+      "• 🆔 **ID Telegram:** `" + userId + "`\n" +
       `• 👤 **Status Akun:** ${admin ? "👑 Administrator" : "Pengguna Biasa"}\n` +
       `• 💼 **Karyawan AI Aktif:** ${current.badge}\n` +
+      `• 🕒 **Zona Waktu:** ${tzMeta.flag} ${tzMeta.name}\n` +
+      `• ⏰ **Waktu Lokal:** ${formatUserDateTime(new Date(), userTz)}\n` +
       `• 📊 **Kuota Hari Ini:** ${admin ? "Tidak Terbatas (Unlimited)" : `${count}/${limit} pesan`}\n\n` +
       "Silakan pilih pengaturan di bawah ini:",
       {
         reply_markup: { inline_keyboard: settingsButtons }
+      }
+    );
+    return;
+  }
+
+  // Submenu: Pengaturan Zona Waktu
+  if (data === "menu_timezone") {
+    await answerCallback(env, query.id);
+    await sendTimezoneMenu(env, chatId, userId);
+    return;
+  }
+
+  // Request Kirim Lokasi GPS untuk Penentuan Zona Waktu Otomatis
+  if (data === "req_tz_gps") {
+    await answerCallback(env, query.id);
+    await sendText(env, chatId,
+      "📍 *Deteksi Otomatis Lokasi & Zona Waktu*\n\n" +
+      "Klik tombol **\"📍 Bagikan Lokasi Saya\"** di keyboard bawah untuk mendeteksi zona waktu Anda secara otomatis berdasarkan koordinat GPS Anda.\n\n" +
+      "Bot akan otomatis mendeteksi apakah Anda berada di zona **WIB**, **WITA**, **WIT**, atau zona internasional, dan menyesuaikan waktu bot ke lokasi Anda.\n\n" +
+      "_(Data koordinat hanya digunakan sesaat untuk mencocokkan zona waktu dan tidak disimpan)_",
+      {
+        reply_markup: {
+          keyboard: [
+            [{ text: "📍 Bagikan Lokasi Saya", request_location: true }],
+            [{ text: "❌ Batalkan Kirim Lokasi" }]
+          ],
+          resize_keyboard: true,
+          one_time_keyboard: true
+        }
+      }
+    );
+    return;
+  }
+
+  // Aksi Pilih Zona Waktu Cepat
+  if (data.startsWith("set_tz_")) {
+    const targetTz = data.slice(7);
+    await setUserTimezone(env, userId, targetTz);
+    const meta = TIMEZONE_OPTIONS[targetTz] || { name: targetTz, short: targetTz, flag: "🌐" };
+    const nowFormatted = formatUserDateTime(new Date(), targetTz);
+    await answerCallback(env, query.id, `Zona waktu diatur ke ${meta.short}!`);
+    await sendText(env, chatId,
+      `✅ *Zona Waktu Berhasil Diubah!*\n\n` +
+      `• Zona Waktu: *${meta.flag} ${meta.name}* (${targetTz})\n` +
+      `• Waktu Lokal Anda Sekarang: *${nowFormatted}*\n` +
+      `• Reset Kuota Harian: Pukul 00:00 ${meta.short}\n\n` +
+      `Semua waktu percakapan AI, kuota harian, dan jam bot telah sinkron dengan lokasi Anda.`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🕒 Buka Menu Zona Waktu", callback_data: "menu_timezone" }, { text: "⚙️ Pengaturan", callback_data: "menu_settings" }],
+            [{ text: "🔙 Menu Utama", callback_data: "menu_home" }]
+          ]
+        }
       }
     );
     return;
@@ -1010,9 +1287,11 @@ async function handleCallbackQuery(env, query) {
   // Aksi Cepat: Cek Kuota
   if (data === "check_usage") {
     await answerCallback(env, query.id);
+    const userTz = await getUserTimezone(env, userId);
+    const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz, flag: "🌐" };
     const limit = await getDailyLimit(env);
     const row = await env.DB.prepare("SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?")
-      .bind(userId, today()).first();
+      .bind(userId, today(userTz)).first();
     const count = Number(row?.message_count || 0);
     const remaining = Math.max(0, limit - count);
 
@@ -1021,10 +1300,14 @@ async function handleCallbackQuery(env, query) {
       `• Penggunaan: ${count} dari ${limit} pesan\n` +
       `• Sisa kuota: ${remaining} pesan\n` +
       `• Status: ${admin ? "👑 Admin (Unlimited)" : "Pengguna Reguler"}\n` +
-      `• Waktu reset: Pukul 00:00 UTC setiap hari`,
+      `• Zona Waktu: ${tzMeta.flag} ${tzMeta.name}\n` +
+      `• Waktu Reset: Pukul 00:00 ${tzMeta.short} setiap hari`,
       {
         reply_markup: {
-          inline_keyboard: [[{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]]
+          inline_keyboard: [
+            [{ text: "🕒 Atur Zona Waktu", callback_data: "menu_timezone" }],
+            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
+          ]
         }
       }
     );
@@ -1243,6 +1526,34 @@ async function handleMessage(env, message) {
   const admin = isAdmin(env, userId);
   const text = (message.text || "").trim();
 
+  // Handle pengiriman lokasi GPS untuk penentuan zona waktu otomatis
+  if (message.location) {
+    const { latitude, longitude } = message.location;
+    const detected = getTimezoneFromCoords(latitude, longitude);
+    await setUserTimezone(env, userId, detected.tz);
+    const nowFormatted = formatUserDateTime(new Date(), detected.tz);
+    await sendText(env, chatId,
+      `📍 *Zona Waktu Berhasil Disesuaikan Otomatis!*\n\n` +
+      `• Koordinat Terdeteksi: \`${latitude.toFixed(4)}, ${longitude.toFixed(4)}\`\n` +
+      `• Zona Waktu: *${detected.label}* (${detected.tz})\n` +
+      `• Cakupan Wilayah: ${detected.desc}\n` +
+      `• Waktu Lokal Anda: *${nowFormatted}*\n` +
+      `• Reset Kuota Harian: Pukul 00:00 ${detected.short}\n\n` +
+      `Semua interaksi AI, sapaan bot, dan perhitungan kuota harian Anda kini telah sinkron dengan lokasi Anda!`,
+      {
+        reply_markup: { remove_keyboard: true }
+      }
+    );
+    return;
+  }
+
+  if (text === "❌ Batalkan Kirim Lokasi") {
+    await sendText(env, chatId, "Pengiriman lokasi dibatalkan.", {
+      reply_markup: { remove_keyboard: true }
+    });
+    return;
+  }
+
   // Mode interaktif khusus Admin
   if (admin) {
     const adminStateRow = await env.DB.prepare("SELECT value FROM settings WHERE key=?")
@@ -1400,6 +1711,48 @@ async function handleMessage(env, message) {
     return;
   }
 
+  // Perintah Pengaturan Zona Waktu (/timezone atau /zonawaktu)
+  if (
+    text.startsWith("/timezone") ||
+    text.startsWith("/zonawaktu") ||
+    text.startsWith("/tz") ||
+    lowerText === "zona waktu" ||
+    lowerText === "atur zona waktu"
+  ) {
+    const parts = text.split(/\s+/);
+    if (parts.length > 1) {
+      const arg = parts[1].toLowerCase();
+      let targetTz = "";
+      if (arg === "wib" || arg === "jakarta" || arg === "utc+7" || arg === "7") targetTz = "Asia/Jakarta";
+      else if (arg === "wita" || arg === "makassar" || arg === "bali" || arg === "utc+8" || arg === "8") targetTz = "Asia/Makassar";
+      else if (arg === "wit" || arg === "jayapura" || arg === "papua" || arg === "utc+9" || arg === "9") targetTz = "Asia/Jayapura";
+      else if (arg === "utc" || arg === "gmt" || arg === "0") targetTz = "UTC";
+
+      if (targetTz) {
+        await setUserTimezone(env, userId, targetTz);
+        const meta = TIMEZONE_OPTIONS[targetTz] || { name: targetTz, short: targetTz, flag: "🌐" };
+        const nowFormatted = formatUserDateTime(new Date(), targetTz);
+        await sendText(env, chatId,
+          `✅ *Zona Waktu Berhasil Diatur ke ${meta.short}!*\n\n` +
+          `• Zona Waktu: *${meta.flag} ${meta.name}* (${targetTz})\n` +
+          `• Waktu Lokal Anda Sekarang: *${nowFormatted}*\n` +
+          `• Reset Kuota Harian: Pukul 00:00 ${meta.short}`,
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "🕒 Buka Pengaturan Zona Waktu", callback_data: "menu_timezone" }],
+                [{ text: "🔙 Menu Utama", callback_data: "menu_home" }]
+              ]
+            }
+          }
+        );
+        return;
+      }
+    }
+    await sendTimezoneMenu(env, chatId, userId);
+    return;
+  }
+
   // Perintah Karyawan AI
   if (text.startsWith("/karyawan") || text.startsWith("/staff") || text.startsWith("/tim") || lowerText === "karyawan ai") {
     const activeRole = await getUserRole(env, userId);
@@ -1553,6 +1906,7 @@ async function handleMessage(env, message) {
       "• /start : Buka menu interaktif modern\n" +
       "• /karyawan : Pilih Karyawan AI spesialis Anda\n" +
       "• /website : Daftar Website Utama & Katalog\n" +
+      "• /timezone : Atur zona waktu sesuai lokasi Anda (WIB, WITA, WIT, GPS)\n" +
       "• /usage : Cek sisa kuota harian pesan Anda\n" +
       "• /reset : Reset riwayat percakapan pendek\n" +
       "• /forget : Hapus memori jangka panjang AI\n";
@@ -1686,8 +2040,9 @@ async function handleMessage(env, message) {
       return;
     }
     const targetId = parts[1].trim();
-    await env.DB.prepare("DELETE FROM usage_daily WHERE telegram_id=? AND usage_date=?").bind(targetId, today()).run();
-    await sendText(env, chatId, `✅ Kuota hari ini untuk pengguna ID ${targetId} telah berhasil direset.`);
+    const targetTz = await getUserTimezone(env, targetId);
+    await env.DB.prepare("DELETE FROM usage_daily WHERE telegram_id=? AND usage_date=?").bind(targetId, today(targetTz)).run();
+    await sendText(env, chatId, `✅ Kuota hari ini (${today(targetTz)}) untuk pengguna ID ${targetId} telah berhasil direset.`);
     return;
   }
 
@@ -1883,8 +2238,10 @@ async function handleMessage(env, message) {
     return;
   }
   if (text.startsWith("/usage") || text.startsWith("/kuota")) {
+    const userTz = await getUserTimezone(env, userId);
+    const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz, flag: "🌐" };
     const row = await env.DB.prepare("SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?")
-      .bind(userId, today()).first();
+      .bind(userId, today(userTz)).first();
     const limit = await getDailyLimit(env);
     const count = Number(row?.message_count || 0);
     const remaining = Math.max(0, limit - count);
@@ -1894,7 +2251,9 @@ async function handleMessage(env, message) {
       await sendText(env, chatId,
         `📊 *Status Penggunaan & Kuota (Akun Administrator)*\n\n` +
         `• Akun Anda: Tidak terbatas (Unlimited)\n` +
-        `• Kuota pengguna reguler: ${limit} pesan/hari (${isCustom ? "Kustom D1" : "Default Cloudflare"})\n\n` +
+        `• Kuota pengguna reguler: ${limit} pesan/hari (${isCustom ? "Kustom D1" : "Default Cloudflare"})\n` +
+        `• Zona waktu aktif: ${tzMeta.flag} ${tzMeta.name} (${userTz})\n` +
+        `• Waktu lokal saat ini: ${formatUserDateTime(new Date(), userTz)}\n\n` +
         `Gunakan /setkuota <jumlah> untuk mengubah batas kuota pengguna, atau /getkuota untuk melihat statistik lengkap.`
       );
     } else {
@@ -1902,7 +2261,8 @@ async function handleMessage(env, message) {
         `📊 *Kuota Penggunaan Anda Hari Ini:*\n\n` +
         `• Terpakai: ${count}/${limit} pesan\n` +
         `• Sisa kuota: ${remaining} pesan\n` +
-        `• Reset kuota: Setiap hari pukul 00:00 UTC`
+        `• Zona waktu: ${tzMeta.flag} ${tzMeta.name}\n` +
+        `• Reset kuota: Setiap hari pukul 00:00 ${tzMeta.short}`
       );
     }
     return;
@@ -1910,7 +2270,7 @@ async function handleMessage(env, message) {
   if (text.startsWith("/myid") || text.startsWith("/id")) {
     await sendText(env, chatId,
       `🆔 *Informasi Akun Telegram Anda:*\n\n` +
-      `• ID Telegram: \`${userId}\`\n` +
+      "• ID Telegram: `" + userId + "`\n" +
       `• Status: ${admin ? "✅ Administrator" : "Pengguna biasa"}\n\n` +
       (admin
         ? "Anda memiliki akses administrator penuh."
@@ -1962,9 +2322,9 @@ async function handleMessage(env, message) {
     } else {
       await sendText(env, chatId,
         `⚠️ Perintah ini khusus administrator.\n\n` +
-        `🆔 ID Telegram Anda: \`${userId}\`\n\n` +
+        "🆔 ID Telegram Anda: `" + userId + "`\n\n" +
         `Cara mengaktifkan akun Anda sebagai Admin:\n` +
-        `1. Salin ID Telegram Anda di atas: \`${userId}\`\n` +
+        "1. Salin ID Telegram Anda di atas: `" + userId + "`\n" +
         `2. Buka Cloudflare Dashboard > Workers & Pages > multimedia-ai-bot > Settings > Variables and Secrets.\n` +
         `3. Tambahkan / perbarui variabel ADMIN_TELEGRAM_IDS dengan nilai ID di atas.\n` +
         `4. Klik Save and Deploy.\n\n` +
@@ -1979,9 +2339,11 @@ async function handleMessage(env, message) {
     await sendText(env, chatId, "Bot sedang dalam pemeliharaan. Silakan coba beberapa saat lagi.");
     return;
   }
-  if (!await allowed(env, userId, admin)) {
+  const userTz = await getUserTimezone(env, userId);
+  if (!await allowed(env, userId, admin, userTz)) {
     const limit = await getDailyLimit(env);
-    await sendText(env, chatId, user.is_blocked ? "Akses Anda dibatasi administrator." : `Kuota harian Anda (${limit} pesan) telah habis. Coba lagi besok setelah reset harian.`);
+    const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz };
+    await sendText(env, chatId, user.is_blocked ? "Akses Anda dibatasi administrator." : `Kuota harian Anda (${limit} pesan) telah habis. Coba lagi besok setelah reset harian pukul 00:00 ${tzMeta.short}.`);
     return;
   }
 
@@ -2009,10 +2371,11 @@ async function handleMessage(env, message) {
       history,
       memory: user.long_memory || "",
       media: incoming.media,
-      role: userRole
+      role: userRole,
+      timezone: userTz
     });
 
-    await incrementUsage(env, userId);
+    await incrementUsage(env, userId, userTz);
     await saveMessage(env, userId, "user", incoming.prompt || "[Lampiran media]");
     await saveMessage(env, userId, "model", answer);
 
