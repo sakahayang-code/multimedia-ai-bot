@@ -316,7 +316,17 @@ async function handleSaveApiKey(env, chatId, newKey) {
   if (!test.ok) {
     await sendText(env, chatId,
       `❌ API Key tidak valid atau ditolak Google:\n${test.error}\n\n` +
-      "API Key tidak disimpan. Pastikan Anda menyalin API Key yang benar dari Google AI Studio, lalu coba lagi dengan /setkey."
+      "Pastikan Anda menyalin API Key yang benar dari Google AI Studio:\n" +
+      "https://aistudio.google.com/\n\n" +
+      "Silakan coba lagi dengan mengirimkan API Key yang valid atau gunakan /setkey.",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🌐 Buka Google AI Studio", url: "https://aistudio.google.com/" }],
+            [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
+          ]
+        }
+      }
     );
     return;
   }
@@ -870,8 +880,18 @@ async function handleCallbackQuery(env, query) {
       `• Key aktif: \`${maskKey(currentKey)}\`\n` +
       `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret)"}\n\n` +
       "Silakan kirimkan API Key Gemini baru Anda pada chat ini.\n\n" +
+      "🌐 *Dapatkan API Key Gratis di Google AI Studio:*\n" +
+      "https://aistudio.google.com/\n\n" +
       "• Ketik /cancel untuk membatalkan.\n" +
-      "• Ketik /resetkey untuk kembali ke default Cloudflare."
+      "• Ketik /resetkey untuk kembali ke default Cloudflare.",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🌐 Buka Google AI Studio", url: "https://aistudio.google.com/" }],
+            [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
+          ]
+        }
+      }
     );
     return;
   }
@@ -1275,10 +1295,20 @@ async function handleMessage(env, message) {
       `• Key aktif: \`${maskKey(currentKey)}\`\n` +
       `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret)"}\n\n` +
       `Silakan kirimkan API Key Gemini baru Anda sekarang pada chat ini.\n\n` +
+      `🌐 *Dapatkan API Key di Google AI Studio:*\n` +
+      `https://aistudio.google.com/\n\n` +
       `Tips:\n` +
       `• Ketik /cancel untuk membatalkan.\n` +
       `• Ketik /resetkey untuk kembali menggunakan API Key default dari Cloudflare.\n` +
-      `• Anda juga bisa langsung mengetik: /setkey <API_KEY>`
+      `• Anda juga bisa langsung mengetik: /setkey <API_KEY>`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🌐 Buka Google AI Studio", url: "https://aistudio.google.com/" }],
+            [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
+          ]
+        }
+      }
     );
     return;
   }
@@ -1294,8 +1324,17 @@ async function handleMessage(env, message) {
       `🔑 *Status API Key Gemini*\n\n` +
       `• Key aktif: \`${maskKey(currentKey)}\`\n` +
       `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret)"}\n` +
-      `• Model: ${env.GEMINI_MODEL || "gemini-3.8-flash"}\n\n` +
-      `Gunakan /setkey untuk mengganti atau /resetkey untuk kembali ke default.`
+      `• Model: ${env.GEMINI_MODEL || "gemini-3.8-flash"}\n` +
+      `• Portal: https://aistudio.google.com/\n\n` +
+      `Gunakan /setkey untuk mengganti atau /resetkey untuk kembali ke default.`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🌐 Buka Google AI Studio", url: "https://aistudio.google.com/" }],
+            [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
+          ]
+        }
+      }
     );
     return;
   }
@@ -1521,6 +1560,7 @@ small{color:#a8b5ca}@media(max-width:600px){main{padding:14px}.tablewrap{overflo
 <p id="quotaMsg" class="muted"></p></div>
 <div class="panel"><h3>Pengaturan API Key Gemini</h3>
 <p class="muted">Key aktif: <strong id="activeKey" style="color:#60a5fa">—</strong> (<span id="keySource">—</span>) &bull; Model: <span id="activeModel">—</span></p>
+<p class="muted">Dapatkan API Key di <a href="https://aistudio.google.com/" target="_blank" style="color:#60a5fa;text-decoration:underline">Google AI Studio (https://aistudio.google.com/)</a></p>
 <input id="newKey" placeholder="Tempel API Key baru (AIzaSy...) atau kosongkan untuk reset" />
 <button onclick="saveKey()">Simpan / Update API Key</button>
 <button onclick="resetKey()" style="background:#475569;margin-top:6px">Reset ke Default Cloudflare</button>

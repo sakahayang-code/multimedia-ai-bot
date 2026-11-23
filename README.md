@@ -35,7 +35,7 @@ Telegram AI bot berbasis Cloudflare Workers + D1 + Gemini API. Source code dikel
 - GitHub
 - Cloudflare
 - Telegram
-- Google AI Studio (Gemini API key)
+- Google AI Studio (Gemini API key: https://aistudio.google.com/)
 
 ## B. Buat bot Telegram
 1. Buka Telegram, cari `@BotFather`.
