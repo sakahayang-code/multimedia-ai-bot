@@ -5,7 +5,7 @@ Telegram AI bot berbasis Cloudflare Workers + D1 + Gemini API. Source code dikel
 ## Fitur Utama
 - **UI Modern**: Hero banner visual & tombol menu grid 2-kolom yang interaktif
 - **Chat AI (Mode Asisten Umum)**: Mode default untuk tanya jawab harian, analisis gambar, dokumen PDF, transkripsi audio, dan coding
-- **Divisi Karyawan AI (Khusus Panel Administrator)**:
+- **Divisi Karyawan AI (6 Staf Spesialis)**:
   - 🎵 **Konten TikTok Affiliate**: Hook FYP, naskah video review, copywriting keranjang kuning, hashtag tren
   - 🛍️ **Konten Shopee Affiliate**: Copywriting racun Shopee, promo diskon/voucher/gratis ongkir, Shopee Video & Live
   - 📱 **Konten Facebook**: Postingan feed interaktif/viral, Facebook Stories, FB Reels & storytelling
@@ -15,7 +15,7 @@ Telegram AI bot berbasis Cloudflare Workers + D1 + Gemini API. Source code dikel
 - **Telegram Webhook**: Secret-token validation & pemrosesan cepat
 - **Gemini AI**: Model multimodal dengan fallback otomatis & retry loop
 - **Memori Percakapan**: Memori konteks aktif dan ringkasan jangka panjang per pengguna
-- **Menu & Navigasi**: `/start`, `/help`, `/website`, `/reset`, `/forget`, `/usage`, `/myid`, dan `/admin` (khusus admin: `/karyawan`, `/setkey`, `/setkuota`, dll)
+- **Menu & Navigasi**: `/start`, `/help`, `/karyawan`, `/website`, `/reset`, `/forget`, `/usage`, `/myid`, dan `/admin` (khusus admin: `/setkey`, `/setkuota`, dll)
 - **Fitur "Daftar Website"**: Website Utama & Website Katalog via inline keyboard & perintah admin
 - **Penggantian API Key Gemini**: Langsung via chat admin (`/setkey`, `/getkey`, `/resetkey`)
 - **Pengaturan Kuota Harian**: Langsung via chat admin (`/setkuota`, `/getkuota`, `/resetkuota`, `/resetuser`)
