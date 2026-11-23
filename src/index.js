@@ -1,4 +1,4 @@
-import { telegram, sendText, getTelegramFile } from "./lib/telegram.js";
+import { telegram, sendText, answerCallback, getTelegramFile } from "./lib/telegram.js";
 import {
   askGemini,
   summarizeMemory,
@@ -52,6 +52,71 @@ async function hasCustomDailyLimit(env) {
     return false;
   }
   return false;
+}
+
+async function getWebsites(env) {
+  let main = "";
+  let catalog = "";
+  try {
+    if (env.DB) {
+      const rows = await env.DB.prepare(
+        "SELECT key, value FROM settings WHERE key IN ('website_main', 'website_catalog')"
+      ).all();
+      for (const row of rows.results || []) {
+        if (row.key === "website_main") main = row.value.trim();
+        if (row.key === "website_catalog") catalog = row.value.trim();
+      }
+    }
+  } catch (e) {
+    console.error("Gagal mengambil data website:", e);
+  }
+  return {
+    main: main || env.WEBSITE_MAIN_URL || "",
+    catalog: catalog || env.WEBSITE_CATALOG_URL || ""
+  };
+}
+
+async function sendWebsitesMenu(env, chatId, admin) {
+  const { main, catalog } = await getWebsites(env);
+
+  let text = `🌐 Daftar Website\n\n` +
+    `1. 🏠 Website Utama:\n${main || "(Belum diatur)"}\n\n` +
+    `2. 📑 Website Katalog:\n${catalog || "(Belum diatur)"}\n\n`;
+
+  if (admin) {
+    text += `⚙️ Mode Admin: Klik tombol di bawah untuk membuka website atau mengubah alamat URL.`;
+  } else {
+    text += `Silakan klik tombol di bawah untuk mengunjungi website kami.`;
+  }
+
+  const inlineKeyboard = [];
+
+  // Tombol buka tautan jika sudah diatur
+  const visitRow = [];
+  if (main && /^https?:\/\//i.test(main)) {
+    visitRow.push({ text: "🏠 Buka Web Utama", url: main });
+  }
+  if (catalog && /^https?:\/\//i.test(catalog)) {
+    visitRow.push({ text: "📑 Buka Web Katalog", url: catalog });
+  }
+  if (visitRow.length > 0) inlineKeyboard.push(visitRow);
+
+  // Tombol aksi khusus admin
+  if (admin) {
+    inlineKeyboard.push([
+      { text: "✏️ Atur Website Utama", callback_data: "edit_web_main" },
+      { text: "✏️ Atur Website Katalog", callback_data: "edit_web_catalog" }
+    ]);
+    inlineKeyboard.push([
+      { text: "🗑️ Reset Daftar Website", callback_data: "reset_websites" }
+    ]);
+  }
+
+  const extra = inlineKeyboard.length > 0 ? {
+    reply_markup: { inline_keyboard: inlineKeyboard }
+  } : {};
+
+  await sendText(env, chatId, text, extra);
 }
 
 async function ensureUser(env, from) {
@@ -150,6 +215,74 @@ async function handleSaveApiKey(env, chatId, newKey) {
   );
 }
 
+async function handleCallbackQuery(env, query) {
+  if (!query?.from) return;
+  const chatId = query.message?.chat?.id;
+  const userId = String(query.from.id);
+  const admin = isAdmin(env, userId);
+  const data = query.data;
+
+  if (data === "menu_websites") {
+    await answerCallback(env, query.id, "Membuka Daftar Website...");
+    await sendWebsitesMenu(env, chatId, admin);
+    return;
+  }
+
+  if (data === "edit_web_main") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_website_main')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_website_main'
+    `).bind(`admin_state_${userId}`).run();
+
+    await sendText(env, chatId,
+      "✏️ Pengaturan Website Utama\n\n" +
+      "Silakan kirimkan alamat URL baru untuk Website Utama (contoh: https://toko-anda.com).\n\n" +
+      "• Ketik /cancel untuk membatalkan.\n" +
+      "• Atau gunakan perintah: /setweb main <URL>"
+    );
+    return;
+  }
+
+  if (data === "edit_web_catalog") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_website_catalog')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_website_catalog'
+    `).bind(`admin_state_${userId}`).run();
+
+    await sendText(env, chatId,
+      "✏️ Pengaturan Website Katalog\n\n" +
+      "Silakan kirimkan alamat URL baru untuk Website Katalog (contoh: https://katalog.toko-anda.com).\n\n" +
+      "• Ketik /cancel untuk membatalkan.\n" +
+      "• Atau gunakan perintah: /setweb katalog <URL>"
+    );
+    return;
+  }
+
+  if (data === "reset_websites") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id, "Daftar website dikosongkan.");
+    await env.DB.prepare("DELETE FROM settings WHERE key IN ('website_main', 'website_catalog')").run();
+    await sendText(env, chatId, "✅ Daftar Website berhasil dikosongkan.");
+    await sendWebsitesMenu(env, chatId, admin);
+    return;
+  }
+
+  await answerCallback(env, query.id);
+}
+
 async function handleMessage(env, message) {
   if (!message?.from || message.from.is_bot) return;
   const chatId = message.chat.id;
@@ -158,7 +291,7 @@ async function handleMessage(env, message) {
   const admin = isAdmin(env, userId);
   const text = (message.text || "").trim();
 
-  // Mode interaktif khusus Admin (misalnya menunggu input API Key atau Kuota baru)
+  // Mode interaktif khusus Admin
   if (admin) {
     const adminStateRow = await env.DB.prepare("SELECT value FROM settings WHERE key=?")
       .bind(`admin_state_${userId}`).first();
@@ -203,14 +336,102 @@ async function handleMessage(env, message) {
         return;
       }
     }
+
+    if (adminState === "awaiting_website_main") {
+      if (text.startsWith("/")) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      } else {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        let targetUrl = text.trim();
+        if (!/^https?:\/\//i.test(targetUrl)) targetUrl = "https://" + targetUrl;
+        await env.DB.prepare(`
+          INSERT INTO settings(key, value) VALUES('website_main', ?)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        `).bind(targetUrl).run();
+        await sendText(env, chatId, `✅ Website Utama berhasil diperbarui:\n${targetUrl}`);
+        await sendWebsitesMenu(env, chatId, admin);
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_website_catalog") {
+      if (text.startsWith("/")) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      } else {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        let targetUrl = text.trim();
+        if (!/^https?:\/\//i.test(targetUrl)) targetUrl = "https://" + targetUrl;
+        await env.DB.prepare(`
+          INSERT INTO settings(key, value) VALUES('website_catalog', ?)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        `).bind(targetUrl).run();
+        await sendText(env, chatId, `✅ Website Katalog berhasil diperbarui:\n${targetUrl}`);
+        await sendWebsitesMenu(env, chatId, admin);
+        return;
+      }
+    }
+  }
+
+  // Tampilkan menu Website saat diminta
+  const lowerText = text.toLowerCase();
+  if (
+    text.startsWith("/website") ||
+    text.startsWith("/web") ||
+    text.startsWith("/katalog") ||
+    lowerText === "daftar website" ||
+    lowerText === "daftar web"
+  ) {
+    await sendWebsitesMenu(env, chatId, admin);
+    return;
+  }
+
+  // Pengaturan Website via Perintah Teks
+  if (text.startsWith("/setweb")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length >= 3) {
+      const type = parts[1].toLowerCase();
+      let targetUrl = parts.slice(2).join("").trim();
+      if (!/^https?:\/\//i.test(targetUrl)) targetUrl = "https://" + targetUrl;
+
+      if (type === "main" || type === "utama") {
+        await env.DB.prepare(`
+          INSERT INTO settings(key, value) VALUES('website_main', ?)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        `).bind(targetUrl).run();
+        await sendText(env, chatId, `✅ Website Utama berhasil disimpan:\n${targetUrl}`);
+        await sendWebsitesMenu(env, chatId, admin);
+        return;
+      } else if (type === "catalog" || type === "katalog") {
+        await env.DB.prepare(`
+          INSERT INTO settings(key, value) VALUES('website_catalog', ?)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        `).bind(targetUrl).run();
+        await sendText(env, chatId, `✅ Website Katalog berhasil disimpan:\n${targetUrl}`);
+        await sendWebsitesMenu(env, chatId, admin);
+        return;
+      }
+    }
+    await sendWebsitesMenu(env, chatId, admin);
+    return;
   }
 
   if (text.startsWith("/start")) {
     let msg = `Halo ${message.from.first_name || ""}! Saya ${env.APP_NAME || "Multimedia AI Bot"}.\n\n` +
       "Saya bisa membantu chat AI, coding, analisis gambar, PDF, dan audio.\n\n" +
-      "Perintah:\n/chat - mulai bertanya\n/reset - reset konteks percakapan\n/forget - hapus memori jangka panjang\n/usage - cek kuota penggunaan\n/help - panduan";
+      "Perintah:\n" +
+      "/chat - mulai bertanya\n" +
+      "/website - lihat Daftar Website\n" +
+      "/reset - reset konteks percakapan\n" +
+      "/forget - hapus memori jangka panjang\n" +
+      "/usage - cek kuota penggunaan\n" +
+      "/help - panduan";
     if (admin) {
       msg += "\n\nPerintah Admin:\n" +
+        "/setweb - Atur Website Utama & Katalog\n" +
         "/setkuota - Atur batas kuota pengguna harian\n" +
         "/getkuota - Cek statistik & kuota pengguna\n" +
         "/resetkuota - Reset kuota ke default Cloudflare\n" +
@@ -219,25 +440,43 @@ async function handleMessage(env, message) {
         "/resetkey - Reset ke API Key default Cloudflare\n" +
         "/admin - Dashboard web & info admin";
     }
-    await sendText(env, chatId, msg);
+    await sendText(env, chatId, msg, {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "🌐 Daftar Website", callback_data: "menu_websites" }]
+        ]
+      }
+    });
     return;
   }
 
   if (text.startsWith("/help")) {
-    let msg = "Kirim teks, foto, file PDF, atau pesan suara. Untuk coding, tempel kode dan jelaskan masalahnya.\n/reset menghapus riwayat percakapan pendek.\n/forget menghapus memori jangka panjang.\n/usage cek kuota harian Anda.";
+    let msg = "Kirim teks, foto, file PDF, atau pesan suara. Untuk coding, tempel kode dan jelaskan masalahnya.\n" +
+      "/website menampilkan Daftar Website (Website Utama & Website Katalog).\n" +
+      "/reset menghapus riwayat percakapan pendek.\n" +
+      "/forget menghapus memori jangka panjang.\n" +
+      "/usage cek kuota harian Anda.";
     if (admin) {
       msg += "\n\nPerintah Khusus Administrator:\n" +
-        "• /setkuota <JUMLAH> : Atur batas kuota harian pengguna (contoh: /setkuota 50)\n" +
+        "• /setweb main <URL> : Atur Website Utama\n" +
+        "• /setweb katalog <URL> : Atur Website Katalog\n" +
+        "• /setkuota <JUMLAH> : Atur batas kuota harian pengguna\n" +
         "• /getkuota : Cek batas kuota pengguna & statistik pemakaian\n" +
         "• /resetkuota : Kembalikan batas kuota ke default Cloudflare\n" +
         "• /resetuser <ID> : Reset pemakaian hari ini untuk ID user tertentu\n" +
-        "• /setkey <KEY> : Ganti API Key Gemini bot langsung atau interaktif\n" +
+        "• /setkey <KEY> : Ganti API Key Gemini bot\n" +
         "• /getkey : Cek status & sumber API Key yang aktif\n" +
         "• /resetkey : Hapus API Key kustom & kembali ke default Cloudflare\n" +
         "• /admin atau /dashboard : Tautan dashboard web admin\n" +
         "• /cancel : Batalkan input interaktif";
     }
-    await sendText(env, chatId, msg);
+    await sendText(env, chatId, msg, {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "🌐 Daftar Website", callback_data: "menu_websites" }]
+        ]
+      }
+    });
     return;
   }
 
@@ -460,6 +699,8 @@ async function handleMessage(env, message) {
         "👑 Menu Administrator Aktif\n\n" +
         `🌐 Tautan Dashboard Web Admin:\n${dashboardUrl}\n\n` +
         "Perintah Pengaturan Bot:\n" +
+        "• /website : Buka menu pengaturan Daftar Website\n" +
+        "• /setweb [main|katalog] <URL> : Atur URL Website\n" +
         "• /setkuota <JUMLAH> : Atur kuota pengguna non-admin\n" +
         "• /getkuota : Cek batas kuota & statistik pemakaian\n" +
         "• /resetkuota : Kembalikan batas kuota ke default\n" +
@@ -468,7 +709,14 @@ async function handleMessage(env, message) {
         "• /getkey : Cek API Key yang aktif\n" +
         "• /resetkey : Hapus key kustom (kembali ke default)\n" +
         "• /usage : Cek penggunaan & kuota\n" +
-        "• /dashboard : Tampilkan tautan dashboard web"
+        "• /dashboard : Tampilkan tautan dashboard web",
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "🌐 Daftar Website", callback_data: "menu_websites" }]
+            ]
+          }
+        }
       );
     } else {
       await sendText(env, chatId,
@@ -565,6 +813,13 @@ small{color:#a8b5ca}@media(max-width:600px){main{padding:14px}.tablewrap{overflo
 <div class="grid"><div class="card"><small>Total pengguna</small><div class="num" id="users">—</div></div>
 <div class="card"><small>Pesan hari ini</small><div class="num" id="messages">—</div></div>
 <div class="card"><small>Pengguna aktif hari ini</small><div class="num" id="active">—</div></div></div>
+<div class="panel"><h3>Pengaturan Daftar Website</h3>
+<p class="muted">1. Website Utama</p>
+<input id="webMain" placeholder="https://website-utama.com" style="margin-bottom:8px" />
+<p class="muted">2. Website Katalog</p>
+<input id="webCatalog" placeholder="https://katalog.website.com" style="margin-bottom:8px" />
+<button onclick="saveWebsites()">Simpan Daftar Website</button>
+<p id="webMsg" class="muted"></p></div>
 <div class="panel"><h3>Pengaturan Kuota Pengguna Non-Admin</h3>
 <p class="muted">Batas kuota harian saat ini: <strong id="activeQuota" style="color:#60a5fa">—</strong> pesan/hari (<span id="quotaSource">—</span>)</p>
 <input id="newQuota" type="number" placeholder="Masukkan batas kuota baru (contoh: 50)" />
@@ -584,8 +839,11 @@ const auth="Basic "+btoa("admin:"+prompt("Masukkan password admin Cloudflare"));
 async function api(path,opts={}){const r=await fetch(path,{...opts,headers:{Authorization:auth,"Content-Type":"application/json",...(opts.headers||{})}});if(!r.ok){const err=await r.json().catch(()=>({}));throw new Error(err.error||"Akses gagal: "+r.status);}return r.json()}
 async function load(){try{const d=await api("/admin/api/stats");users.textContent=d.users;messages.textContent=d.messages;active.textContent=d.active;
 const u=await api("/admin/api/users");list.innerHTML=u.users.map(x=>'<tr><td>'+x.telegram_id+'</td><td>'+esc(x.first_name)+'</td><td>@'+esc(x.username)+'</td><td>'+(x.is_blocked?'Diblokir':'Aktif')+'</td></tr>').join("");
+await loadWebsites();
 await loadKey();
 await loadQuota();}catch(e){status.textContent=e.message}}
+async function loadWebsites(){try{const w=await api("/admin/api/websites");document.getElementById("webMain").value=w.main||"";document.getElementById("webCatalog").value=w.catalog||"";}catch(e){}}
+async function saveWebsites(){const m=document.getElementById("webMain").value.trim();const c=document.getElementById("webCatalog").value.trim();webMsg.textContent="Menyimpan...";try{await api("/admin/api/websites",{method:"POST",body:JSON.stringify({main:m,catalog:c})});webMsg.textContent="Daftar website berhasil disimpan!";}catch(e){webMsg.textContent=e.message;}}
 async function loadQuota(){try{const q=await api("/admin/api/quota");activeQuota.textContent=q.limit;quotaSource.textContent=q.isCustom?"Kustom (D1)":"Default (Cloudflare)";}catch(e){}}
 async function saveQuota(){const v=document.getElementById("newQuota").value.trim();if(!v){quotaMsg.textContent="Masukkan angka kuota terlebih dahulu.";return;}quotaMsg.textContent="Menyimpan...";try{await api("/admin/api/quota",{method:"POST",body:JSON.stringify({limit:v})});quotaMsg.textContent="Batas kuota berhasil diubah!";document.getElementById("newQuota").value="";await loadQuota();}catch(e){quotaMsg.textContent=e.message;}}
 async function resetQuota(){if(!confirm("Reset kuota ke default Cloudflare?"))return;quotaMsg.textContent="Mereset...";try{await api("/admin/api/quota",{method:"POST",body:JSON.stringify({reset:true})});quotaMsg.textContent="Berhasil direset ke default Cloudflare!";await loadQuota();}catch(e){quotaMsg.textContent=e.message;}}
@@ -609,6 +867,29 @@ async function adminApi(request, env, pathname) {
   if (pathname === "/admin/api/users" && request.method === "GET") {
     const { results } = await env.DB.prepare("SELECT telegram_id, username, first_name, is_blocked FROM users ORDER BY last_seen DESC LIMIT 100").all();
     return json({ users: results });
+  }
+  if (pathname === "/admin/api/websites" && request.method === "GET") {
+    const data = await getWebsites(env);
+    return json(data);
+  }
+  if (pathname === "/admin/api/websites" && request.method === "POST") {
+    const body = await request.json();
+    let main = String(body.main || "").trim();
+    let catalog = String(body.catalog || "").trim();
+    if (main && !/^https?:\/\//i.test(main)) main = "https://" + main;
+    if (catalog && !/^https?:\/\//i.test(catalog)) catalog = "https://" + catalog;
+
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES('website_main', ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(main).run();
+
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES('website_catalog', ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(catalog).run();
+
+    return json({ ok: true, main, catalog });
   }
   if (pathname === "/admin/api/quota" && request.method === "GET") {
     const limit = await getDailyLimit(env);
@@ -681,6 +962,7 @@ export default {
       const update = await request.json();
       try {
         if (update.message) await handleMessage(env, update.message);
+        if (update.callback_query) await handleCallbackQuery(env, update.callback_query);
         return json({ ok: true });
       } catch (e) {
         console.error("Webhook error", e);

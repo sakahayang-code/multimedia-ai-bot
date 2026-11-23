@@ -13,10 +13,24 @@ export async function sendText(env, chatId, text, extra = {}) {
   // Telegram message text is limited; split conservatively.
   const chunks = [];
   for (let i = 0; i < text.length; i += 3900) chunks.push(text.slice(i, i + 3900));
-  for (const chunk of chunks) {
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    const chunkExtra = (i === chunks.length - 1) ? extra : {};
     await telegram(env, "sendMessage", {
-      chat_id: chatId, text: chunk, disable_web_page_preview: true, ...extra
+      chat_id: chatId, text: chunk, disable_web_page_preview: true, ...chunkExtra
     });
+  }
+}
+
+export async function answerCallback(env, callbackQueryId, text = "", showAlert = false) {
+  try {
+    await telegram(env, "answerCallbackQuery", {
+      callback_query_id: callbackQueryId,
+      text,
+      show_alert: showAlert
+    });
+  } catch (e) {
+    console.error("answerCallback failed", e);
   }
 }
 
