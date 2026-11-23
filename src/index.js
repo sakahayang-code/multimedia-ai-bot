@@ -150,8 +150,8 @@ async function sendWebsitesMenu(env, chatId, admin) {
 async function sendStaffMenu(env, chatId, activeRole = "general") {
   const current = ROLE_CONFIG[activeRole] || ROLE_CONFIG.general;
 
-  let text = `👥 *Divisi Karyawan AI Multimediatama*\n\n` +
-    `Saat ini bertugas: *${current.title}* (${current.badge})\n\n` +
+  let text = `👥 *Divisi Karyawan AI (Panel Administrator)*\n\n` +
+    `Staf AI yang bertugas: *${current.title}* (${current.badge})\n\n` +
     "Pilih staf ahli AI yang ingin Anda tugaskan untuk mendampingi Anda:\n\n" +
     "1. 🎵 **Spesialis TikTok Affiliate**\n" +
     "   _Riset hook 3 detik, skrip video FYP, arahan scene & keranjang kuning_\n\n" +
@@ -165,6 +165,8 @@ async function sendStaffMenu(env, chatId, activeRole = "general") {
     "   _Draf surat resmi, email bisnis, notula rapat, & agenda kerja_\n\n" +
     "6. 💰 **Staff Keuangan & Akuntansi**\n" +
     "   _Kalkulasi HPP, margin laba, pencatatan cash flow, & budgeting_\n\n" +
+    "7. 🤖 **Mode Asisten Umum (Default)**\n" +
+    "   _Mode standar serbaguna untuk semua kebutuhan tanya jawab umum_\n\n" +
     "Klik tombol staf di bawah untuk mengaktifkan:";
 
   const inlineKeyboard = [
@@ -184,7 +186,8 @@ async function sendStaffMenu(env, chatId, activeRole = "general") {
       { text: `${activeRole === "general" ? "✅ " : ""}🤖 Mode Asisten Umum (Default)`, callback_data: "set_role_general" }
     ],
     [
-      { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
+      { text: "👑 Panel Admin", callback_data: "menu_admin" },
+      { text: "🔙 Menu Utama", callback_data: "menu_home" }
     ]
   ];
 
@@ -203,7 +206,7 @@ async function sendStartMenu(env, chatId, user, admin) {
   const inlineKeyboard = [
     [
       { text: "💬 Chat AI", callback_data: "menu_chat" },
-      { text: "👥 Karyawan AI", callback_data: "menu_staff" }
+      { text: "ℹ️ Informasi", callback_data: "menu_info" }
     ],
     [
       { text: "🛠️ Layanan", callback_data: "menu_services" },
@@ -214,7 +217,6 @@ async function sendStartMenu(env, chatId, user, admin) {
       { text: "⚙️ Pengaturan", callback_data: "menu_settings" }
     ],
     [
-      { text: "ℹ️ Informasi", callback_data: "menu_info" },
       { text: "ℹ️ Tentang Bot", callback_data: "menu_about" }
     ]
   ];
@@ -341,8 +343,12 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
-  // Submenu: Karyawan AI
+  // Submenu: Karyawan AI (Khusus Administrator)
   if (data === "menu_staff") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Fitur Karyawan AI hanya ada di Panel Administrator!", true);
+      return;
+    }
     await answerCallback(env, query.id);
     const activeRole = await getUserRole(env, userId);
     await sendStaffMenu(env, chatId, activeRole);
@@ -351,6 +357,10 @@ async function handleCallbackQuery(env, query) {
 
   // Pilih Karyawan: TikTok Affiliate
   if (data === "set_role_tiktok_affiliate") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Fitur ini khusus administrator!", true);
+      return;
+    }
     await setUserRole(env, userId, "tiktok_affiliate");
     await answerCallback(env, query.id, "Spesialis TikTok Affiliate diaktifkan!");
     await sendText(env, chatId,
@@ -367,7 +377,7 @@ async function handleCallbackQuery(env, query) {
           inline_keyboard: [
             [{ text: "💬 Mulai Buat Konten", callback_data: "menu_chat" }],
             [{ text: "👥 Ganti Karyawan Lain", callback_data: "menu_staff" }],
-            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
+            [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
           ]
         }
       }
@@ -377,6 +387,10 @@ async function handleCallbackQuery(env, query) {
 
   // Pilih Karyawan: Shopee Affiliate
   if (data === "set_role_shopee_affiliate") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Fitur ini khusus administrator!", true);
+      return;
+    }
     await setUserRole(env, userId, "shopee_affiliate");
     await answerCallback(env, query.id, "Spesialis Shopee Affiliate diaktifkan!");
     await sendText(env, chatId,
@@ -393,7 +407,7 @@ async function handleCallbackQuery(env, query) {
           inline_keyboard: [
             [{ text: "💬 Mulai Buat Konten", callback_data: "menu_chat" }],
             [{ text: "👥 Ganti Karyawan Lain", callback_data: "menu_staff" }],
-            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
+            [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
           ]
         }
       }
@@ -403,6 +417,10 @@ async function handleCallbackQuery(env, query) {
 
   // Pilih Karyawan: Konten Facebook
   if (data === "set_role_facebook_content") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Fitur ini khusus administrator!", true);
+      return;
+    }
     await setUserRole(env, userId, "facebook_content");
     await answerCallback(env, query.id, "Spesialis Konten Facebook diaktifkan!");
     await sendText(env, chatId,
@@ -418,7 +436,7 @@ async function handleCallbackQuery(env, query) {
           inline_keyboard: [
             [{ text: "💬 Mulai Buat Konten", callback_data: "menu_chat" }],
             [{ text: "👥 Ganti Karyawan Lain", callback_data: "menu_staff" }],
-            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
+            [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
           ]
         }
       }
@@ -428,6 +446,10 @@ async function handleCallbackQuery(env, query) {
 
   // Pilih Karyawan: Tim IT
   if (data === "set_role_it_team") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Fitur ini khusus administrator!", true);
+      return;
+    }
     await setUserRole(env, userId, "it_team");
     await answerCallback(env, query.id, "Tim IT & Developer diaktifkan!");
     await sendText(env, chatId,
@@ -444,7 +466,7 @@ async function handleCallbackQuery(env, query) {
           inline_keyboard: [
             [{ text: "💬 Mulai Konsultasi IT", callback_data: "menu_chat" }],
             [{ text: "👥 Ganti Karyawan Lain", callback_data: "menu_staff" }],
-            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
+            [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
           ]
         }
       }
@@ -454,6 +476,10 @@ async function handleCallbackQuery(env, query) {
 
   // Pilih Karyawan: Sekretaris
   if (data === "set_role_secretary") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Fitur ini khusus administrator!", true);
+      return;
+    }
     await setUserRole(env, userId, "secretary");
     await answerCallback(env, query.id, "Sekretaris Eksekutif diaktifkan!");
     await sendText(env, chatId,
@@ -470,7 +496,7 @@ async function handleCallbackQuery(env, query) {
           inline_keyboard: [
             [{ text: "💬 Buat Dokumen / Surat", callback_data: "menu_chat" }],
             [{ text: "👥 Ganti Karyawan Lain", callback_data: "menu_staff" }],
-            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
+            [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
           ]
         }
       }
@@ -480,6 +506,10 @@ async function handleCallbackQuery(env, query) {
 
   // Pilih Karyawan: Staff Keuangan
   if (data === "set_role_finance") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Fitur ini khusus administrator!", true);
+      return;
+    }
     await setUserRole(env, userId, "finance");
     await answerCallback(env, query.id, "Staff Keuangan diaktifkan!");
     await sendText(env, chatId,
@@ -496,7 +526,7 @@ async function handleCallbackQuery(env, query) {
           inline_keyboard: [
             [{ text: "💬 Mulai Hitung Keuangan", callback_data: "menu_chat" }],
             [{ text: "👥 Ganti Karyawan Lain", callback_data: "menu_staff" }],
-            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
+            [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
           ]
         }
       }
@@ -509,13 +539,13 @@ async function handleCallbackQuery(env, query) {
     await setUserRole(env, userId, "general");
     await answerCallback(env, query.id, "Mode Asisten Umum diaktifkan!");
     await sendText(env, chatId,
-      "🤖 *Mode Asisten Cerdas Umum Aktif!*\n\n" +
-      "Anda telah kembali ke mode asisten umum. Saya siap membantu segala kebutuhan tanya jawab harian, analisis multimedia, dan percakapan serbaguna.",
+      "🤖 *Mode Asisten Cerdas Umum (Default) Aktif!*\n\n" +
+      "Anda telah mengaktifkan mode asisten umum. Bot siap membantu segala kebutuhan tanya jawab harian, analisis multimedia (foto, PDF, suara), coding, dan percakapan serbaguna.\n\n" +
+      "Silakan ketik pertanyaan atau kirimkan file Anda langsung pada chat ini!",
       {
         reply_markup: {
           inline_keyboard: [
-            [{ text: "💬 Mulai Obrolan", callback_data: "menu_chat" }],
-            [{ text: "👥 Pilih Karyawan AI", callback_data: "menu_staff" }],
+            ...(admin ? [[{ text: "👑 Panel Administrator", callback_data: "menu_admin" }]] : []),
             [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
           ]
         }
@@ -524,26 +554,25 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
-  // Submenu: Chat AI
+  // Submenu: Chat AI (Fungsi sama dengan Mode Asisten Umum / Default)
   if (data === "menu_chat") {
-    await answerCallback(env, query.id);
-    const activeRole = await getUserRole(env, userId);
-    const current = ROLE_CONFIG[activeRole] || ROLE_CONFIG.general;
+    await setUserRole(env, userId, "general");
+    await answerCallback(env, query.id, "Mode Chat AI (Asisten Umum) Aktif!");
 
     await sendText(env, chatId,
-      `💬 *Mode Chat Aktif (${current.badge})*\n\n` +
-      `Staf AI yang bertugas saat ini: *${current.title}*\n\n` +
-      "Anda dapat langsung bertanya apa saja kepada saya:\n" +
-      "• 📝 **Teks:** Pertanyaan, ide konten, copywriting, coding, hitungan\n" +
-      "• 🖼️ **Foto/Gambar:** Analisis produk, baca struk/dokumen (OCR)\n" +
-      "• 📑 **PDF:** Ringkasan laporan, dokumen, proposal\n" +
-      "• 🎙️ **Voice Note / Audio:** Transkripsi dan ringkasan suara\n\n" +
-      "Silakan ketik pertanyaan atau kirimkan lampiran Anda langsung pada chat ini!",
+      "🤖 *Mode Chat AI (Asisten Umum) Aktif!*\n\n" +
+      "Saya adalah **Asisten Cerdas Umum (Default)** yang siap membantu Anda dalam:\n" +
+      "• 📝 **Tanya Jawab & Teks:** Penjelasan materi, ide kreatif, copywriting, dan riset\n" +
+      "• 💻 **Coding & Debugging:** Solusi algoritma, penulisan kode, perbaikan error\n" +
+      "• 🖼️ **Analisis Foto & Gambar:** Baca teks gambar (OCR), penjelasan visual\n" +
+      "• 📑 **Dokumen PDF:** Ringkasan laporan, intisari dokumen\n" +
+      "• 🎙️ **Pesan Suara / Audio:** Transkripsi suara dan ringkasan isi audio\n\n" +
+      "💡 *Cara Mulai:* Silakan langsung ketik pesan teks atau kirimkan file lampiran Anda di chat ini!",
       {
         reply_markup: {
           inline_keyboard: [
-            [{ text: "👥 Ganti Karyawan AI", callback_data: "menu_staff" }],
             [{ text: "🔄 Reset Obrolan", callback_data: "action_reset" }],
+            ...(admin ? [[{ text: "👑 Panel Administrator", callback_data: "menu_admin" }]] : []),
             [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
           ]
         }
@@ -556,26 +585,28 @@ async function handleCallbackQuery(env, query) {
   if (data === "menu_info") {
     await answerCallback(env, query.id);
     const totalUsers = await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first();
-    const activeRole = await getUserRole(env, userId);
+    const activeRole = admin ? await getUserRole(env, userId) : "general";
     const current = ROLE_CONFIG[activeRole] || ROLE_CONFIG.general;
+
+    const infoButtons = [
+      [{ text: "📊 Cek Kuota Penggunaan", callback_data: "check_usage" }]
+    ];
+    if (admin) {
+      infoButtons.push([{ text: "👑 Panel Administrator", callback_data: "menu_admin" }]);
+    }
+    infoButtons.push([{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]);
 
     await sendText(env, chatId,
       "ℹ️ *Informasi Sistem & Bot*\n\n" +
       "• 🤖 **Nama Bot:** Multimediatama Ai Bot\n" +
       `• ⚡ **Mesin AI:** Google Gemini (${env.GEMINI_MODEL || "gemini-3.8-flash"})\n` +
-      `• 💼 **Karyawan AI Aktif:** ${current.badge}\n` +
+      (admin ? `• 💼 **Karyawan AI Aktif:** ${current.badge}\n` : "") +
       "• 🌐 **Infrastruktur:** Cloudflare Workers Edge Network + D1 Database\n" +
       "• 🟢 **Status Sistem:** Berjalan Normal (24/7 Online)\n" +
       `• 👥 **Total Pengguna:** ${totalUsers?.n || 0} pengguna terdaftar\n\n` +
       "Multimediatama Ai Bot dirancang untuk memberikan respons cerdas, cepat, dan hemat kuota.",
       {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "👥 Divisi Karyawan AI", callback_data: "menu_staff" }],
-            [{ text: "📊 Cek Kuota Penggunaan", callback_data: "check_usage" }],
-            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
-          ]
-        }
+        reply_markup: { inline_keyboard: infoButtons }
       }
     );
     return;
@@ -584,30 +615,30 @@ async function handleCallbackQuery(env, query) {
   // Submenu: Layanan
   if (data === "menu_services") {
     await answerCallback(env, query.id);
+    const serviceButtons = [
+      [{ text: "💬 Chat AI", callback_data: "menu_chat" }],
+      [{ text: "🌐 Buka Daftar Website", callback_data: "menu_websites" }]
+    ];
+    if (admin) {
+      serviceButtons.push([{ text: "👑 Panel Administrator", callback_data: "menu_admin" }]);
+    }
+    serviceButtons.push([{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]);
+
     await sendText(env, chatId,
       "🛠️ *Layanan Lengkap Multimediatama*\n\n" +
-      "1. 👥 **Divisi Karyawan AI Spesialis**\n" +
-      "   • TikTok Affiliate & Shopee Affiliate Specialist\n" +
-      "   • Facebook Content Specialist (Feed, Story, Reels)\n" +
-      "   • Tim IT, Sekretaris Eksekutif, & Staff Keuangan\n\n" +
-      "2. 💬 **Tanya Jawab AI Pintar 24/7**\n" +
+      "1. 💬 **Tanya Jawab AI Pintar 24/7**\n" +
       "   Membantu edukasi, penulisan, riset ide, dan konsultasi harian.\n\n" +
-      "3. 🖼️ **Analisis Visual & Gambar**\n" +
+      "2. 🖼️ **Analisis Visual & Gambar**\n" +
       "   Membaca teks dari gambar (OCR), mendeskripsikan foto produk, dan menganalisis grafik.\n\n" +
-      "4. 📑 **Analisis Dokumen PDF**\n" +
+      "3. 📑 **Analisis Dokumen PDF**\n" +
       "   Membaca dan merangkum dokumen penting dalam hitungan detik.\n\n" +
-      "5. 🎙️ **Transkripsi Suara (Audio AI)**\n" +
+      "4. 🎙️ **Transkripsi Suara (Audio AI)**\n" +
       "   Mengubah rekaman suara menjadi teks dan intisari poin penting.\n\n" +
-      "6. 🌐 **Portal Website Terintegrasi**\n" +
-      "   Akses mudah ke Website Utama dan Website Katalog resmi.",
+      "5. 🌐 **Portal Website Terintegrasi**\n" +
+      "   Akses mudah ke Website Utama dan Website Katalog resmi." +
+      (admin ? "\n\n6. 👥 **Divisi Karyawan AI (Khusus Administrator)**\n   Pilihan 6 karyawan AI spesialis (TikTok, Shopee, Facebook, IT, Sekretaris, Keuangan) di Panel Admin." : ""),
       {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "👥 Pilih Karyawan AI", callback_data: "menu_staff" }],
-            [{ text: "🌐 Buka Daftar Website", callback_data: "menu_websites" }],
-            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
-          ]
-        }
+        reply_markup: { inline_keyboard: serviceButtons }
       }
     );
     return;
@@ -616,28 +647,32 @@ async function handleCallbackQuery(env, query) {
   // Submenu: Panduan
   if (data === "menu_guide") {
     await answerCallback(env, query.id);
+    const guideButtons = [
+      [{ text: "💬 Chat AI Sekarang", callback_data: "menu_chat" }],
+      [{ text: "🌐 Daftar Website", callback_data: "menu_websites" }]
+    ];
+    if (admin) {
+      guideButtons.push([{ text: "👑 Panel Administrator", callback_data: "menu_admin" }]);
+    }
+    guideButtons.push([{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]);
+
     await sendText(env, chatId,
       "📖 *Panduan Penggunaan Bot*\n\n" +
       "Berikut adalah cara praktis menggunakan bot ini:\n" +
-      "• Gunakan menu **👥 Karyawan AI** untuk memilih spesialis yang sesuai dengan tugas Anda (TikTok, Shopee, Facebook, IT, Sekretaris, Keuangan).\n" +
-      "• Langsung ketik pertanyaan apa saja untuk mengobrol dengan AI.\n" +
-      "• Lampirkan file foto, PDF, atau voice note untuk analisis multimodal.\n\n" +
+      "• Gunakan menu **💬 Chat AI** untuk mengobrol dengan asisten umum (teks, pertanyaan, ide, coding, dll).\n" +
+      "• Lampirkan file foto, dokumen PDF, atau pesan suara untuk analisis otomatis.\n" +
+      "• Gunakan tombol **🌐 Daftar Website** untuk membuka tautan resmi.\n" +
+      (admin ? "• Khusus Administrator: Buka **👑 Panel Administrator** untuk mengakses Divisi Karyawan AI, API Key, kuota, dan website.\n\n" : "\n") +
       "*Daftar Perintah Cepat:*\n" +
       "• /start - Menampilkan menu utama bot modern\n" +
-      "• /karyawan - Memilih Karyawan AI spesialis\n" +
       "• /website - Membuka menu Website Utama & Katalog\n" +
       "• /usage - Cek kuota pemakaian harian\n" +
       "• /reset - Menghapus konteks chat aktif saat ini\n" +
       "• /forget - Menghapus memori jangka panjang AI\n" +
-      "• /help - Bantuan dan informasi umum",
+      "• /help - Bantuan dan informasi umum" +
+      (admin ? "\n• /admin - Panel Administrator\n• /karyawan - Divisi Karyawan AI (Khusus Admin)" : ""),
       {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "👥 Buka Karyawan AI", callback_data: "menu_staff" }],
-            [{ text: "💬 Coba Chat AI Sekarang", callback_data: "menu_chat" }],
-            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
-          ]
-        }
+        reply_markup: { inline_keyboard: guideButtons }
       }
     );
     return;
@@ -654,16 +689,13 @@ async function handleCallbackQuery(env, query) {
   if (data === "menu_settings") {
     await answerCallback(env, query.id);
     const limit = await getDailyLimit(env);
-    const activeRole = await getUserRole(env, userId);
+    const activeRole = admin ? await getUserRole(env, userId) : "general";
     const current = ROLE_CONFIG[activeRole] || ROLE_CONFIG.general;
     const row = await env.DB.prepare("SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?")
       .bind(userId, today()).first();
     const count = Number(row?.message_count || 0);
 
     const settingsButtons = [
-      [
-        { text: "👥 Ganti Karyawan AI", callback_data: "menu_staff" }
-      ],
       [
         { text: "🔄 Reset Obrolan Aktif", callback_data: "action_reset" },
         { text: "🗑️ Hapus Memori AI", callback_data: "action_forget" }
@@ -687,7 +719,7 @@ async function handleCallbackQuery(env, query) {
       "⚙️ *Pengaturan & Preferensi Akun*\n\n" +
       `• 🆔 **ID Telegram:** \`${userId}\`\n` +
       `• 👤 **Status Akun:** ${admin ? "👑 Administrator" : "Pengguna Biasa"}\n` +
-      `• 💼 **Karyawan AI Aktif:** ${current.badge}\n` +
+      (admin ? `• 💼 **Karyawan AI Aktif:** ${current.badge}\n` : "") +
       `• 📊 **Kuota Hari Ini:** ${admin ? "Tidak Terbatas (Unlimited)" : `${count}/${limit} pesan`}\n\n` +
       "Silakan pilih pengaturan di bawah ini:",
       {
@@ -700,24 +732,28 @@ async function handleCallbackQuery(env, query) {
   // Submenu: Tentang Bot
   if (data === "menu_about") {
     await answerCallback(env, query.id);
+    const aboutButtons = [
+      [{ text: "💬 Chat AI", callback_data: "menu_chat" }],
+      [{ text: "🌐 Kunjungi Website", callback_data: "menu_websites" }]
+    ];
+    if (admin) {
+      aboutButtons.push([{ text: "👑 Panel Administrator", callback_data: "menu_admin" }]);
+    }
+    aboutButtons.push([{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]);
+
     await sendText(env, chatId,
       "ℹ️ *Tentang Multimediatama Ai Bot*\n\n" +
-      "**Multimediatama Ai Bot** adalah ekosistem asisten kecerdasan buatan generasi modern lengkap dengan staf spesialis (TikTok Affiliate, Shopee Affiliate, Facebook Content, Tim IT, Sekretaris, dan Keuangan).\n\n" +
-      "✨ *Fitur Utama:*\n" +
-      "✅ Divisi Karyawan AI Spesialis Terintegrasi\n" +
-      "✅ AI Chat Cerdas dengan teknologi Gemini terbaru\n" +
-      "✅ Info & Layanan Lengkap 24/7\n" +
-      "✅ Mudah, Cepat, dan Praktis\n\n" +
-      "Versi: 2.1.0 (Enterprise Team Edition)\n" +
+      "**Multimediatama Ai Bot** adalah asisten kecerdasan buatan generasi modern berbasis teknologi Google Gemini terbaru.\n\n" +
+      "✨ *Fitur Unggulan:*\n" +
+      "✅ AI Chat Cerdas Serbaguna (Mode Asisten Umum)\n" +
+      "✅ Analisis Multimodal (Teks, Foto, Dokumen PDF, & Voice Note)\n" +
+      "✅ Akses Website Resmi Terintegrasi\n" +
+      "✅ Respons Cepat, Akurat, dan Hemat Kuota\n" +
+      (admin ? "✅ Divisi Karyawan AI Spesialis Terintegrasi di Panel Admin\n" : "") +
+      "\nVersi: 2.1.0 (Enterprise Edition)\n" +
       "© 2026 Multimediatama Ai. All rights reserved.",
       {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "👥 Divisi Karyawan AI", callback_data: "menu_staff" }],
-            [{ text: "🌐 Kunjungi Website", callback_data: "menu_websites" }],
-            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
-          ]
-        }
+        reply_markup: { inline_keyboard: aboutButtons }
       }
     );
     return;
@@ -737,6 +773,9 @@ async function handleCallbackQuery(env, query) {
       {
         reply_markup: {
           inline_keyboard: [
+            [
+              { text: "👥 Divisi Karyawan AI", callback_data: "menu_staff" }
+            ],
             [
               { text: "🔑 Ganti API Key Gemini", callback_data: "edit_key" },
               { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" }
@@ -1011,8 +1050,25 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // Perintah Karyawan AI
+  // Perintah Karyawan AI (Khusus Administrator)
   if (text.startsWith("/karyawan") || text.startsWith("/staff") || text.startsWith("/tim") || lowerText === "karyawan ai") {
+    if (!admin) {
+      await sendText(env, chatId,
+        "⚠️ *Fitur Khusus Administrator*\n\n" +
+        "Fitur Divisi Karyawan AI hanya tersedia pada **Panel Administrator**.\n" +
+        `ID Telegram Anda: \`${userId}\`\n\n` +
+        "Untuk memulai obrolan dengan asisten AI, silakan gunakan menu **💬 Chat AI** (Mode Asisten Umum).",
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "💬 Chat AI (Mode Asisten Umum)", callback_data: "menu_chat" }],
+              [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
+            ]
+          }
+        }
+      );
+      return;
+    }
     const activeRole = await getUserRole(env, userId);
     await sendStaffMenu(env, chatId, activeRole);
     return;
@@ -1068,13 +1124,14 @@ async function handleMessage(env, message) {
     let msg = "Kirim teks, foto, file PDF, atau pesan suara. Untuk coding, tempel kode dan jelaskan masalahnya.\n\n" +
       "Perintah yang tersedia:\n" +
       "• /start : Buka menu interaktif modern\n" +
-      "• /karyawan : Pilih Karyawan AI spesialis Anda\n" +
       "• /website : Daftar Website Utama & Katalog\n" +
       "• /usage : Cek sisa kuota harian pesan Anda\n" +
       "• /reset : Reset riwayat percakapan pendek\n" +
       "• /forget : Hapus memori jangka panjang AI\n";
     if (admin) {
       msg += "\n👑 *Perintah Khusus Administrator:*\n" +
+        "• /admin : Buka Panel Administrator\n" +
+        "• /karyawan : Pilih Karyawan AI spesialis\n" +
         "• /setweb main <URL> : Atur Website Utama\n" +
         "• /setweb katalog <URL> : Atur Website Katalog\n" +
         "• /setkuota <JUMLAH> : Atur batas kuota harian pengguna\n" +
@@ -1084,16 +1141,20 @@ async function handleMessage(env, message) {
         "• /setkey <KEY> : Ganti API Key Gemini bot\n" +
         "• /getkey : Cek status & sumber API Key yang aktif\n" +
         "• /resetkey : Hapus API Key kustom & kembali ke default Cloudflare\n" +
-        "• /admin atau /dashboard : Tautan dashboard web admin\n" +
         "• /cancel : Batalkan input interaktif";
     }
+    const helpButtons = [
+      [{ text: "💬 Chat AI", callback_data: "menu_chat" }],
+      [{ text: "🌐 Daftar Website", callback_data: "menu_websites" }]
+    ];
+    if (admin) {
+      helpButtons.push([{ text: "👑 Panel Administrator", callback_data: "menu_admin" }]);
+    }
+    helpButtons.push([{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]);
+
     await sendText(env, chatId, msg, {
       reply_markup: {
-        inline_keyboard: [
-          [{ text: "👥 Divisi Karyawan AI", callback_data: "menu_staff" }],
-          [{ text: "🌐 Daftar Website", callback_data: "menu_websites" }],
-          [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
-        ]
+        inline_keyboard: helpButtons
       }
     });
     return;
@@ -1382,7 +1443,7 @@ async function handleMessage(env, message) {
 
     await telegram(env, "sendChatAction", { chat_id: chatId, action: "typing" });
     const history = await getHistory(env, userId);
-    const userRole = await getUserRole(env, userId);
+    const userRole = admin ? await getUserRole(env, userId) : "general";
     const selectedRole = ROLE_CONFIG[userRole] || ROLE_CONFIG.general;
 
     const answer = await askGemini(env, {
