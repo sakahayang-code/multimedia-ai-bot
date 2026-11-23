@@ -107,14 +107,21 @@ async function setUserRole(env, userId, role) {
 async function getWebsites(env) {
   let main = "";
   let catalog = "";
+  let others = [];
   try {
     if (env.DB) {
       const rows = await env.DB.prepare(
-        "SELECT key, value FROM settings WHERE key IN ('website_main', 'website_catalog')"
+        "SELECT key, value FROM settings WHERE key IN ('website_main', 'website_catalog', 'website_others')"
       ).all();
       for (const row of rows.results || []) {
         if (row.key === "website_main") main = row.value.trim();
         if (row.key === "website_catalog") catalog = row.value.trim();
+        if (row.key === "website_others") {
+          try {
+            const parsed = JSON.parse(row.value);
+            if (Array.isArray(parsed)) others = parsed;
+          } catch {}
+        }
       }
     }
   } catch (e) {
@@ -122,19 +129,63 @@ async function getWebsites(env) {
   }
   return {
     main: main || env.WEBSITE_MAIN_URL || "",
-    catalog: catalog || env.WEBSITE_CATALOG_URL || ""
+    catalog: catalog || env.WEBSITE_CATALOG_URL || "",
+    others: others || []
   };
 }
 
+async function saveOtherWebsites(env, others) {
+  try {
+    if (env.DB) {
+      await env.DB.prepare(`
+        INSERT INTO settings(key, value) VALUES('website_others', ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+      `).bind(JSON.stringify(others)).run();
+    }
+  } catch (e) {
+    console.error("Gagal menyimpan website_others:", e);
+  }
+}
+
+async function addOtherWebsite(env, name, url) {
+  let cleanUrl = String(url || "").trim();
+  if (!/^https?:\/\//i.test(cleanUrl)) cleanUrl = "https://" + cleanUrl;
+  const cleanName = String(name || "").trim() || "Website";
+  const { others } = await getWebsites(env);
+  const newId = "web_" + Date.now() + "_" + Math.floor(Math.random() * 1000);
+  const item = { id: newId, name: cleanName, url: cleanUrl };
+  const updated = [...others, item];
+  await saveOtherWebsites(env, updated);
+  return { ok: true, item, others: updated };
+}
+
+async function deleteOtherWebsite(env, idOrName) {
+  const { others } = await getWebsites(env);
+  const query = String(idOrName || "").trim().toLowerCase();
+  const updated = others.filter(w => w.id !== idOrName && w.name.toLowerCase() !== query);
+  const removed = others.length - updated.length;
+  if (removed > 0) {
+    await saveOtherWebsites(env, updated);
+  }
+  return { ok: true, removed, others: updated };
+}
+
 async function sendWebsitesMenu(env, chatId, admin) {
-  const { main, catalog } = await getWebsites(env);
+  const { main, catalog, others } = await getWebsites(env);
 
   let text = `🌐 *Daftar Website Multimediatama*\n\n` +
     `1. 🏠 *Website Utama:*\n${main || "(Belum diatur)"}\n\n` +
     `2. 📑 *Website Katalog:*\n${catalog || "(Belum diatur)"}\n\n`;
 
+  if (others && others.length > 0) {
+    text += `*Daftar Website Lainnya:*\n`;
+    others.forEach((w, idx) => {
+      text += `${idx + 3}. 🌐 *${w.name}:*\n${w.url}\n\n`;
+    });
+  }
+
   if (admin) {
-    text += `⚙️ _Mode Administrator:_ Anda dapat membuka website atau mengubah tautan di bawah ini.`;
+    text += `⚙️ _Mode Administrator:_ Anda dapat membuka website, menambah website baru, atau mengubah tautan di bawah ini.`;
   } else {
     text += `Silakan klik tombol di bawah untuk mengunjungi website kami:`;
   }
@@ -150,13 +201,39 @@ async function sendWebsitesMenu(env, chatId, admin) {
   }
   if (visitRow.length > 0) inlineKeyboard.push(visitRow);
 
+  // Tombol untuk website tambahan (2 tombol per baris)
+  if (others && others.length > 0) {
+    for (let i = 0; i < others.length; i += 2) {
+      const row = [];
+      const item1 = others[i];
+      if (item1 && /^https?:\/\//i.test(item1.url)) {
+        row.push({ text: `🌐 ${item1.name}`, url: item1.url });
+      }
+      if (i + 1 < others.length) {
+        const item2 = others[i + 1];
+        if (item2 && /^https?:\/\//i.test(item2.url)) {
+          row.push({ text: `🌐 ${item2.name}`, url: item2.url });
+        }
+      }
+      if (row.length > 0) inlineKeyboard.push(row);
+    }
+  }
+
   if (admin) {
+    inlineKeyboard.push([
+      { text: "➕ Tambah Website Lain", callback_data: "add_website" }
+    ]);
     inlineKeyboard.push([
       { text: "✏️ Atur Website Utama", callback_data: "edit_web_main" },
       { text: "✏️ Atur Website Katalog", callback_data: "edit_web_catalog" }
     ]);
+    if (others && others.length > 0) {
+      inlineKeyboard.push([
+        { text: "🗑️ Hapus Website Lain", callback_data: "manage_other_websites" }
+      ]);
+    }
     inlineKeyboard.push([
-      { text: "🗑️ Reset Daftar Website", callback_data: "reset_websites" }
+      { text: "🗑️ Reset Semua Website", callback_data: "reset_websites" }
     ]);
   }
 
@@ -1018,15 +1095,88 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // Aksi Admin: Tambah Website Lain
+  if (data === "add_website") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_add_website')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_add_website'
+    `).bind(`admin_state_${userId}`).run();
+
+    await sendText(env, chatId,
+      "➕ *Tambah Website Lain*\n\n" +
+      "Silakan kirimkan nama dan alamat URL website baru yang ingin ditambahkan ke daftar.\n\n" +
+      "📌 *Format input:*\n" +
+      "`<Nama Website> | <URL>`\n\n" +
+      "Contoh:\n" +
+      "`Toko Shopee | https://shopee.co.id/toko-anda`\n" +
+      "`Blog Resmi | https://blog.multimediatama.com`\n\n" +
+      "• Ketik /cancel untuk membatalkan.\n" +
+      "• Atau gunakan perintah langsung:\n" +
+      "`/tambahweb <Nama> | <URL>`",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🔙 Batal & Kembali", callback_data: "menu_websites" }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  // Aksi Admin: Kelola / Hapus Website Lain
+  if (data === "manage_other_websites") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const { others } = await getWebsites(env);
+    if (!others || others.length === 0) {
+      await sendText(env, chatId, "Belum ada website lain yang tersimpan.");
+      await sendWebsitesMenu(env, chatId, admin);
+      return;
+    }
+    const keyboard = others.map(w => [
+      { text: `❌ Hapus: ${w.name}`, callback_data: `delweb_${w.id}` }
+    ]);
+    keyboard.push([{ text: "🔙 Kembali ke Daftar Website", callback_data: "menu_websites" }]);
+
+    await sendText(env, chatId,
+      "🗑️ *Pilih Website yang Ingin Dihapus*\n\n" +
+      "Klik tombol website di bawah ini untuk menghapusnya dari daftar:",
+      { reply_markup: { inline_keyboard: keyboard } }
+    );
+    return;
+  }
+
+  // Aksi Admin: Hapus Website Berdasarkan ID
+  if (data.startsWith("delweb_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
+      return;
+    }
+    const webId = data.slice(7);
+    const result = await deleteOtherWebsite(env, webId);
+    await answerCallback(env, query.id, result.removed > 0 ? "Website berhasil dihapus!" : "Website tidak ditemukan.");
+    await sendWebsitesMenu(env, chatId, admin);
+    return;
+  }
+
   // Aksi Admin: Reset Website
   if (data === "reset_websites") {
     if (!admin) {
       await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
       return;
     }
-    await answerCallback(env, query.id, "Daftar website dikosongkan.");
-    await env.DB.prepare("DELETE FROM settings WHERE key IN ('website_main', 'website_catalog')").run();
-    await sendText(env, chatId, "✅ Daftar Website berhasil dikosongkan.");
+    await answerCallback(env, query.id, "Semua website dikosongkan.");
+    await env.DB.prepare("DELETE FROM settings WHERE key IN ('website_main', 'website_catalog', 'website_others')").run();
+    await sendText(env, chatId, "✅ Semua daftar website berhasil dikosongkan.");
     await sendWebsitesMenu(env, chatId, admin);
     return;
   }
@@ -1147,6 +1297,49 @@ async function handleMessage(env, message) {
         return;
       }
     }
+
+    if (adminState === "awaiting_add_website") {
+      if (text.startsWith("/")) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      } else {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        let name = "";
+        let url = "";
+        if (text.includes("|")) {
+          const parts = text.split("|");
+          name = parts[0].trim();
+          url = parts.slice(1).join("|").trim();
+        } else if (text.includes(" - ")) {
+          const parts = text.split(" - ");
+          name = parts[0].trim();
+          url = parts.slice(1).join(" - ").trim();
+        } else {
+          const words = text.split(/\s+/);
+          const lastWord = words[words.length - 1];
+          if (/^https?:\/\//i.test(lastWord) || lastWord.includes(".")) {
+            url = lastWord;
+            name = words.slice(0, -1).join(" ").trim();
+          }
+        }
+
+        if (!name || !url) {
+          await sendText(env, chatId,
+            "❌ Format tidak sesuai. Gunakan format:\n`<Nama Website> | <URL>`\n\nContoh:\n`Toko Shopee | https://shopee.co.id/toko-kami`\n\nKetik /tambahweb lagi untuk mencoba."
+          );
+          return;
+        }
+
+        const res = await addOtherWebsite(env, name, url);
+        await sendText(env, chatId,
+          `✅ *Website Berhasil Ditambahkan!*\n\n` +
+          `• Nama Website: *${res.item.name}*\n` +
+          `• Alamat URL: ${res.item.url}\n\n` +
+          `Website ini kini otomatis tampil di menu Daftar Website untuk seluruh pengguna.`
+        );
+        await sendWebsitesMenu(env, chatId, admin);
+        return;
+      }
+    }
   }
 
   // Tampilkan Menu Utama Modern
@@ -1209,6 +1402,100 @@ async function handleMessage(env, message) {
     return;
   }
 
+  // Tambah Website Lain Langsung (/tambahweb <Nama> | <URL>)
+  if (text.startsWith("/tambahweb") || text.startsWith("/addweb")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const rawArgs = text.slice(text.indexOf(" ") + 1).trim();
+    if (text.includes(" ") && rawArgs) {
+      let name = "";
+      let url = "";
+      if (rawArgs.includes("|")) {
+        const parts = rawArgs.split("|");
+        name = parts[0].trim();
+        url = parts.slice(1).join("|").trim();
+      } else if (rawArgs.includes(" - ")) {
+        const parts = rawArgs.split(" - ");
+        name = parts[0].trim();
+        url = parts.slice(1).join(" - ").trim();
+      } else {
+        const words = rawArgs.split(/\s+/);
+        const lastWord = words[words.length - 1];
+        if (/^https?:\/\//i.test(lastWord) || lastWord.includes(".")) {
+          url = lastWord;
+          name = words.slice(0, -1).join(" ").trim();
+        }
+      }
+
+      if (name && url) {
+        const res = await addOtherWebsite(env, name, url);
+        await sendText(env, chatId,
+          `✅ *Website Berhasil Ditambahkan!*\n\n` +
+          `• Nama Website: *${res.item.name}*\n` +
+          `• Alamat URL: ${res.item.url}\n\n` +
+          `Website kini aktif di menu Daftar Website.`
+        );
+        await sendWebsitesMenu(env, chatId, admin);
+        return;
+      }
+    }
+
+    // Mode interaktif jika tanpa argumen
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_add_website')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_add_website'
+    `).bind(`admin_state_${userId}`).run();
+
+    await sendText(env, chatId,
+      "➕ *Tambah Website Lain*\n\n" +
+      "Silakan kirimkan nama dan URL website baru dengan format:\n" +
+      "`<Nama Website> | <URL>`\n\n" +
+      "Contoh:\n" +
+      "`Toko Shopee | https://shopee.co.id/toko-kami`\n" +
+      "`Blog Resmi | https://blog.multimediatama.com`\n\n" +
+      "• Ketik /cancel untuk membatalkan."
+    );
+    return;
+  }
+
+  // Hapus Website Lain (/hapusweb <Nama atau ID>)
+  if (text.startsWith("/hapusweb") || text.startsWith("/delweb")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const rawArg = text.slice(text.indexOf(" ") + 1).trim();
+    if (text.includes(" ") && rawArg) {
+      const res = await deleteOtherWebsite(env, rawArg);
+      if (res.removed > 0) {
+        await sendText(env, chatId, `✅ Website "${rawArg}" berhasil dihapus dari daftar website.`);
+      } else {
+        await sendText(env, chatId, `⚠️ Website "${rawArg}" tidak ditemukan.`);
+      }
+      await sendWebsitesMenu(env, chatId, admin);
+      return;
+    }
+
+    // Tampilkan tombol untuk memilih website yang akan dihapus
+    const { others } = await getWebsites(env);
+    if (!others || others.length === 0) {
+      await sendText(env, chatId, "Belum ada website lain yang tersimpan.");
+      return;
+    }
+    const keyboard = others.map(w => [
+      { text: `❌ Hapus: ${w.name}`, callback_data: `delweb_${w.id}` }
+    ]);
+    keyboard.push([{ text: "🔙 Kembali", callback_data: "menu_websites" }]);
+
+    await sendText(env, chatId,
+      "🗑️ *Pilih Website yang Ingin Dihapus:*",
+      { reply_markup: { inline_keyboard: keyboard } }
+    );
+    return;
+  }
+
   if (text.startsWith("/help")) {
     let msg = "Kirim teks, foto, file PDF, atau pesan suara. Untuk coding, tempel kode dan jelaskan masalahnya.\n\n" +
       "Perintah yang tersedia:\n" +
@@ -1226,6 +1513,8 @@ async function handleMessage(env, message) {
         "• /resetpass : Reset sandi dashboard ke default Cloudflare\n" +
         "• /setweb main <URL> : Atur Website Utama\n" +
         "• /setweb katalog <URL> : Atur Website Katalog\n" +
+        "• /tambahweb <Nama> | <URL> : Tambah website lain ke daftar\n" +
+        "• /hapusweb <Nama> : Hapus website lain dari daftar\n" +
         "• /setkuota <JUMLAH> : Atur batas kuota harian pengguna\n" +
         "• /getkuota : Cek batas kuota pengguna & statistik pemakaian\n" +
         "• /resetkuota : Kembalikan batas kuota ke default Cloudflare\n" +
@@ -1597,6 +1886,8 @@ async function handleMessage(env, message) {
         "• /karyawan : Pilih Karyawan AI spesialis\n" +
         "• /website : Buka menu pengaturan Daftar Website\n" +
         "• /setweb [main|katalog] <URL> : Atur URL Website\n" +
+        "• /tambahweb <Nama> | <URL> : Tambah website lain ke daftar\n" +
+        "• /hapusweb <Nama> : Hapus website lain dari daftar\n" +
         "• /setkuota <JUMLAH> : Atur kuota pengguna non-admin\n" +
         "• /getkuota : Cek batas kuota & statistik pemakaian\n" +
         "• /resetkuota : Kembalikan batas kuota ke default\n" +
@@ -1738,7 +2029,7 @@ small{color:#94a3b8}
 .badge-blue{background:#1e3a8a;color:#bfdbfe}
 .badge-green{background:#064e3b;color:#a7f3d0}
 .login-box{max-width:440px;margin:50px auto;background:#151e33;border:1px solid #263451;border-radius:18px;padding:28px;box-shadow:0 12px 36px rgba(0,0,0,0.4)}
-@media(max-width:600px){main{padding:14px}.login-box{margin:24px 8px;padding:20px}.tablewrap{overflow:auto}}
+.grid-2{display:grid;grid-template-columns:1fr 1fr;gap:10px}@media(max-width:600px){.grid-2{grid-template-columns:1fr}main{padding:14px}.login-box{margin:24px 8px;padding:20px}.tablewrap{overflow:auto}}
 </style>
 </head>
 <body>
@@ -1810,13 +2101,56 @@ small{color:#94a3b8}
   </div>
 
   <div class="panel">
-    <h3>Pengaturan Daftar Website</h3>
-    <p class="muted">1. Website Utama</p>
-    <input id="webMain" placeholder="https://website-utama.com" style="margin-bottom:8px" />
-    <p class="muted">2. Website Katalog</p>
-    <input id="webCatalog" placeholder="https://katalog.website.com" style="margin-bottom:8px" />
-    <button onclick="saveWebsites()">Simpan Daftar Website</button>
-    <p id="webMsg" class="muted"></p>
+    <h3>🌐 Pengaturan Daftar Website</h3>
+    <p class="muted" style="margin-bottom:14px">Kelola Website Utama, Website Katalog, dan Website Lain yang ditampilkan ke seluruh pengguna.</p>
+
+    <div style="margin-bottom:18px">
+      <h4 style="margin:0 0 6px;font-size:14px;color:#93c5fd">1. Website Utama</h4>
+      <input id="webMain" placeholder="https://website-utama.com" style="margin-bottom:10px" />
+      <h4 style="margin:0 0 6px;font-size:14px;color:#93c5fd">2. Website Katalog</h4>
+      <input id="webCatalog" placeholder="https://katalog.website.com" style="margin-bottom:10px" />
+      <button onclick="saveWebsites()">Simpan Website Utama &amp; Katalog</button>
+      <p id="webMsg" class="muted" style="margin-top:6px"></p>
+    </div>
+
+    <hr style="border:0;border-top:1px solid #263451;margin:22px 0" />
+
+    <div>
+      <h4 style="margin:0 0 6px;font-size:15px;color:#60a5fa">➕ Tambah Website Lain</h4>
+      <p class="muted" style="font-size:13px;margin:0 0 12px">Tambahkan tautan website lainnya (seperti Toko Online, Shopee/Tokopedia, Blog, Portofolio, Media Sosial, dll) untuk ditambahkan ke daftar website bot.</p>
+      
+      <div class="grid-2" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px">
+        <div>
+          <label style="display:block;margin-bottom:4px;font-size:12px;color:#94a3b8">Nama / Judul Website</label>
+          <input id="otherWebName" placeholder="Contoh: Toko Shopee Resmi" />
+        </div>
+        <div>
+          <label style="display:block;margin-bottom:4px;font-size:12px;color:#94a3b8">Alamat URL Website</label>
+          <input id="otherWebUrl" placeholder="https://shopee.co.id/toko-anda" />
+        </div>
+      </div>
+      <button onclick="addOtherWeb()" style="background:#059669;font-weight:600">➕ Tambah Website</button>
+      <p id="otherWebMsg" class="muted" style="margin-top:6px"></p>
+
+      <div style="margin-top:18px">
+        <label style="display:block;margin-bottom:8px;font-size:13px;font-weight:600;color:#cbd5e1">Daftar Website Lain yang Aktif:</label>
+        <div class="tablewrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:36px">No</th>
+                <th>Nama Website</th>
+                <th>URL Website</th>
+                <th style="width:90px;text-align:center">Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="otherWebTableBody">
+              <tr><td colspan="4" class="muted" style="text-align:center;padding:12px">Memuat daftar website...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
   </div>
 
   <div class="panel">
@@ -2000,12 +2334,88 @@ async function loadUsers() {
   } catch(e) {}
 }
 
+let currentOtherWebsites = [];
+
 async function loadWebsites() {
   try {
     const w = await api("/admin/api/websites");
     document.getElementById("webMain").value = w.main || "";
     document.getElementById("webCatalog").value = w.catalog || "";
+    currentOtherWebsites = w.others || [];
+    renderOtherWebsites(currentOtherWebsites);
   } catch(e) {}
+}
+
+function renderOtherWebsites(list) {
+  const tbody = document.getElementById("otherWebTableBody");
+  if (!tbody) return;
+  if (!list || list.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" class="muted" style="text-align:center;padding:14px">Belum ada website lain yang ditambahkan. Gunakan formulir di atas untuk menambahkan.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = list.map((w, i) => {
+    return '<tr>' +
+      '<td>' + (i + 1) + '</td>' +
+      '<td><strong>' + esc(w.name) + '</strong></td>' +
+      '<td><a href="' + esc(w.url) + '" target="_blank" style="color:#60a5fa;text-decoration:none;word-break:break-all">' + esc(w.url) + '</a></td>' +
+      '<td style="text-align:center"><button onclick="deleteOtherWeb(\'' + esc(w.id) + '\')" style="background:#ef4444;width:auto;margin:0;padding:5px 12px;font-size:12px;border-radius:6px">Hapus</button></td>' +
+      '</tr>';
+  }).join("");
+}
+
+async function addOtherWeb() {
+  const nameInput = document.getElementById("otherWebName");
+  const urlInput = document.getElementById("otherWebUrl");
+  const name = nameInput.value.trim();
+  const url = urlInput.value.trim();
+  const msg = document.getElementById("otherWebMsg");
+  if (!name) {
+    msg.style.color = "#f87171";
+    msg.textContent = "Nama website tidak boleh kosong.";
+    return;
+  }
+  if (!url) {
+    msg.style.color = "#f87171";
+    msg.textContent = "URL website tidak boleh kosong.";
+    return;
+  }
+  msg.style.color = "#94a3b8";
+  msg.textContent = "Menambahkan website...";
+  try {
+    const res = await api("/admin/api/websites/add", {
+      method: "POST",
+      body: JSON.stringify({ name, url })
+    });
+    msg.style.color = "#34d399";
+    msg.textContent = '✅ Website "' + name + '" berhasil ditambahkan!';
+    nameInput.value = "";
+    urlInput.value = "";
+    currentOtherWebsites = res.others || [];
+    renderOtherWebsites(currentOtherWebsites);
+  } catch(e) {
+    msg.style.color = "#f87171";
+    msg.textContent = e.message;
+  }
+}
+
+async function deleteOtherWeb(id) {
+  if (!confirm("Hapus website ini dari daftar?")) return;
+  const msg = document.getElementById("otherWebMsg");
+  msg.style.color = "#94a3b8";
+  msg.textContent = "Menghapus...";
+  try {
+    const res = await api("/admin/api/websites/delete", {
+      method: "POST",
+      body: JSON.stringify({ id })
+    });
+    msg.style.color = "#34d399";
+    msg.textContent = "✅ Website berhasil dihapus!";
+    currentOtherWebsites = res.others || [];
+    renderOtherWebsites(currentOtherWebsites);
+  } catch(e) {
+    msg.style.color = "#f87171";
+    msg.textContent = e.message;
+  }
 }
 
 async function saveWebsites() {
@@ -2196,7 +2606,23 @@ async function adminApi(request, env, pathname) {
       ON CONFLICT(key) DO UPDATE SET value=excluded.value
     `).bind(catalog).run();
 
-    return json({ ok: true, main, catalog });
+    const current = await getWebsites(env);
+    return json({ ok: true, main, catalog, others: current.others });
+  }
+  if (pathname === "/admin/api/websites/add" && request.method === "POST") {
+    const body = await request.json();
+    const name = String(body.name || "").trim();
+    const url = String(body.url || "").trim();
+    if (!name || !url) return json({ ok: false, error: "Nama dan URL website wajib diisi." }, 400);
+    const result = await addOtherWebsite(env, name, url);
+    return json(result);
+  }
+  if (pathname === "/admin/api/websites/delete" && request.method === "POST") {
+    const body = await request.json();
+    const id = String(body.id || "").trim();
+    if (!id) return json({ ok: false, error: "ID website wajib diisi." }, 400);
+    const result = await deleteOtherWebsite(env, id);
+    return json(result);
   }
   if (pathname === "/admin/api/quota" && request.method === "GET") {
     const limit = await getDailyLimit(env);
