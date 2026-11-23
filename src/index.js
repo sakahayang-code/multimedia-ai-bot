@@ -180,9 +180,18 @@ async function handleMessage(env, message) {
       } catch (e) { console.error("Memory update failed", e); }
     }
   } catch (error) {
-    console.error("Message processing error", error);
-    await sendText(env, chatId, "Terjadi kendala saat memproses pesan. Periksa ukuran/format file atau coba lagi nanti.");
-  }
+  console.error("Message processing error:", JSON.stringify({
+    name: error?.name,
+    message: error?.message,
+    stack: error?.stack
+  }));
+
+  await sendText(
+    env,
+    chatId,
+    "Terjadi kendala saat memproses pesan. Silakan coba lagi nanti."
+  );
+}
 }
 
 const ADMIN_HTML = `<!doctype html>
