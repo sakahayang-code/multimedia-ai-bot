@@ -1320,10 +1320,9 @@ async function sendStartMenu(env, chatId, user, admin) {
   const userId = String(user?.telegram_id || chatId);
   const userTz = await getUserTimezone(env, userId);
   const greeting = getGreeting(userTz);
-  const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz, flag: "🇮🇩" };
   const caption =
     `${greeting}, *Selamat datang di Multimediatama Ai Bot*${firstName ? `, ${firstName}` : ""}!\n\n` +
-    `Saya adalah asisten AI cerdas yang siap membantu Anda kapan saja (${tzMeta.short}). Silakan pilih menu di bawah ini:`;
+    `Saya adalah asisten AI cerdas yang siap membantu Anda kapan saja. Silakan pilih menu di bawah ini:`;
 
   const inlineKeyboard = [
     [
