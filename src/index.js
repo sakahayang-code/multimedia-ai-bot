@@ -282,16 +282,18 @@ async function handleMessage(env, message) {
     );
     return;
   }
-  if (text.startsWith("/admin")) {
+  if (text.startsWith("/admin") || text.startsWith("/dashboard")) {
+    const dashboardUrl = env.ADMIN_DASHBOARD_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/admin";
     if (admin) {
       await sendText(env, chatId,
         "👑 Menu Administrator Aktif\n\n" +
-        "Perintah yang dapat Anda gunakan:\n" +
+        `🌐 Tautan Dashboard Web Admin:\n${dashboardUrl}\n\n` +
+        "Perintah Bot:\n" +
         "• /setkey [KEY] : Ganti API Key Gemini\n" +
         "• /getkey : Cek API Key yang aktif\n" +
         "• /resetkey : Hapus key kustom (kembali ke default Cloudflare)\n" +
-        "• /usage : Cek kuota penggunaan bot\n\n" +
-        "Dashboard web dapat diakses di: URL Worker + /admin"
+        "• /usage : Cek kuota penggunaan bot\n" +
+        "• /dashboard : Tampilkan tautan dashboard web"
       );
     } else {
       await sendText(env, chatId,
@@ -302,7 +304,7 @@ async function handleMessage(env, message) {
         `2. Buka Cloudflare Dashboard > Workers & Pages > multimedia-ai-bot > Settings > Variables and Secrets.\n` +
         `3. Tambahkan / perbarui variabel ADMIN_TELEGRAM_IDS dengan nilai ID di atas.\n` +
         `4. Klik Save and Deploy.\n\n` +
-        `Setelah itu, coba ketik /admin kembali.`
+        `Setelah itu, ketik /admin untuk mengakses dashboard (${dashboardUrl}).`
       );
     }
     return;
