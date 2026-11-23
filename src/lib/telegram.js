@@ -22,6 +22,21 @@ export async function sendText(env, chatId, text, extra = {}) {
   }
 }
 
+export async function sendPhoto(env, chatId, photo, caption, extra = {}) {
+  try {
+    const res = await telegram(env, "sendPhoto", {
+      chat_id: chatId,
+      photo,
+      caption,
+      ...extra
+    });
+    return res;
+  } catch (e) {
+    console.error("sendPhoto error, falling back to sendText:", e);
+    return await sendText(env, chatId, caption, extra);
+  }
+}
+
 export async function answerCallback(env, callbackQueryId, text = "", showAlert = false) {
   try {
     await telegram(env, "answerCallbackQuery", {

@@ -1,4 +1,4 @@
-import { telegram, sendText, answerCallback, getTelegramFile } from "./lib/telegram.js";
+import { telegram, sendText, sendPhoto, answerCallback, getTelegramFile } from "./lib/telegram.js";
 import {
   askGemini,
   summarizeMemory,
@@ -79,19 +79,18 @@ async function getWebsites(env) {
 async function sendWebsitesMenu(env, chatId, admin) {
   const { main, catalog } = await getWebsites(env);
 
-  let text = `🌐 Daftar Website\n\n` +
-    `1. 🏠 Website Utama:\n${main || "(Belum diatur)"}\n\n` +
-    `2. 📑 Website Katalog:\n${catalog || "(Belum diatur)"}\n\n`;
+  let text = `🌐 *Daftar Website Multimediatama*\n\n` +
+    `1. 🏠 *Website Utama:*\n${main || "(Belum diatur)"}\n\n` +
+    `2. 📑 *Website Katalog:*\n${catalog || "(Belum diatur)"}\n\n`;
 
   if (admin) {
-    text += `⚙️ Mode Admin: Klik tombol di bawah untuk membuka website atau mengubah alamat URL.`;
+    text += `⚙️ _Mode Administrator:_ Anda dapat membuka website atau mengubah tautan di bawah ini.`;
   } else {
-    text += `Silakan klik tombol di bawah untuk mengunjungi website kami.`;
+    text += `Silakan klik tombol di bawah untuk mengunjungi website kami:`;
   }
 
   const inlineKeyboard = [];
 
-  // Tombol buka tautan jika sudah diatur
   const visitRow = [];
   if (main && /^https?:\/\//i.test(main)) {
     visitRow.push({ text: "🏠 Buka Web Utama", url: main });
@@ -101,7 +100,6 @@ async function sendWebsitesMenu(env, chatId, admin) {
   }
   if (visitRow.length > 0) inlineKeyboard.push(visitRow);
 
-  // Tombol aksi khusus admin
   if (admin) {
     inlineKeyboard.push([
       { text: "✏️ Atur Website Utama", callback_data: "edit_web_main" },
@@ -112,11 +110,49 @@ async function sendWebsitesMenu(env, chatId, admin) {
     ]);
   }
 
-  const extra = inlineKeyboard.length > 0 ? {
-    reply_markup: { inline_keyboard: inlineKeyboard }
-  } : {};
+  inlineKeyboard.push([
+    { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
+  ]);
 
-  await sendText(env, chatId, text, extra);
+  await sendText(env, chatId, text, {
+    reply_markup: { inline_keyboard: inlineKeyboard }
+  });
+}
+
+async function sendStartMenu(env, chatId, user, admin) {
+  const bannerUrl = env.BANNER_URL || "https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/assets/banner.jpg";
+  const firstName = user?.first_name || "";
+  const caption =
+    `👋 *Selamat datang di Multimediatama Ai Bot*${firstName ? `, ${firstName}` : ""}!\n\n` +
+    "Saya adalah asisten AI cerdas yang siap membantu Anda kapan saja. Silakan pilih menu di bawah ini:";
+
+  const inlineKeyboard = [
+    [
+      { text: "💬 Chat AI", callback_data: "menu_chat" },
+      { text: "ℹ️ Informasi", callback_data: "menu_info" }
+    ],
+    [
+      { text: "🛠️ Layanan", callback_data: "menu_services" },
+      { text: "📖 Panduan", callback_data: "menu_guide" }
+    ],
+    [
+      { text: "🌐 Daftar Website", callback_data: "menu_websites" },
+      { text: "⚙️ Pengaturan", callback_data: "menu_settings" }
+    ],
+    [
+      { text: "ℹ️ Tentang Bot", callback_data: "menu_about" }
+    ]
+  ];
+
+  if (admin) {
+    inlineKeyboard.push([
+      { text: "👑 Panel Administrator", callback_data: "menu_admin" }
+    ]);
+  }
+
+  await sendPhoto(env, chatId, bannerUrl, caption, {
+    reply_markup: { inline_keyboard: inlineKeyboard }
+  });
 }
 
 async function ensureUser(env, from) {
@@ -222,12 +258,324 @@ async function handleCallbackQuery(env, query) {
   const admin = isAdmin(env, userId);
   const data = query.data;
 
+  // Navigasi Menu Utama
+  if (data === "menu_home") {
+    await answerCallback(env, query.id);
+    const user = await env.DB.prepare("SELECT * FROM users WHERE telegram_id=?").bind(userId).first();
+    await sendStartMenu(env, chatId, user, admin);
+    return;
+  }
+
+  // Submenu: Chat AI
+  if (data === "menu_chat") {
+    await answerCallback(env, query.id);
+    await sendText(env, chatId,
+      "💬 *Mode Chat AI Multimediatama*\n\n" +
+      "Anda dapat langsung bertanya apa saja kepada saya:\n" +
+      "• 📝 **Teks:** Pertanyaan umum, ide kreatif, konsultasi, coding\n" +
+      "• 🖼️ **Foto/Gambar:** Analisis objek, membaca struk/dokumen (OCR)\n" +
+      "• 📑 **PDF:** Ringkasan laporan, bedah jurnal, dokumen\n" +
+      "• 🎙️ **Voice Note / Audio:** Transkripsi dan ringkasan suara\n\n" +
+      "Silakan ketik pertanyaan Anda atau kirimkan lampiran media langsung pada chat ini!",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🔄 Reset Obrolan", callback_data: "action_reset" }],
+            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  // Submenu: Informasi
+  if (data === "menu_info") {
+    await answerCallback(env, query.id);
+    const totalUsers = await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first();
+    await sendText(env, chatId,
+      "ℹ️ *Informasi Sistem & Bot*\n\n" +
+      "• 🤖 **Nama Bot:** Multimediatama Ai Bot\n" +
+      `• ⚡ **Mesin AI:** Google Gemini (${env.GEMINI_MODEL || "gemini-3.8-flash"})\n` +
+      "• 🌐 **Infrastruktur:** Cloudflare Workers Edge Network + D1 Database\n" +
+      "• 🟢 **Status Sistem:** Berjalan Normal (24/7 Online)\n" +
+      `• 👥 **Total Pengguna:** ${totalUsers?.n || 0} pengguna terdaftar\n\n` +
+      "Multimediatama Ai Bot dirancang untuk memberikan respons cerdas, cepat, dan hemat kuota.",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "📊 Cek Kuota Penggunaan", callback_data: "check_usage" }],
+            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  // Submenu: Layanan
+  if (data === "menu_services") {
+    await answerCallback(env, query.id);
+    await sendText(env, chatId,
+      "🛠️ *Layanan Unggulan Multimediatama*\n\n" +
+      "1. 💬 **Tanya Jawab AI Pintar**\n" +
+      "   Membantu edukasi, penulisan, riset ide, dan konsultasi harian.\n\n" +
+      "2. 🖼️ **Analisis Visual & Gambar**\n" +
+      "   Membaca teks dari gambar (OCR), mendeskripsikan foto, dan menganalisis grafik.\n\n" +
+      "3. 📑 **Analisis Dokumen PDF**\n" +
+      "   Membaca dan merangkum dokumen penting dalam hitungan detik.\n\n" +
+      "4. 🎙️ **Transkripsi Suara (Audio AI)**\n" +
+      "   Mengubah rekaman suara menjadi teks dan intisari poin penting.\n\n" +
+      "5. 💻 **Asisten Coding & Pemrograman**\n" +
+      "   Membuat kode, memperbaiki bug, dan menjelaskan logika teknis.\n\n" +
+      "6. 🌐 **Portal Website Terintegrasi**\n" +
+      "   Akses mudah ke Website Utama dan Website Katalog resmi.",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🌐 Buka Daftar Website", callback_data: "menu_websites" }],
+            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  // Submenu: Panduan
+  if (data === "menu_guide") {
+    await answerCallback(env, query.id);
+    await sendText(env, chatId,
+      "📖 *Panduan Penggunaan Bot*\n\n" +
+      "Berikut adalah cara praktis menggunakan bot ini:\n" +
+      "• Langsung ketik pertanyaan apa saja untuk mengobrol dengan AI.\n" +
+      "• Lampirkan file foto, PDF, atau voice note untuk analisis multimodal.\n\n" +
+      "*Daftar Perintah Cepat:*\n" +
+      "• /start - Menampilkan menu utama bot modern\n" +
+      "• /website - Membuka menu Website Utama & Katalog\n" +
+      "• /usage - Cek kuota pemakaian harian\n" +
+      "• /reset - Menghapus konteks chat aktif saat ini\n" +
+      "• /forget - Menghapus memori jangka panjang AI\n" +
+      "• /help - Bantuan dan informasi umum",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "💬 Coba Chat AI Sekarang", callback_data: "menu_chat" }],
+            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  // Submenu: Daftar Website
   if (data === "menu_websites") {
     await answerCallback(env, query.id, "Membuka Daftar Website...");
     await sendWebsitesMenu(env, chatId, admin);
     return;
   }
 
+  // Submenu: Pengaturan
+  if (data === "menu_settings") {
+    await answerCallback(env, query.id);
+    const limit = await getDailyLimit(env);
+    const row = await env.DB.prepare("SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?")
+      .bind(userId, today()).first();
+    const count = Number(row?.message_count || 0);
+
+    const settingsButtons = [
+      [
+        { text: "🔄 Reset Obrolan Aktif", callback_data: "action_reset" },
+        { text: "🗑️ Hapus Memori AI", callback_data: "action_forget" }
+      ],
+      [
+        { text: "📊 Cek Sisa Kuota", callback_data: "check_usage" }
+      ]
+    ];
+
+    if (admin) {
+      settingsButtons.push([
+        { text: "👑 Panel Administrator", callback_data: "menu_admin" }
+      ]);
+    }
+
+    settingsButtons.push([
+      { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
+    ]);
+
+    await sendText(env, chatId,
+      "⚙️ *Pengaturan & Preferensi Akun*\n\n" +
+      `• 🆔 **ID Telegram:** \`${userId}\`\n` +
+      `• 👤 **Status Akun:** ${admin ? "👑 Administrator" : "Pengguna Biasa"}\n` +
+      `• 📊 **Kuota Hari Ini:** ${admin ? "Tidak Terbatas (Unlimited)" : `${count}/${limit} pesan`}\n\n` +
+      "Silakan pilih pengaturan di bawah ini:",
+      {
+        reply_markup: { inline_keyboard: settingsButtons }
+      }
+    );
+    return;
+  }
+
+  // Submenu: Tentang Bot
+  if (data === "menu_about") {
+    await answerCallback(env, query.id);
+    await sendText(env, chatId,
+      "ℹ️ *Tentang Multimediatama Ai Bot*\n\n" +
+      "**Multimediatama Ai Bot** adalah asisten kecerdasan buatan generasi modern yang siap membantu Anda dalam berbagai aktivitas digital, bisnis, dan multimedia.\n\n" +
+      "✨ *Fitur Utama:*\n" +
+      "✅ AI Chat Cerdas dengan teknologi Gemini\n" +
+      "✅ Info & Layanan Lengkap 24/7\n" +
+      "✅ Mudah, Cepat, dan Praktis\n\n" +
+      "Versi: 2.0.0 (Modern Edition)\n" +
+      "© 2026 Multimediatama Ai. All rights reserved.",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🌐 Kunjungi Website", callback_data: "menu_websites" }],
+            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  // Submenu: Panel Administrator
+  if (data === "menu_admin") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const dashboardUrl = env.ADMIN_DASHBOARD_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/admin";
+    await sendText(env, chatId,
+      "👑 *Panel Kontrol Administrator*\n\n" +
+      "Silakan pilih menu pengaturan bot di bawah ini:",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: "🔑 Ganti API Key Gemini", callback_data: "edit_key" },
+              { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" }
+            ],
+            [
+              { text: "🌐 Atur Daftar Website", callback_data: "menu_websites" }
+            ],
+            [
+              { text: "🖥️ Buka Dashboard Web", url: dashboardUrl }
+            ],
+            [
+              { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
+            ]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  // Aksi Cepat: Reset Obrolan
+  if (data === "action_reset") {
+    await answerCallback(env, query.id, "Obrolan direset!");
+    await env.DB.prepare("DELETE FROM messages WHERE telegram_id=?").bind(userId).run();
+    await sendText(env, chatId, "✅ Konteks percakapan aktif telah berhasil direset. Anda dapat memulai obrolan baru kapan saja!", {
+      reply_markup: {
+        inline_keyboard: [[{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]]
+      }
+    });
+    return;
+  }
+
+  // Aksi Cepat: Hapus Memori
+  if (data === "action_forget") {
+    await answerCallback(env, query.id, "Memori dihapus!");
+    await env.DB.prepare("UPDATE users SET long_memory='' WHERE telegram_id=?").bind(userId).run();
+    await sendText(env, chatId, "✅ Memori jangka panjang akun Anda telah dikosongkan.", {
+      reply_markup: {
+        inline_keyboard: [[{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]]
+      }
+    });
+    return;
+  }
+
+  // Aksi Cepat: Cek Kuota
+  if (data === "check_usage") {
+    await answerCallback(env, query.id);
+    const limit = await getDailyLimit(env);
+    const row = await env.DB.prepare("SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?")
+      .bind(userId, today()).first();
+    const count = Number(row?.message_count || 0);
+    const remaining = Math.max(0, limit - count);
+
+    await sendText(env, chatId,
+      `📊 *Status Kuota Hari Ini*\n\n` +
+      `• Penggunaan: ${count} dari ${limit} pesan\n` +
+      `• Sisa kuota: ${remaining} pesan\n` +
+      `• Status: ${admin ? "👑 Admin (Unlimited)" : "Pengguna Reguler"}\n` +
+      `• Waktu reset: Pukul 00:00 UTC setiap hari`,
+      {
+        reply_markup: {
+          inline_keyboard: [[{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]]
+        }
+      }
+    );
+    return;
+  }
+
+  // Aksi Admin: Ganti Key
+  if (data === "edit_key") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_gemini_key')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_gemini_key'
+    `).bind(`admin_state_${userId}`).run();
+
+    const currentKey = await getActiveGeminiKey(env);
+    const isCustom = await hasCustomGeminiKey(env);
+
+    await sendText(env, chatId,
+      `🔑 *Pengaturan API Key Gemini*\n\n` +
+      `• Key aktif: \`${maskKey(currentKey)}\`\n` +
+      `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret)"}\n\n` +
+      "Silakan kirimkan API Key Gemini baru Anda pada chat ini.\n\n" +
+      "• Ketik /cancel untuk membatalkan.\n" +
+      "• Ketik /resetkey untuk kembali ke default Cloudflare."
+    );
+    return;
+  }
+
+  // Aksi Admin: Atur Kuota
+  if (data === "edit_quota") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_daily_limit')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_daily_limit'
+    `).bind(`admin_state_${userId}`).run();
+
+    const currentLimit = await getDailyLimit(env);
+    const isCustom = await hasCustomDailyLimit(env);
+
+    await sendText(env, chatId,
+      `📊 *Pengaturan Kuota Pengguna Non-Admin*\n\n` +
+      `• Kuota saat ini: ${currentLimit} pesan/hari\n` +
+      `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare)"}\n\n` +
+      "Silakan kirimkan jumlah kuota harian baru (contoh: 50 atau 100).\n\n" +
+      "• Ketik /cancel untuk membatalkan.\n" +
+      "• Ketik /resetkuota untuk kembali ke default Cloudflare."
+    );
+    return;
+  }
+
+  // Aksi Admin: Atur Website Utama
   if (data === "edit_web_main") {
     if (!admin) {
       await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
@@ -240,14 +588,15 @@ async function handleCallbackQuery(env, query) {
     `).bind(`admin_state_${userId}`).run();
 
     await sendText(env, chatId,
-      "✏️ Pengaturan Website Utama\n\n" +
-      "Silakan kirimkan alamat URL baru untuk Website Utama (contoh: https://toko-anda.com).\n\n" +
+      "✏️ *Pengaturan Website Utama*\n\n" +
+      "Silakan kirimkan alamat URL baru untuk **Website Utama** (contoh: `https://toko-anda.com`).\n\n" +
       "• Ketik /cancel untuk membatalkan.\n" +
-      "• Atau gunakan perintah: /setweb main <URL>"
+      "• Atau gunakan perintah: `/setweb main <URL>`"
     );
     return;
   }
 
+  // Aksi Admin: Atur Website Katalog
   if (data === "edit_web_catalog") {
     if (!admin) {
       await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
@@ -260,14 +609,15 @@ async function handleCallbackQuery(env, query) {
     `).bind(`admin_state_${userId}`).run();
 
     await sendText(env, chatId,
-      "✏️ Pengaturan Website Katalog\n\n" +
-      "Silakan kirimkan alamat URL baru untuk Website Katalog (contoh: https://katalog.toko-anda.com).\n\n" +
+      "✏️ *Pengaturan Website Katalog*\n\n" +
+      "Silakan kirimkan alamat URL baru untuk **Website Katalog** (contoh: `https://katalog.toko-anda.com`).\n\n" +
       "• Ketik /cancel untuk membatalkan.\n" +
-      "• Atau gunakan perintah: /setweb katalog <URL>"
+      "• Atau gunakan perintah: `/setweb katalog <URL>`"
     );
     return;
   }
 
+  // Aksi Admin: Reset Website
   if (data === "reset_websites") {
     if (!admin) {
       await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
@@ -372,8 +722,14 @@ async function handleMessage(env, message) {
     }
   }
 
-  // Tampilkan menu Website saat diminta
+  // Tampilkan Menu Utama Modern
   const lowerText = text.toLowerCase();
+  if (text.startsWith("/start") || lowerText === "menu" || lowerText === "/menu") {
+    await sendStartMenu(env, chatId, user, admin);
+    return;
+  }
+
+  // Tampilkan menu Website saat diminta
   if (
     text.startsWith("/website") ||
     text.startsWith("/web") ||
@@ -385,7 +741,7 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // Pengaturan Website via Perintah Teks
+  // Pengaturan Website via Perintah Teks Langsung
   if (text.startsWith("/setweb")) {
     if (!admin) {
       await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
@@ -419,45 +775,16 @@ async function handleMessage(env, message) {
     return;
   }
 
-  if (text.startsWith("/start")) {
-    let msg = `Halo ${message.from.first_name || ""}! Saya ${env.APP_NAME || "Multimediatama Ai Bot"}.\n\n` +
-      "Saya bisa membantu chat AI, coding, analisis gambar, PDF, dan audio.\n\n" +
-      "Perintah:\n" +
-      "/chat - mulai bertanya\n" +
-      "/website - lihat Daftar Website\n" +
-      "/reset - reset konteks percakapan\n" +
-      "/forget - hapus memori jangka panjang\n" +
-      "/usage - cek kuota penggunaan\n" +
-      "/help - panduan";
-    if (admin) {
-      msg += "\n\nPerintah Admin:\n" +
-        "/setweb - Atur Website Utama & Katalog\n" +
-        "/setkuota - Atur batas kuota pengguna harian\n" +
-        "/getkuota - Cek statistik & kuota pengguna\n" +
-        "/resetkuota - Reset kuota ke default Cloudflare\n" +
-        "/setkey - Ganti API Key Gemini bot\n" +
-        "/getkey - Cek API Key yang aktif\n" +
-        "/resetkey - Reset ke API Key default Cloudflare\n" +
-        "/admin - Dashboard web & info admin";
-    }
-    await sendText(env, chatId, msg, {
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "🌐 Daftar Website", callback_data: "menu_websites" }]
-        ]
-      }
-    });
-    return;
-  }
-
   if (text.startsWith("/help")) {
-    let msg = "Kirim teks, foto, file PDF, atau pesan suara. Untuk coding, tempel kode dan jelaskan masalahnya.\n" +
-      "/website menampilkan Daftar Website (Website Utama & Website Katalog).\n" +
-      "/reset menghapus riwayat percakapan pendek.\n" +
-      "/forget menghapus memori jangka panjang.\n" +
-      "/usage cek kuota harian Anda.";
+    let msg = "Kirim teks, foto, file PDF, atau pesan suara. Untuk coding, tempel kode dan jelaskan masalahnya.\n\n" +
+      "Perintah yang tersedia:\n" +
+      "• /start : Buka menu interaktif modern\n" +
+      "• /website : Daftar Website Utama & Katalog\n" +
+      "• /usage : Cek sisa kuota harian pesan Anda\n" +
+      "• /reset : Reset riwayat percakapan pendek\n" +
+      "• /forget : Hapus memori jangka panjang AI\n";
     if (admin) {
-      msg += "\n\nPerintah Khusus Administrator:\n" +
+      msg += "\n👑 *Perintah Khusus Administrator:*\n" +
         "• /setweb main <URL> : Atur Website Utama\n" +
         "• /setweb katalog <URL> : Atur Website Katalog\n" +
         "• /setkuota <JUMLAH> : Atur batas kuota harian pengguna\n" +
@@ -473,7 +800,8 @@ async function handleMessage(env, message) {
     await sendText(env, chatId, msg, {
       reply_markup: {
         inline_keyboard: [
-          [{ text: "🌐 Daftar Website", callback_data: "menu_websites" }]
+          [{ text: "🌐 Daftar Website", callback_data: "menu_websites" }],
+          [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
         ]
       }
     });
@@ -514,7 +842,7 @@ async function handleMessage(env, message) {
     const isCustom = await hasCustomDailyLimit(env);
 
     await sendText(env, chatId,
-      `📊 Pengaturan Kuota Harian Pengguna Non-Admin\n\n` +
+      `📊 *Pengaturan Kuota Harian Pengguna Non-Admin*\n\n` +
       `• Kuota aktif: ${currentLimit} pesan/hari\n` +
       `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Variable)"}\n\n` +
       `Silakan kirimkan jumlah kuota baru (contoh: 50 atau 100).\n\n` +
@@ -538,7 +866,7 @@ async function handleMessage(env, message) {
     const messagesToday = await env.DB.prepare("SELECT COALESCE(SUM(message_count),0) AS n FROM usage_daily WHERE usage_date=?").bind(today()).first();
 
     await sendText(env, chatId,
-      `📊 Informasi Kuota & Statistik Pengguna\n\n` +
+      `📊 *Informasi Kuota & Statistik Pengguna*\n\n` +
       `• Batas kuota pengguna reguler: ${currentLimit} pesan/hari\n` +
       `• Sumber pengaturan: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Variable)"}\n` +
       `• Pengguna aktif hari ini: ${activeToday?.n || 0} pengguna\n` +
@@ -602,8 +930,8 @@ async function handleMessage(env, message) {
     const isCustom = await hasCustomGeminiKey(env);
 
     await sendText(env, chatId,
-      `🔑 Pengaturan API Key Gemini\n\n` +
-      `• Key aktif: ${maskKey(currentKey)}\n` +
+      `🔑 *Pengaturan API Key Gemini*\n\n` +
+      `• Key aktif: \`${maskKey(currentKey)}\`\n` +
       `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret)"}\n\n` +
       `Silakan kirimkan API Key Gemini baru Anda sekarang pada chat ini.\n\n` +
       `Tips:\n` +
@@ -622,8 +950,8 @@ async function handleMessage(env, message) {
     const currentKey = await getActiveGeminiKey(env);
     const isCustom = await hasCustomGeminiKey(env);
     await sendText(env, chatId,
-      `🔑 Status API Key Gemini\n\n` +
-      `• Key aktif: ${maskKey(currentKey)}\n` +
+      `🔑 *Status API Key Gemini*\n\n` +
+      `• Key aktif: \`${maskKey(currentKey)}\`\n` +
       `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret)"}\n` +
       `• Model: ${env.GEMINI_MODEL || "gemini-3.8-flash"}\n\n` +
       `Gunakan /setkey untuk mengganti atau /resetkey untuk kembali ke default.`
@@ -666,14 +994,14 @@ async function handleMessage(env, message) {
     if (admin) {
       const isCustom = await hasCustomDailyLimit(env);
       await sendText(env, chatId,
-        `📊 Status Penggunaan & Kuota (Akun Administrator)\n\n` +
+        `📊 *Status Penggunaan & Kuota (Akun Administrator)*\n\n` +
         `• Akun Anda: Tidak terbatas (Unlimited)\n` +
         `• Kuota pengguna reguler: ${limit} pesan/hari (${isCustom ? "Kustom D1" : "Default Cloudflare"})\n\n` +
         `Gunakan /setkuota <jumlah> untuk mengubah batas kuota pengguna, atau /getkuota untuk melihat statistik lengkap.`
       );
     } else {
       await sendText(env, chatId,
-        `📊 Kuota Penggunaan Anda Hari Ini:\n\n` +
+        `📊 *Kuota Penggunaan Anda Hari Ini:*\n\n` +
         `• Terpakai: ${count}/${limit} pesan\n` +
         `• Sisa kuota: ${remaining} pesan\n` +
         `• Reset kuota: Setiap hari pukul 00:00 UTC`
@@ -683,8 +1011,8 @@ async function handleMessage(env, message) {
   }
   if (text.startsWith("/myid") || text.startsWith("/id")) {
     await sendText(env, chatId,
-      `🆔 Informasi Akun Telegram Anda:\n\n` +
-      `• ID Telegram: ${userId}\n` +
+      `🆔 *Informasi Akun Telegram Anda:*\n\n` +
+      `• ID Telegram: \`${userId}\`\n` +
       `• Status: ${admin ? "✅ Administrator" : "Pengguna biasa"}\n\n` +
       (admin
         ? "Anda memiliki akses administrator penuh."
@@ -696,7 +1024,7 @@ async function handleMessage(env, message) {
     const dashboardUrl = env.ADMIN_DASHBOARD_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/admin";
     if (admin) {
       await sendText(env, chatId,
-        "👑 Menu Administrator Aktif\n\n" +
+        "👑 *Menu Administrator Aktif*\n\n" +
         `🌐 Tautan Dashboard Web Admin:\n${dashboardUrl}\n\n` +
         "Perintah Pengaturan Bot:\n" +
         "• /website : Buka menu pengaturan Daftar Website\n" +
@@ -713,7 +1041,8 @@ async function handleMessage(env, message) {
         {
           reply_markup: {
             inline_keyboard: [
-              [{ text: "🌐 Daftar Website", callback_data: "menu_websites" }]
+              [{ text: "🌐 Daftar Website", callback_data: "menu_websites" }],
+              [{ text: "👑 Panel Admin Interaktif", callback_data: "menu_admin" }]
             ]
           }
         }
@@ -721,9 +1050,9 @@ async function handleMessage(env, message) {
     } else {
       await sendText(env, chatId,
         `⚠️ Perintah ini khusus administrator.\n\n` +
-        `🆔 ID Telegram Anda: ${userId}\n\n` +
+        `🆔 ID Telegram Anda: \`${userId}\`\n\n` +
         `Cara mengaktifkan akun Anda sebagai Admin:\n` +
-        `1. Salin ID Telegram Anda di atas: ${userId}\n` +
+        `1. Salin ID Telegram Anda di atas: \`${userId}\`\n` +
         `2. Buka Cloudflare Dashboard > Workers & Pages > multimedia-ai-bot > Settings > Variables and Secrets.\n` +
         `3. Tambahkan / perbarui variabel ADMIN_TELEGRAM_IDS dengan nilai ID di atas.\n` +
         `4. Klik Save and Deploy.\n\n` +
@@ -951,6 +1280,9 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/health") return json({ ok: true, app: env.APP_NAME || "Multimediatama Ai Bot" });
+    if (url.pathname === "/assets/banner.jpg") {
+      return Response.redirect("https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/assets/banner.jpg", 302);
+    }
     if (url.pathname === "/admin" && request.method === "GET") {
       if (!adminAuthorized(request, env)) return new Response("Unauthorized", { status: 401, headers: { "www-authenticate": 'Basic realm="Multimediatama Ai Admin"' } });
       return new Response(ADMIN_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
