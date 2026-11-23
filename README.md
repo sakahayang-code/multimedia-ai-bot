@@ -19,6 +19,7 @@ Telegram AI bot berbasis Cloudflare Workers + D1 + Gemini API. Source code dikel
 - **Fitur "Daftar Website"**: Website Utama & Website Katalog via inline keyboard & perintah admin
 - **Penggantian API Key Gemini**: Langsung via chat admin (`/setkey`, `/getkey`, `/resetkey`)
 - **Pengaturan Kuota Harian**: Langsung via chat admin (`/setkuota`, `/getkuota`, `/resetkuota`, `/resetuser`)
+- **Pengaturan Sandi Admin Web**: Langsung via chat admin (`/getpass`, `/setpass`, `/resetpass`)
 - **Analisis Multimodal**: Foto, dokumen PDF, dan pesan suara
 - **Dashboard Admin**: Statistik, daftar pengguna, broadcast pesan, link website
 - **CI/CD Otomatis**: GitHub Actions untuk migrasi D1 dan deployment ke Cloudflare Workers
@@ -91,7 +92,7 @@ Jangan bagikan URL yang berisi token Telegram kepada orang lain. Lebih aman jala
 - Buka bot Telegram, kirim `/start`
 - Kirim pertanyaan teks
 - Coba kirim foto, PDF kecil, dan voice note
-- Buka `https://<WORKER>.<SUBDOMAIN>.workers.dev/admin` untuk dashboard admin
+- Buka `https://<WORKER>.<SUBDOMAIN>.workers.dev/admin` untuk dashboard admin (Username: `Multimediatama Ai Bot` otomatis terisi, Sandi dapat dicek via `/getpass` atau diubah via `/setpass <sandi>`)
 
 ## I. Catatan Android-only
 Pembuatan repository, pengaturan secrets, D1, dan deployment dapat dilakukan melalui browser HP. Untuk perubahan source code besar, editor Android seperti Acode membantu. GitHub Actions menjalankan deployment di cloud sehingga tidak perlu laptop atau server pribadi.
