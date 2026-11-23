@@ -8,6 +8,14 @@ import {
   deleteFileFromGitHub
 } from "./lib/github.js";
 import {
+  MIME_TO_EXT,
+  EXT_TO_MIME,
+  getFileExtension,
+  detectFormatFromBytes,
+  normalizeFileMeta,
+  buildContentDisposition
+} from "./lib/file_format.js";
+import {
   askGemini,
   summarizeMemory,
   getActiveGeminiKey,
@@ -237,6 +245,33 @@ async function ensureArchivesTable(env) {
       try {
         await env.DB.prepare("ALTER TABLE admin_archives ADD COLUMN github_url TEXT").run();
       } catch {}
+
+      // Auto-repair arsip yang belum memiliki ekstensi format
+      try {
+        const rowsWithoutExt = await env.DB.prepare("SELECT id, file_name, mime_type, file_data, github_url FROM admin_archives WHERE file_name NOT LIKE '%.%' LIMIT 50").all();
+        if (rowsWithoutExt.results?.length) {
+          for (const row of rowsWithoutExt.results) {
+            let fixedExt = "";
+            let fixedMime = row.mime_type;
+            if (row.file_data) {
+              const detected = detectFormatFromBytes(row.file_data, row.file_name, row.mime_type);
+              fixedExt = detected.ext;
+              fixedMime = detected.mime;
+            } else if (row.mime_type && MIME_TO_EXT[row.mime_type]) {
+              fixedExt = MIME_TO_EXT[row.mime_type];
+            } else {
+              fixedExt = ".jpg";
+              fixedMime = "image/jpeg";
+            }
+            if (fixedExt) {
+              const newName = row.file_name + fixedExt;
+              const newGhUrl = row.github_url ? (row.github_url + fixedExt) : null;
+              await env.DB.prepare("UPDATE admin_archives SET file_name=?, mime_type=?, github_url=COALESCE(?, github_url) WHERE id=?")
+                .bind(newName, fixedMime, newGhUrl, row.id).run();
+            }
+          }
+        }
+      } catch {}
     }
   } catch (e) {
     console.error("ensureArchivesTable error:", e);
@@ -393,28 +428,72 @@ async function sendAdminArchivesMenu(env, chatId, page = 1) {
 }
 
 async function handleArchiveUploadMessage(env, chatId, userId, message) {
-  const doc = message.document || message.audio || message.video || (message.photo ? message.photo[message.photo.length - 1] : null);
+  let messageType = "document";
+  let doc = message.document;
+  if (!doc && message.photo) {
+    doc = message.photo[message.photo.length - 1];
+    messageType = "photo";
+  } else if (!doc && message.video) {
+    doc = message.video;
+    messageType = "video";
+  } else if (!doc && message.audio) {
+    doc = message.audio;
+    messageType = "audio";
+  } else if (!doc && message.voice) {
+    doc = message.voice;
+    messageType = "voice";
+  } else if (!doc && message.animation) {
+    doc = message.animation;
+    messageType = "video";
+  }
+
   if (!doc) {
     await sendText(env, chatId, "❌ Berkas tidak terdeteksi. Silakan kirimkan file dokumen atau arsip.");
     return;
   }
 
-  const fileName = message.document?.file_name || doc.file_name || `dokumen_${Date.now()}`;
-  const fileSize = doc.file_size || 0;
-  const mimeType = doc.mime_type || "application/octet-stream";
-  let notes = (message.caption || "").replace(/^\/(arsip|simpan|dokumen)\s*/i, "").trim();
+  const rawNotes = (message.caption || "").replace(/^\/(arsip|simpan|dokumen)\s*/i, "").trim();
+  const rawFileName = message.document?.file_name || doc.file_name || "";
+  const rawMime = doc.mime_type || "";
+  let fileSize = doc.file_size || 0;
 
   await sendText(env, chatId, "⏳ Sedang memproses dan menyimpan berkas ke repositori GitHub & arsip bot...");
 
-  // Unduh bytes dari Telegram untuk disimpan langsung ke repositori GitHub
-  let githubUrl = null;
-  let ghStatusLine = "";
+  // Unduh bytes dari Telegram
+  let fileBytes = null;
+  let telegramFilePath = "";
   try {
     const file = await getTelegramFile(env, doc.file_id);
     if (file?.bytes) {
+      fileBytes = file.bytes;
+      telegramFilePath = file.path || "";
+      if (!fileSize) fileSize = file.size || fileBytes.byteLength;
+    }
+  } catch (tgErr) {
+    console.warn("Gagal getTelegramFile:", tgErr);
+  }
+
+  // Normalisasi metadata file agar 100% akurat sesuai format aslinya
+  const normalized = normalizeFileMeta({
+    fileName: rawFileName,
+    mimeType: rawMime,
+    bytes: fileBytes,
+    telegramFilePath,
+    messageType,
+    caption: rawNotes
+  });
+
+  const fileName = normalized.fileName;
+  const mimeType = normalized.mimeType;
+  const notes = rawNotes || "";
+
+  let githubUrl = null;
+  let ghStatusLine = "";
+  if (fileBytes) {
+    try {
       const ghRes = await uploadFileToGitHub(env, {
         fileName,
-        bytes: file.bytes,
+        bytes: fileBytes,
         notes
       });
       if (ghRes.ok) {
@@ -423,10 +502,10 @@ async function handleArchiveUploadMessage(env, chatId, userId, message) {
       } else {
         ghStatusLine = `• 🐙 *Status GitHub:* _${ghRes.error}_\n`;
       }
+    } catch (ghErr) {
+      console.warn("Gagal unggah ke GitHub:", ghErr);
+      ghStatusLine = `• 🐙 *Status GitHub:* _${ghErr.message || "Gagal sinkronisasi GitHub"} (Atur token via /setghtoken)_\n`;
     }
-  } catch (ghErr) {
-    console.warn("Gagal unggah ke GitHub:", ghErr);
-    ghStatusLine = `• 🐙 *Status GitHub:* _${ghErr.message || "Gagal sinkronisasi GitHub"} (Atur token via /setghtoken)_\n`;
   }
 
   const arcId = `arc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -465,12 +544,12 @@ async function handleArchiveUploadMessage(env, chatId, userId, message) {
     `📁 *Dokumen Berhasil Diarsipkan!*\n\n` +
     `• ${icon} *Nama File:* \`${fileName}\`\n` +
     `• 📦 *Ukuran:* ${formatBytes(fileSize)}\n` +
-    `• 🏷️ *Tipe:* \`${mimeType}\`\n` +
+    `• 🏷️ *Format/Tipe:* \`${mimeType}\`\n` +
     `• 🆔 *ID Arsip:* \`${arcId}\`\n` +
     ghStatusLine +
     `• ⏰ *Waktu:* ${nowFormatted}\n` +
     `• 📝 *Catatan:* ${notes || "(Tidak ada catatan)"}\n\n` +
-    `Berkas ini tersimpan di repositori GitHub bot & arsip database, dan dapat diunduh kapan saja.`,
+    `Berkas ini tersimpan dalam format aslinya di repositori GitHub bot & arsip database, dan dapat diunduh kapan saja.`,
     {
       reply_markup: {
         inline_keyboard: actionButtons
@@ -486,46 +565,89 @@ async function handleDownloadArchiveInTelegram(env, chatId, archiveId) {
     return;
   }
 
-  await sendText(env, chatId, `⏳ Mengirim berkas: *${escapeHtml(arc.file_name)}*...`);
+  let fileName = arc.file_name;
+  let mimeType = arc.mime_type || "application/octet-stream";
+  if (!getFileExtension(fileName)) {
+    const norm = normalizeFileMeta({ fileName, mimeType });
+    fileName = norm.fileName;
+    mimeType = norm.mimeType;
+  }
 
-  // Jika file memiliki Telegram file_id
+  await sendText(env, chatId, `⏳ Mengirim berkas: *${escapeHtml(fileName)}*...`);
+
+  // 1. Coba kirim via file_id jika ada
   if (arc.file_id) {
     try {
-      await sendDocument(env, chatId, arc.file_id, `📁 Arsip: ${arc.file_name}`);
+      await sendDocument(env, chatId, arc.file_id, `📁 Arsip: ${fileName}`);
       return;
     } catch (e) {
-      console.warn("Gagal kirim via file_id, coba unduh ulang:", e);
+      console.warn("Gagal kirim via file_id langsung, unduh bytes dari Telegram:", e);
+      try {
+        const tgFile = await getTelegramFile(env, arc.file_id);
+        if (tgFile?.bytes) {
+          const norm = normalizeFileMeta({
+            fileName,
+            mimeType,
+            bytes: tgFile.bytes,
+            telegramFilePath: tgFile.path
+          });
+          fileName = norm.fileName;
+          mimeType = norm.mimeType;
+          await sendDocument(env, chatId, {
+            bytes: tgFile.bytes,
+            filename: fileName,
+            mimeType
+          }, `📁 Arsip: ${fileName}`);
+          return;
+        }
+      } catch (tgErr) {
+        console.warn("Gagal unduh bytes dari Telegram:", tgErr);
+      }
     }
   }
 
-  // Jika file diupload lewat Web Dashboard dan ada file_data BLOB
+  // 2. Jika file diupload lewat Web Dashboard dan ada file_data BLOB
   if (arc.file_data) {
     try {
+      const norm = normalizeFileMeta({ fileName, mimeType, bytes: arc.file_data });
+      fileName = norm.fileName;
+      mimeType = norm.mimeType;
       await sendDocument(env, chatId, {
         bytes: arc.file_data,
-        filename: arc.file_name
-      }, `📁 Arsip: ${arc.file_name}`);
+        filename: fileName,
+        mimeType
+      }, `📁 Arsip: ${fileName}`);
       return;
     } catch (e) {
       console.error("Gagal kirim via bytes:", e);
     }
   }
 
-  // Jika tersimpan di GitHub, coba ambil raw atau berikan tautan langsung
+  // 3. Jika tersimpan di GitHub, ambil raw file dari GitHub
   if (arc.github_url) {
     try {
       const token = await getActiveGitHubToken(env);
-      const cleanName = arc.file_name.replace(/[^a-zA-Z0-9._-]/g, "_");
-      const path = `archives/${cleanName}`;
-      const rawRes = await fetch(`https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/${path}`, {
+      const safeName = arc.file_name.replace(/[/\\:*?"<>|\0]/g, "_").trim();
+      const path = `archives/${encodeURIComponent(safeName)}`;
+      let rawRes = await fetch(`https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/${path}`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {}
       });
+      if (!rawRes.ok) {
+        const legacyPath = `archives/${encodeURIComponent(arc.file_name.replace(/[^a-zA-Z0-9._-]/g, "_"))}`;
+        rawRes = await fetch(`https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/${legacyPath}`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : {}
+        });
+      }
       if (rawRes.ok) {
         const ghBuf = await rawRes.arrayBuffer();
+        const norm = normalizeFileMeta({ fileName, mimeType, bytes: ghBuf });
+        fileName = norm.fileName;
+        mimeType = norm.mimeType;
         await sendDocument(env, chatId, {
           bytes: ghBuf,
-          filename: arc.file_name
-        }, `📁 Arsip: ${arc.file_name}`);
+          filename: fileName,
+          mimeType
+        }, `📁 Arsip: ${fileName}`);
         return;
       }
     } catch (ghErr) {
@@ -534,7 +656,7 @@ async function handleDownloadArchiveInTelegram(env, chatId, archiveId) {
 
     await sendText(env, chatId,
       `📁 *Dokumen Tersimpan di GitHub:*\n\n` +
-      `• Nama: \`${escapeHtml(arc.file_name)}\`\n` +
+      `• Nama: \`${escapeHtml(fileName)}\`\n` +
       `• Repositori: [Buka Dokumen di GitHub](${arc.github_url})`,
       {
         reply_markup: {
@@ -2401,14 +2523,14 @@ async function handleMessage(env, message) {
   }
 
   // Khusus Admin: Penanganan Unggah Dokumen / Arsip Apapun
-  if (admin && (message.document || message.audio || message.video)) {
+  if (admin && (message.document || message.audio || message.video || message.photo || message.voice)) {
     const caption = (message.caption || "").trim();
     const isExplicitArchive = caption.startsWith("/arsip") || caption.startsWith("/simpan") || caption.startsWith("/dokumen");
     const doc = message.document;
     const mime = doc?.mime_type || "";
     const isPdf = mime === "application/pdf";
 
-    // Jika caption eksplisit /arsip ATAU jika berkas bukan PDF (misal .zip, .rar, .docx, .xlsx, .7z, dll)
+    // Jika caption eksplisit /arsip ATAU jika berkas bukan PDF (misal .zip, .rar, .docx, .xlsx, .7z, foto, suara, dll)
     if (isExplicitArchive || (doc && !isPdf)) {
       await handleArchiveUploadMessage(env, chatId, userId, message);
       return;
@@ -3769,7 +3891,7 @@ function renderArchives(list) {
   tbody.innerHTML = list.map((a, i) => {
     const icon = getFileIconClient(a.file_name, a.mime_type);
     const dateStr = (a.created_at || "").slice(0, 16).replace("T", " ");
-    const ext = a.file_name.split(".").pop().toUpperCase();
+    const ext = a.file_name.includes(".") ? a.file_name.split(".").pop().toUpperCase() : (a.mime_type || "FILE").toUpperCase();
     return '<tr>' +
       '<td>' + (i + 1) + '</td>' +
       '<td><strong>' + icon + ' ' + esc(a.file_name) + '</strong></td>' +
@@ -3779,7 +3901,7 @@ function renderArchives(list) {
       '<td style="font-size:12px;color:#cbd5e1">' + esc(a.notes || "-") + '</td>' +
       '<td style="text-align:center;white-space:nowrap">' +
         (a.github_url ? '<a href="' + esc(a.github_url) + '" target="_blank" style="display:inline-block;background:#1e293b;color:#38bdf8;border:1px solid #334155;margin:0 3px;padding:4px 8px;font-size:12px;border-radius:6px;text-decoration:none">🐙 GitHub</a>' : '') +
-        '<button data-id="' + esc(a.id) + '" onclick="downloadArchive(this.dataset.id)" style="background:#2563eb;width:auto;margin:0 3px;padding:5px 10px;font-size:12px;border-radius:6px">⬇️ Unduh</button>' +
+        '<button data-id="' + esc(a.id) + '" data-name="' + esc(a.file_name) + '" onclick="downloadArchive(this.dataset.id, this.dataset.name)" style="background:#2563eb;width:auto;margin:0 3px;padding:5px 10px;font-size:12px;border-radius:6px">⬇️ Unduh</button>' +
         '<button data-id="' + esc(a.id) + '" onclick="deleteArchive(this.dataset.id)" style="background:#ef4444;width:auto;margin:0 3px;padding:5px 10px;font-size:12px;border-radius:6px">🗑️ Hapus</button>' +
       '</td>' +
     '</tr>';
@@ -3847,7 +3969,7 @@ async function uploadArchiveFile() {
   }
 }
 
-async function downloadArchive(id) {
+async function downloadArchive(id, knownName) {
   try {
     const token = getAuth();
     const r = await fetch("/admin/api/archives/download?id=" + encodeURIComponent(id), {
@@ -3856,15 +3978,24 @@ async function downloadArchive(id) {
     if (!r.ok) throw new Error("Gagal mengunduh file (" + r.status + ")");
     const blob = await r.blob();
     const disp = r.headers.get("Content-Disposition") || "";
-    let fname = "dokumen";
-    const m = disp.match(/filename="?([^";]+)"?/i);
-    if (m && m[1]) fname = decodeURIComponent(m[1]);
+    let fname = knownName || "";
+    if (!fname) {
+      const mStar = disp.match(/filename\*=UTF-8''([^;]+)/i);
+      if (mStar && mStar[1]) {
+        fname = decodeURIComponent(mStar[1]);
+      } else {
+        const m = disp.match(/filename="?([^";]+)"?/i);
+        if (m && m[1]) fname = decodeURIComponent(m[1].replace(/%20/g, " "));
+      }
+    }
+    if (!fname) fname = "dokumen";
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = fname;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
   } catch (e) {
     alert("Gagal mengunduh file: " + e.message);
   }
@@ -4016,10 +4147,19 @@ async function adminApi(request, env, pathname, url) {
         return json({ ok: false, error: "File tidak ditemukan atau format tidak valid." }, 400);
       }
 
-      const fileName = file.name || ("dokumen_" + Date.now());
-      const fileSize = file.size || 0;
-      const mimeType = file.type || "application/octet-stream";
       const arrayBuffer = await file.arrayBuffer();
+      const rawFileName = file.name || ("dokumen_" + Date.now());
+      const rawMime = file.type || "application/octet-stream";
+      const normalized = normalizeFileMeta({
+        fileName: rawFileName,
+        mimeType: rawMime,
+        bytes: arrayBuffer,
+        caption: notes
+      });
+
+      const fileName = normalized.fileName;
+      const mimeType = normalized.mimeType;
+      const fileSize = arrayBuffer.byteLength;
 
       let fileData = null;
       let telegramFileId = null;
@@ -4051,13 +4191,6 @@ async function adminApi(request, env, pathname, url) {
         }
       }
 
-      if (fileSize > 2 * 1024 * 1024 && !telegramFileId) {
-        return json({
-          ok: false,
-          error: "File lebih besar dari 2 MB dan gagal disinkronkan ke Telegram. Pastikan variabel ADMIN_TELEGRAM_IDS terisi."
-        }, 400);
-      }
-
       // Unggah berkas ke repositori GitHub bot
       let githubUrl = null;
       try {
@@ -4071,6 +4204,13 @@ async function adminApi(request, env, pathname, url) {
         }
       } catch (ghErr) {
         console.warn("Gagal unggah ke GitHub dari Web Dashboard:", ghErr);
+      }
+
+      if (fileSize > 2 * 1024 * 1024 && !telegramFileId && !githubUrl) {
+        return json({
+          ok: false,
+          error: "File lebih besar dari 2 MB dan gagal disinkronkan ke Telegram maupun GitHub. Konfigurasi token GitHub di panel atas."
+        }, 400);
       }
 
       const arcId = "arc_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
@@ -4093,6 +4233,7 @@ async function adminApi(request, env, pathname, url) {
           file_name: fileName,
           file_size: fileSize,
           mime_type: mimeType,
+          github_url: githubUrl,
           notes,
           created_at: new Date().toISOString()
         }
@@ -4109,11 +4250,22 @@ async function adminApi(request, env, pathname, url) {
     const arc = await getAdminArchiveById(env, id);
     if (!arc) return json({ error: "Arsip tidak ditemukan." }, 404);
 
+    let fileName = arc.file_name;
+    let mimeType = arc.mime_type || "application/octet-stream";
+    if (!getFileExtension(fileName)) {
+      const norm = normalizeFileMeta({ fileName, mimeType });
+      fileName = norm.fileName;
+      mimeType = norm.mimeType;
+    }
+
     if (arc.file_data) {
+      const norm = normalizeFileMeta({ fileName, mimeType, bytes: arc.file_data });
+      fileName = norm.fileName;
+      mimeType = norm.mimeType;
       return new Response(arc.file_data, {
         headers: {
-          "Content-Type": arc.mime_type || "application/octet-stream",
-          "Content-Disposition": 'attachment; filename="' + encodeURIComponent(arc.file_name) + '"',
+          "Content-Type": mimeType,
+          "Content-Disposition": buildContentDisposition(fileName),
           "Cache-Control": "private, max-age=3600"
         }
       });
@@ -4122,19 +4274,54 @@ async function adminApi(request, env, pathname, url) {
     if (arc.file_id) {
       try {
         const file = await getTelegramFile(env, arc.file_id);
+        const norm = normalizeFileMeta({
+          fileName,
+          mimeType,
+          bytes: file.bytes,
+          telegramFilePath: file.path
+        });
+        fileName = norm.fileName;
+        mimeType = norm.mimeType;
         return new Response(file.bytes, {
           headers: {
-            "Content-Type": arc.mime_type || "application/octet-stream",
-            "Content-Disposition": 'attachment; filename="' + encodeURIComponent(arc.file_name) + '"',
+            "Content-Type": mimeType,
+            "Content-Disposition": buildContentDisposition(fileName),
             "Cache-Control": "private, max-age=3600"
           }
         });
       } catch (e) {
-        return json({ error: "Gagal mengunduh file dari Telegram: " + e.message }, 500);
+        console.warn("Gagal mengunduh file dari Telegram:", e);
       }
     }
 
     if (arc.github_url) {
+      try {
+        const token = await getActiveGitHubToken(env);
+        const safeName = arc.file_name.replace(/[/\\:*?"<>|\0]/g, "_").trim();
+        const path = `archives/${encodeURIComponent(safeName)}`;
+        let rawRes = await fetch(`https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/${path}`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : {}
+        });
+        if (!rawRes.ok) {
+          const legacyPath = `archives/${encodeURIComponent(arc.file_name.replace(/[^a-zA-Z0-9._-]/g, "_"))}`;
+          rawRes = await fetch(`https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/${legacyPath}`, {
+            headers: token ? { Authorization: `Bearer ${token}` } : {}
+          });
+        }
+        if (rawRes.ok) {
+          const ghBytes = await rawRes.arrayBuffer();
+          const norm = normalizeFileMeta({ fileName, mimeType, bytes: ghBytes });
+          return new Response(ghBytes, {
+            headers: {
+              "Content-Type": norm.mimeType,
+              "Content-Disposition": buildContentDisposition(norm.fileName),
+              "Cache-Control": "private, max-age=3600"
+            }
+          });
+        }
+      } catch (ghErr) {
+        console.warn("Gagal fetch raw dari GitHub:", ghErr);
+      }
       return Response.redirect(arc.github_url, 302);
     }
 

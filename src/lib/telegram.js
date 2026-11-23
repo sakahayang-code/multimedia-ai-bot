@@ -55,7 +55,8 @@ export async function sendDocument(env, chatId, document, caption = "", extra = 
       if (typeof v === "object") form.append(k, JSON.stringify(v));
       else form.append(k, String(v));
     }
-    const blob = document.blob || new Blob([document.bytes || document]);
+    const mimeType = document.mimeType || document.type || "application/octet-stream";
+    const blob = document.blob || new Blob([document.bytes || document], { type: mimeType });
     const filename = document.filename || "dokumen";
     form.append("document", blob, filename);
 

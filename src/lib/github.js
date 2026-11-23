@@ -59,13 +59,14 @@ export async function uploadFileToGitHub(env, { fileName, bytes, notes = "", rep
     return { ok: false, error: "Token GitHub belum dikonfigurasi. Atur melalui perintah /setghtoken di Telegram atau di Web Dashboard Admin." };
   }
 
-  const cleanName = fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
-  const path = `archives/${cleanName}`;
+  const safeName = fileName.replace(/[/\\:*?"<>|\0]/g, "_").trim();
+  const path = `archives/${safeName}`;
+  const encodedPath = `archives/${encodeURIComponent(safeName)}`;
 
   // 1. Cek apakah file sudah ada di repo (untuk mendapatkan SHA jika ada)
   let sha = null;
   try {
-    const checkRes = await fetch(`https://api.github.com/repos/${repo}/contents/${path}?ref=${branch}`, {
+    const checkRes = await fetch(`https://api.github.com/repos/${repo}/contents/${encodedPath}?ref=${branch}`, {
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: "application/vnd.github+json",
@@ -75,6 +76,20 @@ export async function uploadFileToGitHub(env, { fileName, bytes, notes = "", rep
     if (checkRes.ok) {
       const existing = await checkRes.json();
       if (existing?.sha) sha = existing.sha;
+    } else {
+      // Coba fallback ke sanitized underscore jika file lama
+      const legacyPath = `archives/${encodeURIComponent(fileName.replace(/[^a-zA-Z0-9._-]/g, "_"))}`;
+      const legacyRes = await fetch(`https://api.github.com/repos/${repo}/contents/${legacyPath}?ref=${branch}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "Multimediatama-AI-Bot"
+        }
+      });
+      if (legacyRes.ok) {
+        const legacyExisting = await legacyRes.json();
+        if (legacyExisting?.sha) sha = legacyExisting.sha;
+      }
     }
   } catch {}
 
@@ -94,8 +109,8 @@ export async function uploadFileToGitHub(env, { fileName, bytes, notes = "", rep
 
   // 3. Commit / Upload ke GitHub
   const commitMsg = notes
-    ? `docs(archives): simpan ${cleanName} - ${notes.slice(0, 50)}`
-    : `docs(archives): simpan ${cleanName}`;
+    ? `docs(archives): simpan ${safeName} - ${notes.slice(0, 50)}`
+    : `docs(archives): simpan ${safeName}`;
 
   const body = {
     message: commitMsg,
@@ -104,7 +119,7 @@ export async function uploadFileToGitHub(env, { fileName, bytes, notes = "", rep
   };
   if (sha) body.sha = sha;
 
-  const putRes = await fetch(`https://api.github.com/repos/${repo}/contents/${path}`, {
+  const putRes = await fetch(`https://api.github.com/repos/${repo}/contents/${encodedPath}`, {
     method: "PUT",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -123,8 +138,8 @@ export async function uploadFileToGitHub(env, { fileName, bytes, notes = "", rep
   const content = putData.content || {};
   return {
     ok: true,
-    htmlUrl: content.html_url || `https://github.com/${repo}/blob/${branch}/${path}`,
-    downloadUrl: content.download_url || `https://raw.githubusercontent.com/${repo}/${branch}/${path}`,
+    htmlUrl: content.html_url || `https://github.com/${repo}/blob/${branch}/archives/${encodeURIComponent(safeName)}`,
+    downloadUrl: content.download_url || `https://raw.githubusercontent.com/${repo}/${branch}/archives/${encodeURIComponent(safeName)}`,
     sha: content.sha,
     path
   };
@@ -134,12 +149,13 @@ export async function deleteFileFromGitHub(env, { fileName, repo = "sakahayang-c
   const token = await getActiveGitHubToken(env);
   if (!token) return { ok: false, error: "Token GitHub tidak tersedia" };
 
-  const cleanName = fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
-  const path = `archives/${cleanName}`;
+  const safeName = fileName.replace(/[/\\:*?"<>|\0]/g, "_").trim();
+  const encodedPath = `archives/${encodeURIComponent(safeName)}`;
+  let targetPath = encodedPath;
 
   let sha = null;
   try {
-    const checkRes = await fetch(`https://api.github.com/repos/${repo}/contents/${path}?ref=${branch}`, {
+    let checkRes = await fetch(`https://api.github.com/repos/${repo}/contents/${encodedPath}?ref=${branch}`, {
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: "application/vnd.github+json",
@@ -149,12 +165,27 @@ export async function deleteFileFromGitHub(env, { fileName, repo = "sakahayang-c
     if (checkRes.ok) {
       const existing = await checkRes.json();
       sha = existing.sha;
+    } else {
+      // Fallback ke legacy name
+      const legacyPath = `archives/${encodeURIComponent(fileName.replace(/[^a-zA-Z0-9._-]/g, "_"))}`;
+      const legacyRes = await fetch(`https://api.github.com/repos/${repo}/contents/${legacyPath}?ref=${branch}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "Multimediatama-AI-Bot"
+        }
+      });
+      if (legacyRes.ok) {
+        const legacyExisting = await legacyRes.json();
+        sha = legacyExisting.sha;
+        targetPath = legacyPath;
+      }
     }
   } catch {}
 
   if (!sha) return { ok: false, error: "File tidak ditemukan di GitHub" };
 
-  const delRes = await fetch(`https://api.github.com/repos/${repo}/contents/${path}`, {
+  const delRes = await fetch(`https://api.github.com/repos/${repo}/contents/${targetPath}`, {
     method: "DELETE",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -163,7 +194,7 @@ export async function deleteFileFromGitHub(env, { fileName, repo = "sakahayang-c
       "User-Agent": "Multimediatama-AI-Bot"
     },
     body: JSON.stringify({
-      message: `docs(archives): hapus ${cleanName}`,
+      message: `docs(archives): hapus ${safeName}`,
       sha,
       branch
     })
