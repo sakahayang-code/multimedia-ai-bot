@@ -1,4 +1,4 @@
-import { telegram, sendText, sendPhoto, answerCallback, getTelegramFile } from "./lib/telegram.js";
+import { telegram, sendText, sendPhoto, answerCallback, getTelegramFile, sendDocument } from "./lib/telegram.js";
 import {
   askGemini,
   summarizeMemory,
@@ -184,6 +184,295 @@ async function setUserTimezone(env, userId, timezone) {
   }
 }
 
+function formatBytes(bytes) {
+  const b = Number(bytes || 0);
+  if (b === 0) return "0 B";
+  const k = 1024;
+  const sizes = ["B", "KB", "MB", "GB"];
+  const i = Math.floor(Math.log(b) / Math.log(k));
+  return parseFloat((b / Math.pow(k, i)).toFixed(2)) + " " + sizes[i];
+}
+
+function getFileIcon(fileName = "", mimeType = "") {
+  const ext = fileName.split(".").pop().toLowerCase();
+  if (["zip", "rar", "7z", "tar", "gz", "bz2", "xz"].includes(ext)) return "📦";
+  if (["pdf"].includes(ext)) return "📄";
+  if (["doc", "docx", "odt", "rtf"].includes(ext)) return "📝";
+  if (["xls", "xlsx", "ods", "csv"].includes(ext)) return "📊";
+  if (["ppt", "pptx", "odp"].includes(ext)) return "📽️";
+  if (["txt", "md", "log"].includes(ext)) return "📜";
+  if (["jpg", "jpeg", "png", "webp", "gif", "svg"].includes(ext) || mimeType.startsWith("image/")) return "🖼️";
+  if (["mp3", "ogg", "wav", "m4a", "flac"].includes(ext) || mimeType.startsWith("audio/")) return "🎵";
+  if (["mp4", "mkv", "avi", "mov"].includes(ext) || mimeType.startsWith("video/")) return "🎬";
+  if (["js", "ts", "json", "py", "html", "css", "sql", "sh", "php"].includes(ext)) return "💻";
+  return "📁";
+}
+
+async function ensureArchivesTable(env) {
+  try {
+    if (env.DB) {
+      await env.DB.prepare(`
+        CREATE TABLE IF NOT EXISTS admin_archives (
+          id TEXT PRIMARY KEY,
+          file_name TEXT NOT NULL,
+          file_size INTEGER NOT NULL,
+          mime_type TEXT NOT NULL,
+          file_id TEXT,
+          file_data BLOB,
+          notes TEXT NOT NULL DEFAULT '',
+          uploaded_by TEXT NOT NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+      `).run();
+      await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_archives_created ON admin_archives(created_at DESC)").run();
+    }
+  } catch (e) {
+    console.error("ensureArchivesTable error:", e);
+  }
+}
+
+async function getAdminArchives(env, limit = 50, offset = 0) {
+  await ensureArchivesTable(env);
+  try {
+    const rows = await env.DB.prepare(`
+      SELECT id, file_name, file_size, mime_type, notes, uploaded_by, created_at,
+             (file_data IS NOT NULL OR file_id IS NOT NULL) AS has_file
+      FROM admin_archives
+      ORDER BY created_at DESC
+      LIMIT ? OFFSET ?
+    `).bind(limit, offset).all();
+
+    const countRow = await env.DB.prepare("SELECT COUNT(*) AS total, COALESCE(SUM(file_size), 0) AS total_bytes FROM admin_archives").first();
+    return {
+      archives: rows.results || [],
+      total: Number(countRow?.total || 0),
+      totalBytes: Number(countRow?.total_bytes || 0)
+    };
+  } catch (e) {
+    console.error("getAdminArchives error:", e);
+    return { archives: [], total: 0, totalBytes: 0 };
+  }
+}
+
+async function getAdminArchiveById(env, id) {
+  await ensureArchivesTable(env);
+  try {
+    return await env.DB.prepare("SELECT * FROM admin_archives WHERE id=?").bind(id).first();
+  } catch (e) {
+    console.error("getAdminArchiveById error:", e);
+    return null;
+  }
+}
+
+async function deleteAdminArchive(env, id) {
+  await ensureArchivesTable(env);
+  try {
+    const res = await env.DB.prepare("DELETE FROM admin_archives WHERE id=?").bind(id).run();
+    return res.meta?.changes > 0;
+  } catch (e) {
+    console.error("deleteAdminArchive error:", e);
+    return false;
+  }
+}
+
+async function saveAdminArchive(env, { id, fileName, fileSize, mimeType, fileId, fileData, notes, uploadedBy }) {
+  await ensureArchivesTable(env);
+  const arcId = id || `arc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  await env.DB.prepare(`
+    INSERT INTO admin_archives(id, file_name, file_size, mime_type, file_id, file_data, notes, uploaded_by)
+    VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+  `).bind(
+    arcId,
+    fileName || "dokumen",
+    Number(fileSize || 0),
+    mimeType || "application/octet-stream",
+    fileId || null,
+    fileData || null,
+    notes || "",
+    uploadedBy || "Admin"
+  ).run();
+  return arcId;
+}
+
+async function sendAdminArchivesMenu(env, chatId, page = 1) {
+  const limit = 5;
+  const offset = (page - 1) * limit;
+  const { archives, total, totalBytes } = await getAdminArchives(env, limit, offset);
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+
+  let text =
+    `📁 *Manajemen Arsip Dokumen Admin (Khusus Admin)*\n\n` +
+    `Anda dapat mengunggah & mengarsipkan dokumen/berkas dalam format apapun (ZIP, RAR, 7Z, PDF, DOCX, XLSX, TXT, kode program, gambar, dll).\n\n` +
+    `• 📦 *Total Dokumen Tersimpan:* ${total} berkas (${formatBytes(totalBytes)})\n` +
+    `• 📄 *Halaman:* ${page} dari ${totalPages}\n\n`;
+
+  if (archives.length === 0) {
+    text += `_Belum ada arsip dokumen yang tersimpan._\n\n` +
+      `💡 *Cara Mengunggah Dokumen:*\n` +
+      `1. Klik tombol **➕ Unggah Dokumen Baru** di bawah, ATAU\n` +
+      `2. Kirimkan file dokumen/arsip apa saja langsung ke chat ini (bisa dengan caption/keterangan), ATAU\n` +
+      `3. Unggah melalui Dashboard Web Admin.`;
+  } else {
+    text += `*Daftar Arsip Dokumen:*\n`;
+    archives.forEach((a, i) => {
+      const icon = getFileIcon(a.file_name, a.mime_type);
+      const num = offset + i + 1;
+      const cleanDate = (a.created_at || "").slice(0, 10);
+      text += `${num}. ${icon} *${escapeHtml(a.file_name)}*\n` +
+        `   └ 📦 ${formatBytes(a.file_size)} • 📅 ${cleanDate}${a.notes ? ` • _${escapeHtml(a.notes)}_` : ""}\n` +
+        `   └ ID: \`${a.id}\`\n`;
+    });
+  }
+
+  const inlineKeyboard = [
+    [
+      { text: "➕ Unggah Dokumen Baru", callback_data: "action_upload_archive" }
+    ]
+  ];
+
+  if (archives.length > 0) {
+    // Tombol unduh cepat dokumen
+    const dlRow = [];
+    archives.slice(0, 2).forEach((a) => {
+      const icon = getFileIcon(a.file_name, a.mime_type);
+      const shortName = a.file_name.length > 14 ? a.file_name.slice(0, 11) + "..." : a.file_name;
+      dlRow.push({ text: `⬇️ ${icon} ${shortName}`, callback_data: `dl_arc_${a.id}` });
+    });
+    if (dlRow.length > 0) inlineKeyboard.push(dlRow);
+
+    // Navigasi halaman
+    const navRow = [];
+    if (page > 1) {
+      navRow.push({ text: "⬅️ Sebelumnya", callback_data: `menu_archives_p${page - 1}` });
+    }
+    if (page < totalPages) {
+      navRow.push({ text: "Berikutnya ➡️", callback_data: `menu_archives_p${page + 1}` });
+    }
+    if (navRow.length > 0) inlineKeyboard.push(navRow);
+
+    inlineKeyboard.push([
+      { text: "🗑️ Hapus Dokumen", callback_data: "action_del_archive_list" }
+    ]);
+  }
+
+  const dashboardUrl = env.ADMIN_DASHBOARD_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/admin";
+  inlineKeyboard.push([
+    { text: "🖥️ Buka Arsip di Dashboard Web", url: dashboardUrl }
+  ]);
+  inlineKeyboard.push([
+    { text: "👑 Panel Admin", callback_data: "menu_admin" },
+    { text: "🔙 Menu Utama", callback_data: "menu_home" }
+  ]);
+
+  await sendText(env, chatId, text, {
+    reply_markup: { inline_keyboard: inlineKeyboard }
+  });
+}
+
+async function handleArchiveUploadMessage(env, chatId, userId, message) {
+  const doc = message.document || message.audio || message.video || (message.photo ? message.photo[message.photo.length - 1] : null);
+  if (!doc) {
+    await sendText(env, chatId, "❌ Berkas tidak terdeteksi. Silakan kirimkan file dokumen atau arsip.");
+    return;
+  }
+
+  const fileName = message.document?.file_name || doc.file_name || `dokumen_${Date.now()}`;
+  const fileSize = doc.file_size || 0;
+  const mimeType = doc.mime_type || "application/octet-stream";
+  let notes = (message.caption || "").replace(/^\/(arsip|simpan|dokumen)\s*/i, "").trim();
+
+  await sendText(env, chatId, "⏳ Sedang memproses dan menyimpan berkas ke arsip admin...");
+
+  const arcId = `arc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  await saveAdminArchive(env, {
+    id: arcId,
+    fileName,
+    fileSize,
+    mimeType,
+    fileId: doc.file_id,
+    fileData: null,
+    notes,
+    uploadedBy: `Admin Telegram (${userId})`
+  });
+
+  const icon = getFileIcon(fileName, mimeType);
+  const userTz = await getUserTimezone(env, userId);
+  const nowFormatted = formatUserDateTime(new Date(), userTz);
+
+  await sendText(env, chatId,
+    `📁 *Dokumen Berhasil Diarsipkan!*\n\n` +
+    `• ${icon} *Nama File:* \`${fileName}\`\n` +
+    `• 📦 *Ukuran:* ${formatBytes(fileSize)}\n` +
+    `• 🏷️ *Tipe:* \`${mimeType}\`\n` +
+    `• 🆔 *ID Arsip:* \`${arcId}\`\n` +
+    `• ⏰ *Waktu:* ${nowFormatted}\n` +
+    `• 📝 *Catatan:* ${notes || "(Tidak ada catatan)"}\n\n` +
+    `Berkas ini tersimpan aman di Arsip Admin dan dapat diunduh kapan saja melalui bot Telegram maupun Dashboard Web Admin.`,
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: "⬇️ Unduh Dokumen Ini", callback_data: `dl_arc_${arcId}` },
+            { text: "🗑️ Hapus Arsip", callback_data: `del_arc_${arcId}` }
+          ],
+          [
+            { text: "📁 Buka Menu Arsip", callback_data: "menu_archives" },
+            { text: "👑 Panel Admin", callback_data: "menu_admin" }
+          ]
+        ]
+      }
+    }
+  );
+}
+
+async function handleDownloadArchiveInTelegram(env, chatId, archiveId) {
+  const arc = await getAdminArchiveById(env, archiveId);
+  if (!arc) {
+    await sendText(env, chatId, "❌ Dokumen arsip tidak ditemukan atau telah dihapus.");
+    return;
+  }
+
+  await sendText(env, chatId, `⏳ Mengirim berkas: *${escapeHtml(arc.file_name)}*...`);
+
+  // Jika file memiliki Telegram file_id
+  if (arc.file_id) {
+    try {
+      await sendDocument(env, chatId, arc.file_id, `📁 Arsip: ${arc.file_name}`);
+      return;
+    } catch (e) {
+      console.warn("Gagal kirim via file_id, coba unduh ulang:", e);
+    }
+  }
+
+  // Jika file diupload lewat Web Dashboard dan ada file_data BLOB
+  if (arc.file_data) {
+    try {
+      await sendDocument(env, chatId, {
+        bytes: arc.file_data,
+        filename: arc.file_name
+      }, `📁 Arsip: ${arc.file_name}`);
+      return;
+    } catch (e) {
+      console.error("Gagal kirim via bytes:", e);
+    }
+  }
+
+  await sendText(env, chatId, "❌ Berkas fisik dokumen tidak ditemukan.");
+}
+
+async function handleDeleteArchive(env, chatId, archiveId, queryId) {
+  const arc = await getAdminArchiveById(env, archiveId);
+  if (!arc) {
+    if (queryId) await answerCallback(env, queryId, "Dokumen tidak ditemukan.");
+    await sendText(env, chatId, "❌ Dokumen tidak ditemukan.");
+    return;
+  }
+  await deleteAdminArchive(env, archiveId);
+  if (queryId) await answerCallback(env, queryId, "Arsip berhasil dihapus!");
+  await sendText(env, chatId, `🗑️ Dokumen *${escapeHtml(arc.file_name)}* berhasil dihapus dari arsip admin.`);
+  await sendAdminArchivesMenu(env, chatId, 1);
+}
+
 async function sendTimezoneMenu(env, chatId, userId) {
   const userTz = await getUserTimezone(env, userId);
   const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz, flag: "🌐", coverage: "" };
@@ -253,8 +542,12 @@ async function hasCustomAdminPassword(env) {
   return false;
 }
 
-async function adminAuthorized(request, env) {
-  const h = request.headers.get("authorization") || "";
+async function adminAuthorized(request, env, url) {
+  let h = request.headers.get("authorization") || "";
+  if (!h && url) {
+    const queryAuth = url.searchParams?.get("auth");
+    if (queryAuth) h = queryAuth;
+  }
   const expectedPassword = await getActiveAdminPassword(env);
   if (!h.startsWith("Basic ") || !expectedPassword) return false;
   try {
@@ -651,7 +944,7 @@ async function extractIncoming(env, message) {
     const doc = message.document;
     const mime = doc.mime_type || "application/octet-stream";
     if (mime !== "application/pdf") {
-      return { prompt: "Untuk tahap awal, lampiran dokumen hanya mendukung PDF. Silakan kirim PDF atau tempel teksnya.", media: null, skipAI: true };
+      return { prompt: "Lampiran dokumen selain PDF hanya didukung pada fitur Arsip Dokumen khusus Administrator. Pengguna reguler saat ini dapat mengirimkan teks, foto, audio, atau dokumen PDF.", media: null, skipAI: true };
     }
     const file = await getTelegramFile(env, doc.file_id);
     return { prompt: message.caption || "Analisis PDF ini. Buat ringkasan, poin penting, dan jawab pertanyaan saya.", media: { ...file, mimeType: "application/pdf" } };
@@ -709,6 +1002,91 @@ async function handleCallbackQuery(env, query) {
   const userId = String(query.from.id);
   const admin = isAdmin(env, userId);
   const data = query.data;
+
+  // Submenu: Arsip Dokumen Admin
+  if (data === "menu_archives") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await sendAdminArchivesMenu(env, chatId, 1);
+    return;
+  }
+
+  if (data.startsWith("menu_archives_p")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const p = parseInt(data.slice(15), 10) || 1;
+    await sendAdminArchivesMenu(env, chatId, p);
+    return;
+  }
+
+  if (data === "action_upload_archive") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_archive_upload')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_archive_upload'
+    `).bind(`admin_state_${userId}`).run();
+
+    await sendText(env, chatId,
+      "📤 *Unggah Arsip Dokumen Admin*\n\n" +
+      "Silakan kirimkan dokumen atau berkas arsip Anda sekarang ke chat ini.\n\n" +
+      "• Format yang didukung: **ZIP, RAR, 7Z, PDF, DOCX, XLSX, PPTX, TXT, CSV, JSON, Audio, Video, Gambar, atau file apapun**.\n" +
+      "• Anda juga dapat menyertakan keterangan/catatan file pada kolom *Caption*.\n\n" +
+      "Ketik /cancel untuk membatalkan unggah."
+    );
+    return;
+  }
+
+  if (data.startsWith("dl_arc_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const arcId = data.slice(7);
+    await handleDownloadArchiveInTelegram(env, chatId, arcId);
+    return;
+  }
+
+  if (data.startsWith("del_arc_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const arcId = data.slice(8);
+    await handleDeleteArchive(env, chatId, arcId, query.id);
+    return;
+  }
+
+  if (data === "action_del_archive_list") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const { archives } = await getAdminArchives(env, 10, 0);
+    if (!archives || archives.length === 0) {
+      await sendText(env, chatId, "Belum ada dokumen yang tersimpan.");
+      return;
+    }
+    const keyboard = archives.map(a => [
+      { text: `❌ Hapus: ${a.file_name.slice(0, 24)}`, callback_data: `del_arc_${a.id}` }
+    ]);
+    keyboard.push([{ text: "🔙 Kembali ke Arsip", callback_data: "menu_archives" }]);
+    await sendText(env, chatId, "🗑️ *Pilih Dokumen yang Ingin Dihapus:*", {
+      reply_markup: { inline_keyboard: keyboard }
+    });
+    return;
+  }
 
   // Navigasi Menu Utama
   if (data === "menu_home") {
@@ -1206,7 +1584,8 @@ async function handleCallbackQuery(env, query) {
         reply_markup: {
           inline_keyboard: [
             [
-              { text: "👥 Divisi Karyawan AI", callback_data: "menu_staff" }
+              { text: "👥 Divisi Karyawan AI", callback_data: "menu_staff" },
+              { text: "📁 Arsip Dokumen Admin", callback_data: "menu_archives" }
             ],
             [
               { text: "🔑 Ganti API Key Gemini", callback_data: "edit_key" },
@@ -1578,6 +1957,19 @@ async function handleMessage(env, message) {
       }
     }
 
+    if (adminState === "awaiting_archive_upload") {
+      if (text.startsWith("/cancel")) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        await sendText(env, chatId, "Unggah dokumen dibatalkan.");
+        return;
+      }
+      if (message.document || message.photo || message.audio || message.video) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        await handleArchiveUploadMessage(env, chatId, userId, message);
+        return;
+      }
+    }
+
     if (adminState === "awaiting_daily_limit") {
       if (text.startsWith("/")) {
         await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
@@ -1753,6 +2145,83 @@ async function handleMessage(env, message) {
     return;
   }
 
+  // Perintah Arsip Dokumen Admin (Khusus Admin)
+  if (
+    text.startsWith("/arsip") ||
+    text.startsWith("/dokumen") ||
+    lowerText === "arsip dokumen" ||
+    lowerText === "dokumen admin"
+  ) {
+    if (!admin) {
+      await sendText(env, chatId, "⚠️ Fitur Arsip Dokumen khusus untuk administrator bot.");
+      return;
+    }
+    await sendAdminArchivesMenu(env, chatId, 1);
+    return;
+  }
+
+  if (text.startsWith("/uploadarsip") || text.startsWith("/tambaharsip")) {
+    if (!admin) {
+      await sendText(env, chatId, "⚠️ Fitur Arsip Dokumen khusus untuk administrator bot.");
+      return;
+    }
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_archive_upload')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_archive_upload'
+    `).bind(`admin_state_${userId}`).run();
+
+    await sendText(env, chatId,
+      "📤 *Unggah Arsip Dokumen Admin*\n\n" +
+      "Silakan kirimkan dokumen atau berkas arsip Anda sekarang ke chat ini.\n\n" +
+      "• Format yang didukung: **ZIP, RAR, 7Z, PDF, DOCX, XLSX, PPTX, TXT, CSV, JSON, Audio, Video, Gambar, atau format apapun**.\n" +
+      "• Ketik /cancel untuk membatalkan."
+    );
+    return;
+  }
+
+  if (text.startsWith("/unduharsip") || text.startsWith("/dlarsip")) {
+    if (!admin) {
+      await sendText(env, chatId, "⚠️ Fitur Arsip Dokumen khusus untuk administrator bot.");
+      return;
+    }
+    const arcId = text.slice(text.indexOf(" ") + 1).trim();
+    if (!arcId || arcId.startsWith("/unduharsip")) {
+      await sendText(env, chatId, "Gunakan format: /unduharsip <ID_ARSIP>");
+      return;
+    }
+    await handleDownloadArchiveInTelegram(env, chatId, arcId);
+    return;
+  }
+
+  if (text.startsWith("/hapusarsip") || text.startsWith("/delarsip")) {
+    if (!admin) {
+      await sendText(env, chatId, "⚠️ Fitur Arsip Dokumen khusus untuk administrator bot.");
+      return;
+    }
+    const arcId = text.slice(text.indexOf(" ") + 1).trim();
+    if (!arcId || arcId.startsWith("/hapusarsip")) {
+      await sendText(env, chatId, "Gunakan format: /hapusarsip <ID_ARSIP>");
+      return;
+    }
+    await handleDeleteArchive(env, chatId, arcId);
+    return;
+  }
+
+  // Khusus Admin: Penanganan Unggah Dokumen / Arsip Apapun
+  if (admin && (message.document || message.audio || message.video)) {
+    const caption = (message.caption || "").trim();
+    const isExplicitArchive = caption.startsWith("/arsip") || caption.startsWith("/simpan") || caption.startsWith("/dokumen");
+    const doc = message.document;
+    const mime = doc?.mime_type || "";
+    const isPdf = mime === "application/pdf";
+
+    // Jika caption eksplisit /arsip ATAU jika berkas bukan PDF (misal .zip, .rar, .docx, .xlsx, .7z, dll)
+    if (isExplicitArchive || (doc && !isPdf)) {
+      await handleArchiveUploadMessage(env, chatId, userId, message);
+      return;
+    }
+  }
+
   // Perintah Karyawan AI
   if (text.startsWith("/karyawan") || text.startsWith("/staff") || text.startsWith("/tim") || lowerText === "karyawan ai") {
     const activeRole = await getUserRole(env, userId);
@@ -1913,6 +2382,10 @@ async function handleMessage(env, message) {
     if (admin) {
       msg += "\n👑 *Perintah Khusus Administrator:*\n" +
         "• /admin : Buka Panel Administrator\n" +
+        "• /arsip : Buka Manajemen Arsip Dokumen Admin\n" +
+        "• /uploadarsip : Unggah dokumen baru ke arsip\n" +
+        "• /unduharsip <ID> : Unduh berkas dari arsip dokumen\n" +
+        "• /hapusarsip <ID> : Hapus dokumen dari arsip\n" +
         "• /getpass : Cek kredensial login dashboard web\n" +
         "• /setpass <SANDI> : Ubah sandi dashboard web\n" +
         "• /resetpass : Reset sandi dashboard ke default Cloudflare\n" +
@@ -2294,6 +2767,7 @@ async function handleMessage(env, message) {
         "• /getpass : Cek kredensial login dashboard web\n" +
         "• /setpass <SANDI> : Ubah sandi administrator\n" +
         "• /resetpass : Reset sandi ke default Cloudflare\n" +
+        "• /arsip : Buka Manajemen Arsip Dokumen Admin\n" +
         "• /karyawan : Pilih Karyawan AI spesialis\n" +
         "• /website : Buka menu pengaturan Daftar Website\n" +
         "• /setweb [main|katalog] <URL> : Atur URL Website\n" +
@@ -2313,6 +2787,7 @@ async function handleMessage(env, message) {
             inline_keyboard: [
               [{ text: "🖥️ Buka Dashboard Web", url: dashboardUrl }],
               [{ text: "👥 Divisi Karyawan AI", callback_data: "menu_staff" }],
+              [{ text: "📁 Arsip Dokumen Admin", callback_data: "menu_archives" }],
               [{ text: "🌐 Daftar Website", callback_data: "menu_websites" }],
               [{ text: "👑 Panel Admin Interaktif", callback_data: "menu_admin" }]
             ]
@@ -2568,6 +3043,61 @@ small{color:#94a3b8}
   </div>
 
   <div class="panel">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
+      <div>
+        <h3 style="margin:0 0 4px">📁 Arsip Dokumen Admin (Khusus Admin)</h3>
+        <p class="muted" style="margin:0;font-size:13px">Unggah, kelola, dan unduh dokumen/berkas format apapun (ZIP, RAR, 7Z, PDF, DOCX, XLSX, TXT, kode, gambar, dll).</p>
+      </div>
+      <div id="archiveStatsBadge" class="badge badge-blue">0 Berkas</div>
+    </div>
+
+    <!-- FORM UNGGAH DOKUMEN -->
+    <div style="background:#0f172a;border:1px solid #263451;padding:16px;border-radius:12px;margin-bottom:18px">
+      <h4 style="margin:0 0 10px;font-size:14px;color:#60a5fa">📤 Unggah Berkas / Dokumen Baru</h4>
+      <div class="grid-2" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:10px">
+        <div>
+          <label style="display:block;margin-bottom:6px;font-size:12px;color:#94a3b8">Pilih Berkas (Format Bebas)</label>
+          <input type="file" id="archiveFileInput" style="padding:8px;background:#151e33;border:1px solid #334155" />
+        </div>
+        <div>
+          <label style="display:block;margin-bottom:6px;font-size:12px;color:#94a3b8">Keterangan / Catatan (Opsional)</label>
+          <input type="text" id="archiveFileNotes" placeholder="Contoh: Laporan Keuangan 2026, Skrip Backup, dll." />
+        </div>
+      </div>
+      <button id="btnUploadArchive" onclick="uploadArchiveFile()" style="background:#0284c7;font-weight:600;width:auto;padding:10px 22px">
+        📤 Unggah ke Arsip Admin
+      </button>
+      <div id="archiveUploadMsg" class="muted" style="margin-top:8px;font-size:13px"></div>
+    </div>
+
+    <!-- DAFTAR TABEL ARSIP -->
+    <div>
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px">
+        <label style="font-size:14px;font-weight:600;color:#cbd5e1">Daftar Dokumen Tersimpan:</label>
+        <input type="text" id="archiveSearchInput" oninput="filterArchives()" placeholder="🔍 Cari nama file atau catatan..." style="max-width:260px;padding:6px 12px;font-size:13px" />
+      </div>
+      <div class="tablewrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:36px">No</th>
+              <th>Nama File</th>
+              <th style="width:100px">Ukuran</th>
+              <th style="width:90px">Format</th>
+              <th style="width:130px">Tanggal</th>
+              <th>Catatan</th>
+              <th style="width:160px;text-align:center">Aksi</th>
+            </tr>
+          </thead>
+          <tbody id="archiveTableBody">
+            <tr><td colspan="7" class="muted" style="text-align:center;padding:14px">Memuat arsip dokumen...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
     <h3>Pengaturan Kuota Pengguna Non-Admin</h3>
     <p class="muted">Batas kuota harian saat ini: <strong id="activeQuota" style="color:#60a5fa">—</strong> pesan/hari (<span id="quotaSource">—</span>)</p>
     <input id="newQuota" type="number" placeholder="Masukkan batas kuota baru (contoh: 50)" />
@@ -2674,6 +3204,7 @@ function showDashboard(stats) {
   loadQuota();
   loadKey();
   loadPassword();
+  loadArchives();
 }
 
 async function handleLogin() {
@@ -2972,6 +3503,170 @@ async function broadcast() {
   }
 }
 
+function getFileIconClient(fileName, mimeType) {
+  const ext = (fileName || "").split(".").pop().toLowerCase();
+  if (["zip", "rar", "7z", "tar", "gz", "bz2", "xz"].includes(ext)) return "📦";
+  if (["pdf"].includes(ext)) return "📄";
+  if (["doc", "docx", "odt", "rtf"].includes(ext)) return "📝";
+  if (["xls", "xlsx", "ods", "csv"].includes(ext)) return "📊";
+  if (["ppt", "pptx", "odp"].includes(ext)) return "📽️";
+  if (["txt", "md", "log"].includes(ext)) return "📜";
+  if (["jpg", "jpeg", "png", "webp", "gif", "svg"].includes(ext) || (mimeType || "").startsWith("image/")) return "🖼️";
+  if (["mp3", "ogg", "wav", "m4a", "flac"].includes(ext) || (mimeType || "").startsWith("audio/")) return "🎵";
+  if (["mp4", "mkv", "avi", "mov"].includes(ext) || (mimeType || "").startsWith("video/")) return "🎬";
+  if (["js", "ts", "json", "py", "html", "css", "sql", "sh", "php"].includes(ext)) return "💻";
+  return "📁";
+}
+
+function formatBytesClient(bytes) {
+  const b = Number(bytes || 0);
+  if (b === 0) return "0 B";
+  const k = 1024;
+  const sizes = ["B", "KB", "MB", "GB"];
+  const i = Math.floor(Math.log(b) / Math.log(k));
+  return parseFloat((b / Math.pow(k, i)).toFixed(2)) + " " + sizes[i];
+}
+
+let currentArchives = [];
+
+async function loadArchives() {
+  try {
+    const res = await api("/admin/api/archives");
+    currentArchives = res.archives || [];
+    const badge = document.getElementById("archiveStatsBadge");
+    if (badge) {
+      badge.textContent = res.total + " Berkas (" + formatBytesClient(res.totalBytes) + ")";
+    }
+    renderArchives(currentArchives);
+  } catch (e) {
+    console.error("Gagal memuat arsip:", e);
+  }
+}
+
+function renderArchives(list) {
+  const tbody = document.getElementById("archiveTableBody");
+  if (!tbody) return;
+  if (!list || list.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="7" class="muted" style="text-align:center;padding:16px">Belum ada arsip dokumen yang diunggah.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = list.map((a, i) => {
+    const icon = getFileIconClient(a.file_name, a.mime_type);
+    const dateStr = (a.created_at || "").slice(0, 16).replace("T", " ");
+    const ext = a.file_name.split(".").pop().toUpperCase();
+    return '<tr>' +
+      '<td>' + (i + 1) + '</td>' +
+      '<td><strong>' + icon + ' ' + esc(a.file_name) + '</strong></td>' +
+      '<td>' + formatBytesClient(a.file_size) + '</td>' +
+      '<td><span class="badge" style="background:#1e293b;color:#93c5fd">' + esc(ext) + '</span></td>' +
+      '<td style="font-size:12px;color:#94a3b8">' + esc(dateStr) + '</td>' +
+      '<td style="font-size:12px;color:#cbd5e1">' + esc(a.notes || "-") + '</td>' +
+      '<td style="text-align:center;white-space:nowrap">' +
+        '<button data-id="' + esc(a.id) + '" onclick="downloadArchive(this.dataset.id)" style="background:#2563eb;width:auto;margin:0 3px;padding:5px 10px;font-size:12px;border-radius:6px">⬇️ Unduh</button>' +
+        '<button data-id="' + esc(a.id) + '" onclick="deleteArchive(this.dataset.id)" style="background:#ef4444;width:auto;margin:0 3px;padding:5px 10px;font-size:12px;border-radius:6px">🗑️ Hapus</button>' +
+      '</td>' +
+    '</tr>';
+  }).join("");
+}
+
+function filterArchives() {
+  const q = (document.getElementById("archiveSearchInput").value || "").toLowerCase().trim();
+  if (!q) {
+    renderArchives(currentArchives);
+    return;
+  }
+  const filtered = currentArchives.filter(a =>
+    (a.file_name || "").toLowerCase().includes(q) ||
+    (a.notes || "").toLowerCase().includes(q)
+  );
+  renderArchives(filtered);
+}
+
+async function uploadArchiveFile() {
+  const input = document.getElementById("archiveFileInput");
+  const notesInput = document.getElementById("archiveFileNotes");
+  const msg = document.getElementById("archiveUploadMsg");
+  const btn = document.getElementById("btnUploadArchive");
+
+  if (!input.files || input.files.length === 0) {
+    msg.style.color = "#f87171";
+    msg.textContent = "Pilih file yang ingin diunggah terlebih dahulu.";
+    return;
+  }
+
+  const file = input.files[0];
+  btn.disabled = true;
+  btn.textContent = "Mengunggah...";
+  msg.style.color = "#94a3b8";
+  msg.textContent = 'Sedang mengunggah "' + file.name + '" (' + formatBytesClient(file.size) + ')...';
+
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("notes", notesInput.value.trim());
+
+  try {
+    const res = await fetch("/admin/api/archives/upload", {
+      method: "POST",
+      headers: {
+        Authorization: getAuth()
+      },
+      body: formData
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || ("Unggah gagal (" + res.status + ")"));
+    }
+    msg.style.color = "#34d399";
+    msg.textContent = '✅ File "' + file.name + '" berhasil diarsipkan!';
+    input.value = "";
+    notesInput.value = "";
+    await loadArchives();
+  } catch (e) {
+    msg.style.color = "#f87171";
+    msg.textContent = e.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "📤 Unggah ke Arsip Admin";
+  }
+}
+
+async function downloadArchive(id) {
+  try {
+    const token = getAuth();
+    const r = await fetch("/admin/api/archives/download?id=" + encodeURIComponent(id), {
+      headers: { Authorization: token }
+    });
+    if (!r.ok) throw new Error("Gagal mengunduh file (" + r.status + ")");
+    const blob = await r.blob();
+    const disp = r.headers.get("Content-Disposition") || "";
+    let fname = "dokumen";
+    const m = disp.match(/filename="?([^";]+)"?/i);
+    if (m && m[1]) fname = decodeURIComponent(m[1]);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  } catch (e) {
+    alert("Gagal mengunduh file: " + e.message);
+  }
+}
+
+async function deleteArchive(id) {
+  if (!confirm("Hapus dokumen arsip ini? Tindakan ini tidak dapat dibatalkan.")) return;
+  try {
+    await api("/admin/api/archives/delete", {
+      method: "POST",
+      body: JSON.stringify({ id })
+    });
+    await loadArchives();
+  } catch (e) {
+    alert("Gagal menghapus arsip: " + e.message);
+  }
+}
+
 function startApp() {
   const p = document.getElementById("loginPassword");
   if (p) {
@@ -2991,9 +3686,138 @@ if (document.readyState === "loading") {
 </body>
 </html>`;
 
-async function adminApi(request, env, pathname) {
-  if (!(await adminAuthorized(request, env))) {
+async function adminApi(request, env, pathname, url) {
+  if (!(await adminAuthorized(request, env, url))) {
     return json({ error: "Sandi administrator tidak valid atau sesi telah berakhir." }, 401);
+  }
+
+  // --- API ARSIP DOKUMEN ADMIN ---
+  if (pathname === "/admin/api/archives" && request.method === "GET") {
+    const data = await getAdminArchives(env, 100, 0);
+    return json(data);
+  }
+
+  if (pathname === "/admin/api/archives/upload" && request.method === "POST") {
+    try {
+      const formData = await request.formData();
+      const file = formData.get("file");
+      const notes = String(formData.get("notes") || "").trim();
+
+      if (!file || typeof file === "string") {
+        return json({ ok: false, error: "File tidak ditemukan atau format tidak valid." }, 400);
+      }
+
+      const fileName = file.name || ("dokumen_" + Date.now());
+      const fileSize = file.size || 0;
+      const mimeType = file.type || "application/octet-stream";
+      const arrayBuffer = await file.arrayBuffer();
+
+      let fileData = null;
+      let telegramFileId = null;
+
+      if (fileSize <= 2 * 1024 * 1024) {
+        fileData = new Uint8Array(arrayBuffer);
+      }
+
+      if (env.ADMIN_TELEGRAM_IDS) {
+        try {
+          const firstAdmin = env.ADMIN_TELEGRAM_IDS.split(",")[0].trim();
+          if (firstAdmin) {
+            const form = new FormData();
+            form.append("chat_id", firstAdmin);
+            form.append("caption", "📁 [Arsip Web Dashboard]\n• Nama: " + fileName + "\n• Ukuran: " + formatBytes(fileSize) + "\n• Catatan: " + (notes || "-"));
+            const fileBlob = new Blob([arrayBuffer], { type: mimeType });
+            form.append("document", fileBlob, fileName);
+            const tgRes = await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/sendDocument", {
+              method: "POST",
+              body: form
+            });
+            const tgData = await tgRes.json();
+            if (tgData?.ok && tgData?.result?.document?.file_id) {
+              telegramFileId = tgData.result.document.file_id;
+            }
+          }
+        } catch (tgErr) {
+          console.warn("Gagal meneruskan file ke Telegram:", tgErr);
+        }
+      }
+
+      if (fileSize > 2 * 1024 * 1024 && !telegramFileId) {
+        return json({
+          ok: false,
+          error: "File lebih besar dari 2 MB dan gagal disinkronkan ke Telegram. Pastikan variabel ADMIN_TELEGRAM_IDS terisi."
+        }, 400);
+      }
+
+      const arcId = "arc_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
+      await saveAdminArchive(env, {
+        id: arcId,
+        fileName,
+        fileSize,
+        mimeType,
+        fileId: telegramFileId,
+        fileData,
+        notes,
+        uploadedBy: "Web Dashboard (Admin)"
+      });
+
+      return json({
+        ok: true,
+        archive: {
+          id: arcId,
+          file_name: fileName,
+          file_size: fileSize,
+          mime_type: mimeType,
+          notes,
+          created_at: new Date().toISOString()
+        }
+      });
+    } catch (e) {
+      console.error("Archive upload error:", e);
+      return json({ ok: false, error: e.message || "Gagal mengunggah arsip dokumen." }, 500);
+    }
+  }
+
+  if (pathname === "/admin/api/archives/download" && request.method === "GET") {
+    const id = url?.searchParams?.get("id");
+    if (!id) return json({ error: "Parameter ID diperlukan." }, 400);
+    const arc = await getAdminArchiveById(env, id);
+    if (!arc) return json({ error: "Arsip tidak ditemukan." }, 404);
+
+    if (arc.file_data) {
+      return new Response(arc.file_data, {
+        headers: {
+          "Content-Type": arc.mime_type || "application/octet-stream",
+          "Content-Disposition": 'attachment; filename="' + encodeURIComponent(arc.file_name) + '"',
+          "Cache-Control": "private, max-age=3600"
+        }
+      });
+    }
+
+    if (arc.file_id) {
+      try {
+        const file = await getTelegramFile(env, arc.file_id);
+        return new Response(file.bytes, {
+          headers: {
+            "Content-Type": arc.mime_type || "application/octet-stream",
+            "Content-Disposition": 'attachment; filename="' + encodeURIComponent(arc.file_name) + '"',
+            "Cache-Control": "private, max-age=3600"
+          }
+        });
+      } catch (e) {
+        return json({ error: "Gagal mengunduh file dari Telegram: " + e.message }, 500);
+      }
+    }
+
+    return json({ error: "Konten file tidak tersedia." }, 404);
+  }
+
+  if (pathname === "/admin/api/archives/delete" && request.method === "POST") {
+    const body = await request.json();
+    const id = String(body.id || "").trim();
+    if (!id) return json({ error: "Parameter ID diperlukan." }, 400);
+    const ok = await deleteAdminArchive(env, id);
+    return json({ ok });
   }
   if (pathname === "/admin/api/stats" && request.method === "GET") {
     const users = await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first();
@@ -3130,7 +3954,7 @@ export default {
     if (url.pathname === "/admin" && request.method === "GET") {
       return new Response(ADMIN_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
     }
-    if (url.pathname.startsWith("/admin/api/")) return adminApi(request, env, url.pathname);
+    if (url.pathname.startsWith("/admin/api/")) return adminApi(request, env, url.pathname, url);
     if (url.pathname === "/webhook" && request.method === "POST") {
       const secret = request.headers.get("x-telegram-bot-api-secret-token");
       if (!env.TELEGRAM_WEBHOOK_SECRET || secret !== env.TELEGRAM_WEBHOOK_SECRET) return new Response("Forbidden", { status: 403 });

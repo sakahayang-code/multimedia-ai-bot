@@ -37,6 +37,41 @@ export async function sendPhoto(env, chatId, photo, caption, extra = {}) {
   }
 }
 
+export async function sendDocument(env, chatId, document, caption = "", extra = {}) {
+  try {
+    if (typeof document === "string") {
+      return await telegram(env, "sendDocument", {
+        chat_id: chatId,
+        document,
+        caption,
+        ...extra
+      });
+    }
+
+    const form = new FormData();
+    form.append("chat_id", String(chatId));
+    if (caption) form.append("caption", caption);
+    for (const [k, v] of Object.entries(extra)) {
+      if (typeof v === "object") form.append(k, JSON.stringify(v));
+      else form.append(k, String(v));
+    }
+    const blob = document.blob || new Blob([document.bytes || document]);
+    const filename = document.filename || "dokumen";
+    form.append("document", blob, filename);
+
+    const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendDocument`, {
+      method: "POST",
+      body: form
+    });
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.description || "Gagal mengirim dokumen");
+    return data.result;
+  } catch (e) {
+    console.error("sendDocument error:", e);
+    throw e;
+  }
+}
+
 export async function answerCallback(env, callbackQueryId, text = "", showAlert = false) {
   try {
     await telegram(env, "answerCallbackQuery", {
