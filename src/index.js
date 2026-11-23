@@ -14,7 +14,11 @@ const json = (data, status = 200) =>
 
 function today() { return new Date().toISOString().slice(0, 10); }
 function isAdmin(env, id) {
-  return (env.ADMIN_TELEGRAM_IDS || "").split(",").map(x => x.trim()).includes(String(id));
+  if (!id || !env.ADMIN_TELEGRAM_IDS) return false;
+  const adminIds = env.ADMIN_TELEGRAM_IDS.split(",")
+    .map(x => x.trim())
+    .filter(Boolean);
+  return adminIds.includes(String(id).trim());
 }
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
@@ -170,7 +174,9 @@ async function deleteOtherWebsite(env, idOrName) {
   return { ok: true, removed, others: updated };
 }
 
-async function sendWebsitesMenu(env, chatId, admin) {
+// Tampilan Daftar Website Publik (Untuk Pengguna Biasa & Pengunjung)
+// FITUR KELOLA/TAMBAH/HAPUS TIDAK DITAMPILKAN DI SINI
+async function sendWebsitesMenu(env, chatId, admin = false) {
   const { main, catalog, others } = await getWebsites(env);
 
   let text = `🌐 *Daftar Website Multimediatama*\n\n` +
@@ -184,11 +190,7 @@ async function sendWebsitesMenu(env, chatId, admin) {
     });
   }
 
-  if (admin) {
-    text += `⚙️ _Mode Administrator:_ Anda dapat membuka website, menambah website baru, atau mengubah tautan di bawah ini.`;
-  } else {
-    text += `Silakan klik tombol di bawah untuk mengunjungi website kami:`;
-  }
+  text += `Silakan klik tombol di bawah untuk mengunjungi website kami:`;
 
   const inlineKeyboard = [];
 
@@ -201,7 +203,7 @@ async function sendWebsitesMenu(env, chatId, admin) {
   }
   if (visitRow.length > 0) inlineKeyboard.push(visitRow);
 
-  // Tombol untuk website tambahan (2 tombol per baris)
+  // Tombol tautan untuk website tambahan (2 tombol per baris)
   if (others && others.length > 0) {
     for (let i = 0; i < others.length; i += 2) {
       const row = [];
@@ -219,26 +221,64 @@ async function sendWebsitesMenu(env, chatId, admin) {
     }
   }
 
+  // Khusus admin, sertakan tombol pintas untuk membuka Panel Kelola Website
   if (admin) {
     inlineKeyboard.push([
-      { text: "➕ Tambah Website Lain", callback_data: "add_website" }
-    ]);
-    inlineKeyboard.push([
-      { text: "✏️ Atur Website Utama", callback_data: "edit_web_main" },
-      { text: "✏️ Atur Website Katalog", callback_data: "edit_web_catalog" }
-    ]);
-    if (others && others.length > 0) {
-      inlineKeyboard.push([
-        { text: "🗑️ Hapus Website Lain", callback_data: "manage_other_websites" }
-      ]);
-    }
-    inlineKeyboard.push([
-      { text: "🗑️ Reset Semua Website", callback_data: "reset_websites" }
+      { text: "⚙️ Kelola Website (Khusus Admin)", callback_data: "admin_manage_websites" }
     ]);
   }
 
   inlineKeyboard.push([
     { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
+  ]);
+
+  await sendText(env, chatId, text, {
+    reply_markup: { inline_keyboard: inlineKeyboard }
+  });
+}
+
+// Panel Pengaturan Website Khusus Administrator
+// HANYA BISA DIAKSES OLEH ADMINISTRATOR
+async function sendAdminWebsitesMenu(env, chatId) {
+  const { main, catalog, others } = await getWebsites(env);
+
+  let text = `👑 *Panel Pengaturan Website (Khusus Administrator)*\n\n` +
+    `Kelola website utama, website katalog, dan website lain yang ditampilkan kepada pengguna.\n\n` +
+    `1. 🏠 *Website Utama:*\n${main || "(Belum diatur)"}\n\n` +
+    `2. 📑 *Website Katalog:*\n${catalog || "(Belum diatur)"}\n\n`;
+
+  if (others && others.length > 0) {
+    text += `*Daftar Website Lainnya:*\n`;
+    others.forEach((w, idx) => {
+      text += `${idx + 3}. 🌐 *${w.name}:*\n${w.url}\n\n`;
+    });
+  }
+
+  text += `Silakan pilih menu pengaturan website di bawah ini:`;
+
+  const inlineKeyboard = [
+    [
+      { text: "➕ Tambah Website Lain", callback_data: "add_website" }
+    ],
+    [
+      { text: "✏️ Atur Website Utama", callback_data: "edit_web_main" },
+      { text: "✏️ Atur Website Katalog", callback_data: "edit_web_catalog" }
+    ]
+  ];
+
+  if (others && others.length > 0) {
+    inlineKeyboard.push([
+      { text: "🗑️ Hapus Website Lain", callback_data: "manage_other_websites" }
+    ]);
+  }
+
+  inlineKeyboard.push([
+    { text: "🗑️ Reset Semua Website", callback_data: "reset_websites" }
+  ]);
+
+  inlineKeyboard.push([
+    { text: "👁️ Lihat Tampilan Pengguna", callback_data: "menu_websites" },
+    { text: "👑 Panel Admin", callback_data: "menu_admin" }
   ]);
 
   await sendText(env, chatId, text, {
@@ -896,7 +936,7 @@ async function handleCallbackQuery(env, query) {
               { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" }
             ],
             [
-              { text: "🌐 Kelola Daftar Website", callback_data: "menu_websites" },
+              { text: "🌐 Kelola Daftar Website", callback_data: "admin_manage_websites" },
               { text: "🔐 Sandi Dashboard", callback_data: "info_password" }
             ],
             [
@@ -1095,6 +1135,17 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // Menu Khusus Admin: Kelola Daftar Website
+  if (data === "admin_manage_websites") {
+    if (!admin) {
+      await answerCallback(env, query.id, "⚠️ Akses Ditolak: Fitur ini khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await sendAdminWebsitesMenu(env, chatId);
+    return;
+  }
+
   // Aksi Admin: Tambah Website Lain
   if (data === "add_website") {
     if (!admin) {
@@ -1121,7 +1172,7 @@ async function handleCallbackQuery(env, query) {
       {
         reply_markup: {
           inline_keyboard: [
-            [{ text: "🔙 Batal & Kembali", callback_data: "menu_websites" }]
+            [{ text: "🔙 Batal & Kembali", callback_data: "admin_manage_websites" }]
           ]
         }
       }
@@ -1139,13 +1190,13 @@ async function handleCallbackQuery(env, query) {
     const { others } = await getWebsites(env);
     if (!others || others.length === 0) {
       await sendText(env, chatId, "Belum ada website lain yang tersimpan.");
-      await sendWebsitesMenu(env, chatId, admin);
+      await sendAdminWebsitesMenu(env, chatId);
       return;
     }
     const keyboard = others.map(w => [
       { text: `❌ Hapus: ${w.name}`, callback_data: `delweb_${w.id}` }
     ]);
-    keyboard.push([{ text: "🔙 Kembali ke Daftar Website", callback_data: "menu_websites" }]);
+    keyboard.push([{ text: "🔙 Kembali", callback_data: "admin_manage_websites" }]);
 
     await sendText(env, chatId,
       "🗑️ *Pilih Website yang Ingin Dihapus*\n\n" +
@@ -1164,7 +1215,7 @@ async function handleCallbackQuery(env, query) {
     const webId = data.slice(7);
     const result = await deleteOtherWebsite(env, webId);
     await answerCallback(env, query.id, result.removed > 0 ? "Website berhasil dihapus!" : "Website tidak ditemukan.");
-    await sendWebsitesMenu(env, chatId, admin);
+    await sendAdminWebsitesMenu(env, chatId);
     return;
   }
 
@@ -1177,7 +1228,7 @@ async function handleCallbackQuery(env, query) {
     await answerCallback(env, query.id, "Semua website dikosongkan.");
     await env.DB.prepare("DELETE FROM settings WHERE key IN ('website_main', 'website_catalog', 'website_others')").run();
     await sendText(env, chatId, "✅ Semua daftar website berhasil dikosongkan.");
-    await sendWebsitesMenu(env, chatId, admin);
+    await sendAdminWebsitesMenu(env, chatId);
     return;
   }
 
@@ -1250,7 +1301,7 @@ async function handleMessage(env, message) {
           ON CONFLICT(key) DO UPDATE SET value=excluded.value
         `).bind(targetUrl).run();
         await sendText(env, chatId, `✅ Website Utama berhasil diperbarui:\n${targetUrl}`);
-        await sendWebsitesMenu(env, chatId, admin);
+        await sendAdminWebsitesMenu(env, chatId);
         return;
       }
     }
@@ -1267,7 +1318,7 @@ async function handleMessage(env, message) {
           ON CONFLICT(key) DO UPDATE SET value=excluded.value
         `).bind(targetUrl).run();
         await sendText(env, chatId, `✅ Website Katalog berhasil diperbarui:\n${targetUrl}`);
-        await sendWebsitesMenu(env, chatId, admin);
+        await sendAdminWebsitesMenu(env, chatId);
         return;
       }
     }
@@ -1336,7 +1387,7 @@ async function handleMessage(env, message) {
           `• Alamat URL: ${res.item.url}\n\n` +
           `Website ini kini otomatis tampil di menu Daftar Website untuk seluruh pengguna.`
         );
-        await sendWebsitesMenu(env, chatId, admin);
+        await sendAdminWebsitesMenu(env, chatId);
         return;
       }
     }
@@ -1386,7 +1437,7 @@ async function handleMessage(env, message) {
           ON CONFLICT(key) DO UPDATE SET value=excluded.value
         `).bind(targetUrl).run();
         await sendText(env, chatId, `✅ Website Utama berhasil disimpan:\n${targetUrl}`);
-        await sendWebsitesMenu(env, chatId, admin);
+        await sendAdminWebsitesMenu(env, chatId);
         return;
       } else if (type === "catalog" || type === "katalog") {
         await env.DB.prepare(`
@@ -1394,11 +1445,11 @@ async function handleMessage(env, message) {
           ON CONFLICT(key) DO UPDATE SET value=excluded.value
         `).bind(targetUrl).run();
         await sendText(env, chatId, `✅ Website Katalog berhasil disimpan:\n${targetUrl}`);
-        await sendWebsitesMenu(env, chatId, admin);
+        await sendAdminWebsitesMenu(env, chatId);
         return;
       }
     }
-    await sendWebsitesMenu(env, chatId, admin);
+    await sendAdminWebsitesMenu(env, chatId);
     return;
   }
 
@@ -1437,7 +1488,7 @@ async function handleMessage(env, message) {
           `• Alamat URL: ${res.item.url}\n\n` +
           `Website kini aktif di menu Daftar Website.`
         );
-        await sendWebsitesMenu(env, chatId, admin);
+        await sendAdminWebsitesMenu(env, chatId);
         return;
       }
     }
@@ -1474,7 +1525,7 @@ async function handleMessage(env, message) {
       } else {
         await sendText(env, chatId, `⚠️ Website "${rawArg}" tidak ditemukan.`);
       }
-      await sendWebsitesMenu(env, chatId, admin);
+      await sendAdminWebsitesMenu(env, chatId);
       return;
     }
 
