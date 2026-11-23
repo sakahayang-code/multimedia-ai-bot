@@ -896,7 +896,7 @@ async function handleCallbackQuery(env, query) {
               { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" }
             ],
             [
-              { text: "🌐 Atur Daftar Website", callback_data: "menu_websites" },
+              { text: "🌐 Kelola Daftar Website", callback_data: "menu_websites" },
               { text: "🔐 Sandi Dashboard", callback_data: "info_password" }
             ],
             [
@@ -1371,7 +1371,7 @@ async function handleMessage(env, message) {
   // Pengaturan Website via Perintah Teks Langsung
   if (text.startsWith("/setweb")) {
     if (!admin) {
-      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      await sendText(env, chatId, `⚠️ Akses Ditolak: Fitur pengelolaan website hanya bisa dikelola oleh administrator.\nID Telegram Anda: ${userId}`);
       return;
     }
     const parts = text.split(/\s+/);
@@ -1405,7 +1405,7 @@ async function handleMessage(env, message) {
   // Tambah Website Lain Langsung (/tambahweb <Nama> | <URL>)
   if (text.startsWith("/tambahweb") || text.startsWith("/addweb")) {
     if (!admin) {
-      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      await sendText(env, chatId, `⚠️ Akses Ditolak: Fitur tambah website hanya bisa dikelola oleh administrator.\nID Telegram Anda: ${userId}`);
       return;
     }
     const rawArgs = text.slice(text.indexOf(" ") + 1).trim();
@@ -1463,7 +1463,7 @@ async function handleMessage(env, message) {
   // Hapus Website Lain (/hapusweb <Nama atau ID>)
   if (text.startsWith("/hapusweb") || text.startsWith("/delweb")) {
     if (!admin) {
-      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      await sendText(env, chatId, `⚠️ Akses Ditolak: Fitur kelola/hapus website hanya bisa dikelola oleh administrator.\nID Telegram Anda: ${userId}`);
       return;
     }
     const rawArg = text.slice(text.indexOf(" ") + 1).trim();
