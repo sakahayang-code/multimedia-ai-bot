@@ -202,3 +202,153 @@ export async function deleteFileFromGitHub(env, { fileName, repo = "sakahayang-c
 
   return { ok: delRes.ok };
 }
+
+/**
+ * Mengambil konten berkas apapun dari repositori GitHub.
+ */
+export async function getGitHubFile(env, filePath, repo = "sakahayang-code/multimedia-ai-bot", branch = "main") {
+  const token = await getActiveGitHubToken(env);
+  const cleanPath = String(filePath || "").replace(/^\/+/, "").trim();
+  if (!cleanPath) return { ok: false, error: "Path berkas tidak valid." };
+
+  const encodedPath = cleanPath.split("/").map(encodeURIComponent).join("/");
+  try {
+    const res = await fetch(`https://api.github.com/repos/${repo}/contents/${encodedPath}?ref=${branch}`, {
+      headers: {
+        Authorization: token ? `Bearer ${token}` : undefined,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "Multimediatama-AI-Bot"
+      }
+    });
+
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      return { ok: false, error: data?.message || `Berkas tidak ditemukan di GitHub (${res.status})` };
+    }
+
+    const data = await res.json();
+    if (data.type !== "file") {
+      return { ok: false, error: "Path target adalah direktori, bukan berkas." };
+    }
+
+    let bytes = null;
+    if (data.content && data.encoding === "base64") {
+      const binaryString = atob(data.content.replace(/\s/g, ""));
+      const len = binaryString.length;
+      bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+      }
+    } else if (data.download_url) {
+      const rawRes = await fetch(data.download_url, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
+      if (rawRes.ok) {
+        bytes = new Uint8Array(await rawRes.arrayBuffer());
+      }
+    }
+
+    if (!bytes) {
+      return { ok: false, error: "Gagal membaca konten berkas dari GitHub." };
+    }
+
+    return {
+      ok: true,
+      name: data.name,
+      path: data.path,
+      size: data.size || bytes.byteLength,
+      bytes,
+      htmlUrl: data.html_url || `https://github.com/${repo}/blob/${branch}/${data.path}`,
+      downloadUrl: data.download_url
+    };
+  } catch (e) {
+    return { ok: false, error: e.message || "Gagal menghubungi GitHub API." };
+  }
+}
+
+/**
+ * Mendapatkan daftar seluruh berkas yang ada di folder archives/ repositori GitHub.
+ */
+export async function listGitHubArchives(env, repo = "sakahayang-code/multimedia-ai-bot", branch = "main") {
+  const token = await getActiveGitHubToken(env);
+  try {
+    const res = await fetch(`https://api.github.com/repos/${repo}/contents/archives?ref=${branch}`, {
+      headers: {
+        Authorization: token ? `Bearer ${token}` : undefined,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "Multimediatama-AI-Bot"
+      }
+    });
+    if (!res.ok) return [];
+    const items = await res.json();
+    if (!Array.isArray(items)) return [];
+    return items
+      .filter(item => item.type === "file" && item.name !== ".gitkeep" && item.name !== "README.md")
+      .map(item => ({
+        name: item.name,
+        path: item.path,
+        size: item.size || 0,
+        htmlUrl: item.html_url,
+        downloadUrl: item.download_url
+      }));
+  } catch (e) {
+    console.error("listGitHubArchives error:", e);
+    return [];
+  }
+}
+
+/**
+ * Mencari berkas apapun di repositori GitHub berdasarkan nama atau kata kunci.
+ */
+export async function searchGitHubRepoFiles(env, query, repo = "sakahayang-code/multimedia-ai-bot", branch = "main") {
+  const token = await getActiveGitHubToken(env);
+  const cleanQuery = String(query || "").toLowerCase().trim();
+  if (!cleanQuery) return [];
+
+  try {
+    // 1. Cek isi direktori archives/
+    const archives = await listGitHubArchives(env, repo, branch);
+    const matchedArchives = archives.filter(f => f.name.toLowerCase().includes(cleanQuery));
+
+    // 2. Jika query mencari file repositori (misal package.json, README.md, src/, dll)
+    let repoMatches = [];
+    if (cleanQuery.includes("/") || cleanQuery.includes(".") || cleanQuery.length >= 3) {
+      const treeRes = await fetch(`https://api.github.com/repos/${repo}/git/trees/${branch}?recursive=1`, {
+        headers: {
+          Authorization: token ? `Bearer ${token}` : undefined,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "Multimediatama-AI-Bot"
+        }
+      });
+      if (treeRes.ok) {
+        const treeData = await treeRes.json();
+        if (Array.isArray(treeData?.tree)) {
+          repoMatches = treeData.tree
+            .filter(node => node.type === "blob" && node.path.toLowerCase().includes(cleanQuery))
+            .slice(0, 10)
+            .map(node => ({
+              name: node.path.split("/").pop(),
+              path: node.path,
+              size: node.size || 0,
+              htmlUrl: `https://github.com/${repo}/blob/${branch}/${node.path}`,
+              downloadUrl: `https://raw.githubusercontent.com/${repo}/${branch}/${node.path}`
+            }));
+        }
+      }
+    }
+
+    // Gabungkan dan deduplikasi
+    const seen = new Set();
+    const results = [];
+    for (const item of [...matchedArchives, ...repoMatches]) {
+      if (!seen.has(item.path)) {
+        seen.add(item.path);
+        results.push(item);
+      }
+    }
+    return results;
+  } catch (e) {
+    console.error("searchGitHubRepoFiles error:", e);
+    return [];
+  }
+}

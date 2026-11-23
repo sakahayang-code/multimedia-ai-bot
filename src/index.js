@@ -5,7 +5,10 @@ import {
   validateGitHubToken,
   maskGitHubToken,
   uploadFileToGitHub,
-  deleteFileFromGitHub
+  deleteFileFromGitHub,
+  getGitHubFile,
+  listGitHubArchives,
+  searchGitHubRepoFiles
 } from "./lib/github.js";
 import {
   MIME_TO_EXT,
@@ -384,6 +387,9 @@ async function sendAdminArchivesMenu(env, chatId, page = 1) {
   const inlineKeyboard = [
     [
       { text: "➕ Unggah Dokumen Baru", callback_data: "action_upload_archive" },
+      { text: "🔍 Minta / Cari File", callback_data: "action_request_file" }
+    ],
+    [
       { text: "🐙 Folder GitHub", url: "https://github.com/sakahayang-code/multimedia-ai-bot/tree/main/archives" }
     ]
   ];
@@ -683,6 +689,257 @@ async function handleDeleteArchive(env, chatId, archiveId, queryId) {
   if (queryId) await answerCallback(env, queryId, "Arsip berhasil dihapus!");
   await sendText(env, chatId, `🗑️ Dokumen *${escapeHtml(arc.file_name)}* berhasil dihapus dari arsip admin.`);
   await sendAdminArchivesMenu(env, chatId, 1);
+}
+
+function matchCandidateScore(candidateName, query) {
+  const c = String(candidateName || "").toLowerCase();
+  const q = String(query || "").toLowerCase().trim();
+  if (!c || !q) return 0;
+  if (c === q) return 100;
+  const noExtC = c.replace(/\.[a-z0-9]+$/i, "");
+  const noExtQ = q.replace(/\.[a-z0-9]+$/i, "");
+  if (noExtC === noExtQ) return 95;
+  const normC = noExtC.replace(/[-_.]/g, " ");
+  const normQ = noExtQ.replace(/[-_.]/g, " ");
+  if (normC === normQ) return 90;
+  if (normC.includes(normQ)) return 75;
+  const alphaC = normC.replace(/[^a-z0-9]/g, "");
+  const alphaQ = normQ.replace(/[^a-z0-9]/g, "");
+  if (alphaC && alphaQ && alphaC.includes(alphaQ)) return 60;
+  return 0;
+}
+
+async function sendFileDirectlyToAdmin(env, chatId, target) {
+  const fileName = target.file_name || target.name || "dokumen";
+  let mimeType = target.mime_type || "";
+  let fileSize = target.file_size || target.size || 0;
+  let githubUrl = target.github_url || target.htmlUrl || null;
+  const notes = target.notes || "";
+
+  const getButtons = () => {
+    const btns = [];
+    if (githubUrl) {
+      btns.push([{ text: "🐙 Buka di Repositori GitHub", url: githubUrl }]);
+    }
+    btns.push([
+      { text: "🔍 Minta File Lain", callback_data: "action_request_file" },
+      { text: "📁 Menu Arsip", callback_data: "menu_archives" }
+    ]);
+    return btns;
+  };
+
+  await sendText(env, chatId, `⏳ Menyiapkan dan mengirimkan berkas: *${escapeHtml(fileName)}*...`);
+
+  let fileBytes = null;
+
+  // 1. Jika dari D1 dan ada file_id Telegram
+  if (target.file_id) {
+    try {
+      await sendDocument(env, chatId, target.file_id, `📁 Berkas: ${fileName}${notes ? ` (${notes})` : ""}`, {
+        reply_markup: { inline_keyboard: getButtons() }
+      });
+      return;
+    } catch (tgErr) {
+      console.warn("Gagal sendDocument via file_id, coba unduh bytes:", tgErr);
+      try {
+        const tgFile = await getTelegramFile(env, target.file_id);
+        if (tgFile?.bytes) fileBytes = tgFile.bytes;
+      } catch {}
+    }
+  }
+
+  // 2. Jika dari D1 dan ada file_data BLOB
+  if (!fileBytes && target.file_data) {
+    fileBytes = target.file_data;
+  }
+
+  // 3. Jika berkas ada di GitHub (baik folder archives maupun repo utama)
+  if (!fileBytes) {
+    const ghPath = target.path || (target.file_name ? `archives/${target.file_name}` : null);
+    if (ghPath) {
+      try {
+        const ghFile = await getGitHubFile(env, ghPath);
+        if (ghFile?.bytes) {
+          fileBytes = ghFile.bytes;
+          if (!fileSize) fileSize = ghFile.size;
+          if (!githubUrl) githubUrl = ghFile.htmlUrl;
+        }
+      } catch (ghErr) {
+        console.warn("Gagal getGitHubFile:", ghErr);
+      }
+    }
+  }
+
+  // 4. Jika masih belum ada bytes dan ada github_url
+  if (!fileBytes && githubUrl) {
+    try {
+      const token = await getActiveGitHubToken(env);
+      const safeName = fileName.replace(/[/\\:*?"<>|\0]/g, "_").trim();
+      const path = `archives/${encodeURIComponent(safeName)}`;
+      let rawRes = await fetch(`https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/${path}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
+      if (rawRes.ok) fileBytes = await rawRes.arrayBuffer();
+    } catch {}
+  }
+
+  // Jika bytes berhasil diperoleh, normalisasi dan kirim sebagai dokumen utuh
+  if (fileBytes) {
+    const norm = normalizeFileMeta({
+      fileName,
+      mimeType,
+      bytes: fileBytes,
+      caption: notes
+    });
+
+    await sendDocument(env, chatId, {
+      bytes: fileBytes,
+      filename: norm.fileName,
+      mimeType: norm.mimeType
+    }, `📁 Berkas: ${norm.fileName}${notes ? ` (${notes})` : ""}`, {
+      reply_markup: { inline_keyboard: getButtons() }
+    });
+    return;
+  }
+
+  // Jika berkas fisik tidak dapat diambil tapi link GitHub ada
+  if (githubUrl) {
+    await sendText(env, chatId,
+      `📁 *Berkas Ditemukan di Repositori GitHub:*\n\n` +
+      `• Nama: \`${escapeHtml(fileName)}\`\n` +
+      `• Tautan: [Buka Berkas di GitHub](${githubUrl})`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🐙 Buka di Repositori GitHub", url: githubUrl }],
+            [{ text: "📁 Menu Arsip", callback_data: "menu_archives" }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  await sendText(env, chatId, `❌ Maaf, berkas "*${escapeHtml(fileName)}*" tidak dapat diambil konten fisiknya.`);
+}
+
+async function handleAdminFileRequest(env, chatId, userId, query) {
+  const q = String(query || "").trim();
+  if (!q) {
+    await sendText(env, chatId,
+      "🔍 *Minta File Apapun (Khusus Admin)*\n\n" +
+      "Silakan sebutkan nama berkas, kata kunci, atau path file yang Anda inginkan.\n\n" +
+      "• Contoh: `/minta Logo Multimediatama`\n" +
+      "• Contoh: `/minta Logo_Multimediatama.jpg`\n" +
+      "• Contoh: `/minta package.json`\n" +
+      "• Contoh: `/minta src/index.js`\n" +
+      "• Contoh pesan biasa: `minta file Logo Multimediatama`\n\n" +
+      "Bot akan mencari di Arsip Dokumen maupun Repositori GitHub dan langsung mengirimkannya ke chat ini."
+    );
+    return;
+  }
+
+  await sendText(env, chatId, `🔍 Mencari berkas "*${escapeHtml(q)}*" di arsip dokumen & repositori GitHub...`);
+
+  // 1. Cari di database D1 admin_archives
+  let d1Matches = [];
+  try {
+    const likeQ = `%${q}%`;
+    const rows = await env.DB.prepare(`
+      SELECT id, file_name, file_size, mime_type, file_id, (file_data IS NOT NULL) AS has_file, github_url, notes, created_at
+      FROM admin_archives
+      WHERE id = ? OR file_name LIKE ? OR notes LIKE ?
+      LIMIT 15
+    `).bind(q, likeQ, likeQ).all();
+    if (rows?.results) d1Matches = rows.results;
+  } catch (e) {
+    console.error("Search D1 archives error:", e);
+  }
+
+  // 2. Cari di Repositori GitHub
+  let ghMatches = [];
+  try {
+    ghMatches = await searchGitHubRepoFiles(env, q);
+  } catch (e) {
+    console.error("Search GitHub error:", e);
+  }
+
+  // 3. Gabungkan dan beri skor kecocokan
+  const scoredCandidates = [];
+  const seenPaths = new Set();
+
+  for (const item of d1Matches) {
+    const score = Math.max(matchCandidateScore(item.file_name, q), matchCandidateScore(item.notes, q));
+    const pathKey = `d1_${item.id}`;
+    if (!seenPaths.has(pathKey)) {
+      seenPaths.add(pathKey);
+      scoredCandidates.push({ source: "d1", score: Math.max(score, 50), ...item });
+    }
+  }
+
+  for (const item of ghMatches) {
+    const score = Math.max(matchCandidateScore(item.name, q), matchCandidateScore(item.path, q));
+    const pathKey = `gh_${item.path}`;
+    const isDup = scoredCandidates.some(c => (c.file_name || c.name || "").toLowerCase() === item.name.toLowerCase());
+    if (!seenPaths.has(pathKey) && !isDup) {
+      seenPaths.add(pathKey);
+      scoredCandidates.push({ source: "github", score: Math.max(score, 50), ...item });
+    }
+  }
+
+  // Urutkan berdasarkan skor kecocokan tertinggi
+  scoredCandidates.sort((a, b) => b.score - a.score);
+
+  // JIKA TIDAK DITEMUKAN:
+  if (scoredCandidates.length === 0) {
+    await sendText(env, chatId,
+      `❌ Berkas dengan kata kunci "*${escapeHtml(q)}*" tidak ditemukan di Arsip Dokumen maupun Repositori GitHub.\n\n` +
+      `💡 *Tips:*\n` +
+      `• Pastikan ejaan nama berkas sesuai.\n` +
+      `• Ketik /arsip untuk melihat seluruh daftar dokumen yang tersimpan.\n` +
+      `• Anda juga bisa mengunggah berkas baru langsung ke chat ini.`
+    );
+    return;
+  }
+
+  // JIKA TEPAT 1 BERKAS ATAU SKOR TERTINGGI SANGAT SPESIFIK (>= 90): Langsung kirimkan berkas fisiknya!
+  if (scoredCandidates.length === 1 || (scoredCandidates[0].score >= 90 && scoredCandidates.length <= 2)) {
+    const target = scoredCandidates[0];
+    await sendFileDirectlyToAdmin(env, chatId, target);
+    return;
+  }
+
+  // JIKA LEBIH DARI 1 BERKAS DITEMUKAN: Tampilkan daftar pilihan dengan tombol unduh langsung!
+  let replyText = `🔍 *Ditemukan ${scoredCandidates.length} berkas yang cocok dengan:* "${escapeHtml(q)}"\n\n` +
+    `Silakan pilih berkas yang ingin langsung dikirimkan:\n\n`;
+
+  const keyboard = [];
+  scoredCandidates.slice(0, 8).forEach((item, idx) => {
+    const name = item.file_name || item.name;
+    const size = item.file_size || item.size || 0;
+    const mime = item.mime_type || "";
+    const icon = getFileIcon(name, mime);
+    replyText += `${idx + 1}. ${icon} *${escapeHtml(name)}* (${formatBytes(size)})\n` +
+      (item.notes ? `   └ _${escapeHtml(item.notes)}_\n` : "");
+
+    const callbackData = item.source === "d1"
+      ? `req_d1_${item.id}`
+      : `req_gh_${encodeURIComponent(item.path).slice(0, 50)}`;
+
+    const shortBtnName = name.length > 20 ? name.slice(0, 18) + ".." : name;
+    keyboard.push([
+      { text: `⬇️ ${idx + 1}. ${shortBtnName}`, callback_data: callbackData }
+    ]);
+  });
+
+  keyboard.push([
+    { text: "🔍 Cari Kata Kunci Lain", callback_data: "action_request_file" },
+    { text: "📁 Menu Arsip", callback_data: "menu_archives" }
+  ]);
+
+  await sendText(env, chatId, replyText, {
+    reply_markup: { inline_keyboard: keyboard }
+  });
 }
 
 async function sendTimezoneMenu(env, chatId, userId) {
@@ -1258,6 +1515,52 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  if (data === "action_request_file") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_file_request')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_file_request'
+    `).bind(`admin_state_${userId}`).run();
+
+    await sendText(env, chatId,
+      "🔍 *Minta File Apapun (Khusus Admin)*\n\n" +
+      "Silakan ketikkan nama berkas, kata kunci, atau path file yang Anda inginkan.\n\n" +
+      "• Contoh: `Logo Multimediatama`\n" +
+      "• Contoh: `Logo_Multimediatama.jpg`\n" +
+      "• Contoh: `package.json`\n" +
+      "• Contoh: `src/index.js`\n\n" +
+      "Bot akan mencari di Arsip Dokumen maupun Repositori GitHub dan langsung mengirimkan berkas aslinya ke chat ini.\n\n" +
+      "Ketik /cancel untuk membatalkan."
+    );
+    return;
+  }
+
+  if (data.startsWith("req_d1_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const arcId = data.slice(7);
+    await handleDownloadArchiveInTelegram(env, chatId, arcId);
+    return;
+  }
+
+  if (data.startsWith("req_gh_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const ghPath = decodeURIComponent(data.slice(7));
+    await sendFileDirectlyToAdmin(env, chatId, { source: "github", path: ghPath });
+    return;
+  }
+
   if (data.startsWith("dl_arc_")) {
     if (!admin) {
       await answerCallback(env, query.id, "Khusus administrator!", true);
@@ -1800,15 +2103,16 @@ async function handleCallbackQuery(env, query) {
               { text: "📁 Arsip Dokumen Admin", callback_data: "menu_archives" }
             ],
             [
+              { text: "🔍 Minta / Cari File", callback_data: "action_request_file" },
+              { text: "🖥️ Buka Dashboard Web", url: dashboardUrl }
+            ],
+            [
               { text: "🔑 Ganti API Key Gemini", callback_data: "edit_key" },
               { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" }
             ],
             [
               { text: "🌐 Kelola Daftar Website", callback_data: "admin_manage_websites" },
               { text: "🔐 Sandi Dashboard", callback_data: "info_password" }
-            ],
-            [
-              { text: "🖥️ Buka Dashboard Web", url: dashboardUrl }
             ],
             [
               { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
@@ -2206,6 +2510,18 @@ async function handleMessage(env, message) {
       }
     }
 
+    if (adminState === "awaiting_file_request") {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (text.startsWith("/cancel")) {
+        await sendText(env, chatId, "Permintaan berkas dibatalkan.");
+        return;
+      }
+      if (text) {
+        await handleAdminFileRequest(env, chatId, userId, text);
+        return;
+      }
+    }
+
     if (adminState === "awaiting_daily_limit") {
       if (text.startsWith("/")) {
         await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
@@ -2519,6 +2835,24 @@ async function handleMessage(env, message) {
       return;
     }
     await handleDeleteArchive(env, chatId, arcId);
+    return;
+  }
+
+  // Perintah Minta / Cari Berkas Apapun (Khusus Admin)
+  if (
+    text.startsWith("/minta") ||
+    text.startsWith("/mintafile") ||
+    text.startsWith("/getfile") ||
+    text.startsWith("/ambilfile") ||
+    text.startsWith("/carifile") ||
+    text.startsWith("/findfile")
+  ) {
+    if (!admin) {
+      await sendText(env, chatId, "⚠️ Fitur permintaan berkas khusus untuk administrator bot.");
+      return;
+    }
+    const q = text.replace(/^\/(mintafile|minta|getfile|ambilfile|carifile|findfile)\s*/i, "").trim();
+    await handleAdminFileRequest(env, chatId, userId, q);
     return;
   }
 
@@ -3122,6 +3456,35 @@ async function handleMessage(env, message) {
       );
     }
     return;
+  }
+
+  // Permintaan Berkas / Dokumen Apapun Secara Langsung (Bahasa Alami)
+  if (text) {
+    const explicitFileMatch = text.match(/^(?:tolong\s+)?(?:bisa\s+)?(?:minta|kirimkan|kirim|ambilkan|ambil|unduh|download|carikan|cari|get)\s+(?:file|dokumen|berkas|arsip)\s+(.+)$/i);
+    const directMintaMatch = text.match(/^(?:tolong\s+)?(?:bisa\s+)?minta\s+(.+)$/i);
+
+    let candidateQuery = null;
+    if (explicitFileMatch) {
+      candidateQuery = explicitFileMatch[1].replace(/[?!.]+$/, "").trim();
+    } else if (admin && directMintaMatch) {
+      const potential = directMintaMatch[1].replace(/[?!.]+$/, "").trim();
+      const isConversational = /^(saran|ide|pendapat|penjelasan|rekomendasi|bantuan|tips|cerita|puisi|nasihat|resep|menu|jawaban)\b/i.test(potential);
+      if (!isConversational && potential.length >= 2) {
+        candidateQuery = potential;
+      }
+    }
+
+    if (candidateQuery && candidateQuery.length >= 2 && !candidateQuery.startsWith("/")) {
+      if (!admin) {
+        if (explicitFileMatch) {
+          await sendText(env, chatId, "⚠️ Permintaan unduhan berkas/dokumen sistem khusus untuk administrator bot.");
+          return;
+        }
+      } else {
+        await handleAdminFileRequest(env, chatId, userId, candidateQuery);
+        return;
+      }
+    }
   }
 
   const maintenance = await env.DB.prepare("SELECT value FROM settings WHERE key='maintenance'").first();
@@ -4334,6 +4697,33 @@ async function adminApi(request, env, pathname, url) {
     if (!id) return json({ error: "Parameter ID diperlukan." }, 400);
     const ok = await deleteAdminArchive(env, id);
     return json({ ok });
+  }
+
+  // --- API BERKAS REPOSITORI GITHUB ---
+  if (pathname === "/admin/api/repo/files" && request.method === "GET") {
+    const q = url?.searchParams?.get("q") || "";
+    const files = await searchGitHubRepoFiles(env, q);
+    return json({ ok: true, files });
+  }
+
+  if (pathname === "/admin/api/repo/download" && request.method === "GET") {
+    const filePath = url?.searchParams?.get("path");
+    if (!filePath) return json({ error: "Parameter path diperlukan." }, 400);
+    const ghRes = await getGitHubFile(env, filePath);
+    if (!ghRes.ok || !ghRes.bytes) {
+      return json({ error: ghRes.error || "Berkas tidak ditemukan di repositori GitHub." }, 404);
+    }
+    const norm = normalizeFileMeta({
+      fileName: ghRes.name,
+      bytes: ghRes.bytes
+    });
+    return new Response(ghRes.bytes, {
+      headers: {
+        "Content-Type": norm.mimeType,
+        "Content-Disposition": buildContentDisposition(norm.fileName),
+        "Cache-Control": "private, max-age=3600"
+      }
+    });
   }
   if (pathname === "/admin/api/stats" && request.method === "GET") {
     const users = await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first();
