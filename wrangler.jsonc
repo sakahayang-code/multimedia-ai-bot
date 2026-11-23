@@ -9,7 +9,7 @@
     "GEMINI_MODEL": "gemini-3.8-flash",
     "DAILY_FREE_LIMIT": "30",
     "MAX_FILE_MB": "2",
-    "APP_NAME": "Multimedia AI Bot"
+    "APP_NAME": "Multimediatama Ai Bot"
   },
   "d1_databases": [
     {

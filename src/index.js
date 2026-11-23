@@ -420,7 +420,7 @@ async function handleMessage(env, message) {
   }
 
   if (text.startsWith("/start")) {
-    let msg = `Halo ${message.from.first_name || ""}! Saya ${env.APP_NAME || "Multimedia AI Bot"}.\n\n` +
+    let msg = `Halo ${message.from.first_name || ""}! Saya ${env.APP_NAME || "Multimediatama Ai Bot"}.\n\n` +
       "Saya bisa membantu chat AI, coding, analisis gambar, PDF, dan audio.\n\n" +
       "Perintah:\n" +
       "/chat - mulai bertanya\n" +
@@ -799,7 +799,7 @@ async function handleMessage(env, message) {
 
 const ADMIN_HTML = `<!doctype html>
 <html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Multimedia AI Bot — Admin</title>
+<title>Multimediatama Ai Bot — Admin</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#0b1020;color:#e8edf7;font:15px system-ui}main{max-width:1000px;margin:auto;padding:24px}
 h1{margin:0 0 6px}.muted{color:#9eabc4}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:22px 0}
@@ -809,7 +809,7 @@ button{background:#2563eb;border:0;font-weight:650;margin-top:8px;cursor:pointer
 table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:9px;border-bottom:1px solid #293650;font-size:13px}
 small{color:#a8b5ca}@media(max-width:600px){main{padding:14px}.tablewrap{overflow:auto}}
 </style></head><body><main>
-<h1>Multimedia AI Bot</h1><div class="muted">Dashboard administrator</div>
+<h1>Multimediatama Ai Bot</h1><div class="muted">Dashboard administrator</div>
 <div class="grid"><div class="card"><small>Total pengguna</small><div class="num" id="users">—</div></div>
 <div class="card"><small>Pesan hari ini</small><div class="num" id="messages">—</div></div>
 <div class="card"><small>Pengguna aktif hari ini</small><div class="num" id="active">—</div></div></div>
@@ -857,7 +857,7 @@ load();
 </script></main></body></html>`;
 
 async function adminApi(request, env, pathname) {
-  if (!adminAuthorized(request, env)) return new Response("Unauthorized", { status: 401, headers: { "www-authenticate": 'Basic realm="Multimedia AI Admin"' } });
+  if (!adminAuthorized(request, env)) return new Response("Unauthorized", { status: 401, headers: { "www-authenticate": 'Basic realm="Multimediatama Ai Admin"' } });
   if (pathname === "/admin/api/stats" && request.method === "GET") {
     const users = await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first();
     const messages = await env.DB.prepare("SELECT COALESCE(SUM(message_count),0) AS n FROM usage_daily WHERE usage_date=?").bind(today()).first();
@@ -950,9 +950,9 @@ async function adminApi(request, env, pathname) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === "/health") return json({ ok: true, app: env.APP_NAME || "Multimedia AI Bot" });
+    if (url.pathname === "/health") return json({ ok: true, app: env.APP_NAME || "Multimediatama Ai Bot" });
     if (url.pathname === "/admin" && request.method === "GET") {
-      if (!adminAuthorized(request, env)) return new Response("Unauthorized", { status: 401, headers: { "www-authenticate": 'Basic realm="Multimedia AI Admin"' } });
+      if (!adminAuthorized(request, env)) return new Response("Unauthorized", { status: 401, headers: { "www-authenticate": 'Basic realm="Multimediatama Ai Admin"' } });
       return new Response(ADMIN_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
     }
     if (url.pathname.startsWith("/admin/api/")) return adminApi(request, env, url.pathname);
@@ -969,6 +969,6 @@ export default {
         return json({ ok: false }, 200);
       }
     }
-    return new Response("Multimedia AI Bot is running. See /health.", { status: 200 });
+    return new Response("Multimediatama Ai Bot is running. See /health.", { status: 200 });
   }
 };

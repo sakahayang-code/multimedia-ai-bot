@@ -1,4 +1,4 @@
-# Multimedia AI Bot
+# Multimediatama Ai Bot
 
 Telegram AI bot berbasis Cloudflare Workers + D1 + Gemini API. Source code dikelola melalui GitHub.
 
@@ -32,7 +32,7 @@ Telegram AI bot berbasis Cloudflare Workers + D1 + Gemini API. Source code dikel
 ## B. Buat bot Telegram
 1. Buka Telegram, cari `@BotFather`.
 2. Jalankan `/newbot`.
-3. Isi nama `Multimedia AI Bot` dan username bot yang berakhiran `bot`.
+3. Isi nama `Multimediatama Ai Bot` dan username bot yang berakhiran `bot`.
 4. Simpan token yang diberikan sebagai secret Cloudflare `TELEGRAM_BOT_TOKEN`.
 
 ## C. Buat D1

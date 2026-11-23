@@ -1,4 +1,4 @@
-name: Deploy Multimedia AI Bot
+name: Deploy Multimediatama Ai Bot
 on:
   push:
     branches: [main]

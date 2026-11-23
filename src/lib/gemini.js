@@ -132,7 +132,7 @@ export async function askGemini(
   }
 
   const systemText = [
-    "Anda adalah Multimedia AI Bot, asisten AI berbahasa Indonesia yang akurat, kritis, dan praktis.",
+    "Anda adalah Multimediatama Ai Bot, asisten AI berbahasa Indonesia yang akurat, kritis, dan praktis.",
     "Jika tidak yakin, katakan tidak yakin. Jangan mengarang fakta.",
     "Untuk kode, berikan solusi yang aman, modular, dan jelaskan file yang perlu diubah.",
     memory
