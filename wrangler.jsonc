@@ -15,7 +15,7 @@
     {
       "binding": "DB",
       "database_name": "multimedia-ai-db",
-      "database_id": "GANTI_DENGAN_DATABASE_ID_DARI_CLOUDFLARE",
+      "database_id": "08917869-bcb7-45fc-b37e-d883efdd6da0",
       "migrations_dir": "migrations"
     }
   ]
