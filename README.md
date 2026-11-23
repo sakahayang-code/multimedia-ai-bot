@@ -2,18 +2,25 @@
 
 Telegram AI bot berbasis Cloudflare Workers + D1 + Gemini API. Source code dikelola melalui GitHub.
 
-## Fitur starter
-- Telegram webhook dengan secret-token validation
-- Gemini Flash untuk chat
-- Memori percakapan pendek dan ringkasan memori jangka panjang per pengguna
-- Perintah `/start`, `/help`, `/reset`, `/forget`, `/usage`
-- Fitur "Daftar Website": Website Utama dan Website Katalog via inline keyboard & perintah admin
-- Penggantian API Key Gemini langsung via chat admin (`/setkey`, `/getkey`, `/resetkey`)
-- Pengaturan kuota harian pengguna langsung via chat admin (`/setkuota`, `/getkuota`, `/resetkuota`, `/resetuser`)
-- Kuota pesan harian dan daftar admin
-- Analisis foto, PDF, dan pesan suara melalui input multimodal Gemini
-- Dashboard admin dasar: statistik, daftar pengguna, broadcast
-- GitHub Actions untuk deployment otomatis
+## Fitur Utama
+- **UI Modern**: Hero banner visual & tombol menu grid 2-kolom yang interaktif
+- **Divisi Karyawan AI (Spesialis)**:
+  - 🎵 **Konten TikTok Affiliate**: Hook FYP, naskah video review, copywriting keranjang kuning, hashtag tren
+  - 🛍️ **Konten Shopee Affiliate**: Copywriting racun Shopee, promo diskon/voucher/gratis ongkir, Shopee Video & Live
+  - 📱 **Konten Facebook**: Postingan feed interaktif/viral, Facebook Stories, FB Reels & storytelling
+  - 💻 **Tim IT**: Full-stack coding, debugging, arsitektur Cloudflare Workers/D1, panduan API
+  - 📝 **Sekretaris**: Draf surat dinas resmi (PUEBI/KBBI), email bisnis baku, notula rapat, agenda kerja
+  - 💰 **Staff Keuangan**: Kalkulasi HPP, margin profit, estimasi cash flow, simulasi anggaran (budgeting)
+- **Telegram Webhook**: Secret-token validation & pemrosesan cepat
+- **Gemini AI**: Model multimodal dengan fallback otomatis & retry loop
+- **Memori Percakapan**: Memori konteks aktif dan ringkasan jangka panjang per pengguna
+- **Menu & Navigasi**: `/start`, `/help`, `/karyawan`, `/reset`, `/forget`, `/usage`, `/myid`
+- **Fitur "Daftar Website"**: Website Utama & Website Katalog via inline keyboard & perintah admin
+- **Penggantian API Key Gemini**: Langsung via chat admin (`/setkey`, `/getkey`, `/resetkey`)
+- **Pengaturan Kuota Harian**: Langsung via chat admin (`/setkuota`, `/getkuota`, `/resetkuota`, `/resetuser`)
+- **Analisis Multimodal**: Foto, dokumen PDF, dan pesan suara
+- **Dashboard Admin**: Statistik, daftar pengguna, broadcast pesan, link website
+- **CI/CD Otomatis**: GitHub Actions untuk migrasi D1 dan deployment ke Cloudflare Workers
 
 ## Penting sebelum produksi
 1. Periksa model Gemini yang tersedia pada akun Google AI Studio. Default `gemini-3.8-flash` dapat diganti melalui `GEMINI_MODEL`.
