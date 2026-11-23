@@ -1,5 +1,13 @@
 import { telegram, sendText, sendPhoto, answerCallback, getTelegramFile, sendDocument } from "./lib/telegram.js";
 import {
+  getActiveGitHubToken,
+  hasCustomGitHubToken,
+  validateGitHubToken,
+  maskGitHubToken,
+  uploadFileToGitHub,
+  deleteFileFromGitHub
+} from "./lib/github.js";
+import {
   askGemini,
   summarizeMemory,
   getActiveGeminiKey,
@@ -219,12 +227,16 @@ async function ensureArchivesTable(env) {
           mime_type TEXT NOT NULL,
           file_id TEXT,
           file_data BLOB,
+          github_url TEXT,
           notes TEXT NOT NULL DEFAULT '',
           uploaded_by TEXT NOT NULL,
           created_at TEXT NOT NULL DEFAULT (datetime('now'))
         )
       `).run();
       await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_archives_created ON admin_archives(created_at DESC)").run();
+      try {
+        await env.DB.prepare("ALTER TABLE admin_archives ADD COLUMN github_url TEXT").run();
+      } catch {}
     }
   } catch (e) {
     console.error("ensureArchivesTable error:", e);
@@ -235,7 +247,7 @@ async function getAdminArchives(env, limit = 50, offset = 0) {
   await ensureArchivesTable(env);
   try {
     const rows = await env.DB.prepare(`
-      SELECT id, file_name, file_size, mime_type, notes, uploaded_by, created_at,
+      SELECT id, file_name, file_size, mime_type, github_url, notes, uploaded_by, created_at,
              (file_data IS NOT NULL OR file_id IS NOT NULL) AS has_file
       FROM admin_archives
       ORDER BY created_at DESC
@@ -267,6 +279,14 @@ async function getAdminArchiveById(env, id) {
 async function deleteAdminArchive(env, id) {
   await ensureArchivesTable(env);
   try {
+    const arc = await getAdminArchiveById(env, id);
+    if (arc?.file_name) {
+      try {
+        await deleteFileFromGitHub(env, { fileName: arc.file_name });
+      } catch (ghErr) {
+        console.warn("Gagal menghapus file dari GitHub:", ghErr);
+      }
+    }
     const res = await env.DB.prepare("DELETE FROM admin_archives WHERE id=?").bind(id).run();
     return res.meta?.changes > 0;
   } catch (e) {
@@ -275,12 +295,12 @@ async function deleteAdminArchive(env, id) {
   }
 }
 
-async function saveAdminArchive(env, { id, fileName, fileSize, mimeType, fileId, fileData, notes, uploadedBy }) {
+async function saveAdminArchive(env, { id, fileName, fileSize, mimeType, fileId, fileData, githubUrl, notes, uploadedBy }) {
   await ensureArchivesTable(env);
   const arcId = id || `arc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   await env.DB.prepare(`
-    INSERT INTO admin_archives(id, file_name, file_size, mime_type, file_id, file_data, notes, uploaded_by)
-    VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO admin_archives(id, file_name, file_size, mime_type, file_id, file_data, github_url, notes, uploaded_by)
+    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).bind(
     arcId,
     fileName || "dokumen",
@@ -288,6 +308,7 @@ async function saveAdminArchive(env, { id, fileName, fileSize, mimeType, fileId,
     mimeType || "application/octet-stream",
     fileId || null,
     fileData || null,
+    githubUrl || null,
     notes || "",
     uploadedBy || "Admin"
   ).run();
@@ -320,13 +341,15 @@ async function sendAdminArchivesMenu(env, chatId, page = 1) {
       const cleanDate = (a.created_at || "").slice(0, 10);
       text += `${num}. ${icon} *${escapeHtml(a.file_name)}*\n` +
         `   └ 📦 ${formatBytes(a.file_size)} • 📅 ${cleanDate}${a.notes ? ` • _${escapeHtml(a.notes)}_` : ""}\n` +
+        (a.github_url ? `   └ 🐙 [Lihat di GitHub](${a.github_url})\n` : "") +
         `   └ ID: \`${a.id}\`\n`;
     });
   }
 
   const inlineKeyboard = [
     [
-      { text: "➕ Unggah Dokumen Baru", callback_data: "action_upload_archive" }
+      { text: "➕ Unggah Dokumen Baru", callback_data: "action_upload_archive" },
+      { text: "🐙 Folder GitHub", url: "https://github.com/sakahayang-code/multimedia-ai-bot/tree/main/archives" }
     ]
   ];
 
@@ -381,7 +404,30 @@ async function handleArchiveUploadMessage(env, chatId, userId, message) {
   const mimeType = doc.mime_type || "application/octet-stream";
   let notes = (message.caption || "").replace(/^\/(arsip|simpan|dokumen)\s*/i, "").trim();
 
-  await sendText(env, chatId, "⏳ Sedang memproses dan menyimpan berkas ke arsip admin...");
+  await sendText(env, chatId, "⏳ Sedang memproses dan menyimpan berkas ke repositori GitHub & arsip bot...");
+
+  // Unduh bytes dari Telegram untuk disimpan langsung ke repositori GitHub
+  let githubUrl = null;
+  let ghStatusLine = "";
+  try {
+    const file = await getTelegramFile(env, doc.file_id);
+    if (file?.bytes) {
+      const ghRes = await uploadFileToGitHub(env, {
+        fileName,
+        bytes: file.bytes,
+        notes
+      });
+      if (ghRes.ok) {
+        githubUrl = ghRes.htmlUrl;
+        ghStatusLine = `• 🐙 *Tersimpan di GitHub:* [Lihat di Repositori](${githubUrl})\n`;
+      } else {
+        ghStatusLine = `• 🐙 *Status GitHub:* _${ghRes.error}_\n`;
+      }
+    }
+  } catch (ghErr) {
+    console.warn("Gagal unggah ke GitHub:", ghErr);
+    ghStatusLine = `• 🐙 *Status GitHub:* _${ghErr.message || "Gagal sinkronisasi GitHub"} (Atur token via /setghtoken)_\n`;
+  }
 
   const arcId = `arc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   await saveAdminArchive(env, {
@@ -391,6 +437,7 @@ async function handleArchiveUploadMessage(env, chatId, userId, message) {
     mimeType,
     fileId: doc.file_id,
     fileData: null,
+    githubUrl,
     notes,
     uploadedBy: `Admin Telegram (${userId})`
   });
@@ -399,27 +446,34 @@ async function handleArchiveUploadMessage(env, chatId, userId, message) {
   const userTz = await getUserTimezone(env, userId);
   const nowFormatted = formatUserDateTime(new Date(), userTz);
 
+  const actionButtons = [];
+  if (githubUrl) {
+    actionButtons.push([
+      { text: "🐙 Buka di Repositori GitHub", url: githubUrl }
+    ]);
+  }
+  actionButtons.push([
+    { text: "⬇️ Unduh Dokumen Ini", callback_data: `dl_arc_${arcId}` },
+    { text: "🗑️ Hapus Arsip", callback_data: `del_arc_${arcId}` }
+  ]);
+  actionButtons.push([
+    { text: "📁 Buka Menu Arsip", callback_data: "menu_archives" },
+    { text: "👑 Panel Admin", callback_data: "menu_admin" }
+  ]);
+
   await sendText(env, chatId,
     `📁 *Dokumen Berhasil Diarsipkan!*\n\n` +
     `• ${icon} *Nama File:* \`${fileName}\`\n` +
     `• 📦 *Ukuran:* ${formatBytes(fileSize)}\n` +
     `• 🏷️ *Tipe:* \`${mimeType}\`\n` +
     `• 🆔 *ID Arsip:* \`${arcId}\`\n` +
+    ghStatusLine +
     `• ⏰ *Waktu:* ${nowFormatted}\n` +
     `• 📝 *Catatan:* ${notes || "(Tidak ada catatan)"}\n\n` +
-    `Berkas ini tersimpan aman di Arsip Admin dan dapat diunduh kapan saja melalui bot Telegram maupun Dashboard Web Admin.`,
+    `Berkas ini tersimpan di repositori GitHub bot & arsip database, dan dapat diunduh kapan saja.`,
     {
       reply_markup: {
-        inline_keyboard: [
-          [
-            { text: "⬇️ Unduh Dokumen Ini", callback_data: `dl_arc_${arcId}` },
-            { text: "🗑️ Hapus Arsip", callback_data: `del_arc_${arcId}` }
-          ],
-          [
-            { text: "📁 Buka Menu Arsip", callback_data: "menu_archives" },
-            { text: "👑 Panel Admin", callback_data: "menu_admin" }
-          ]
-        ]
+        inline_keyboard: actionButtons
       }
     }
   );
@@ -455,6 +509,42 @@ async function handleDownloadArchiveInTelegram(env, chatId, archiveId) {
     } catch (e) {
       console.error("Gagal kirim via bytes:", e);
     }
+  }
+
+  // Jika tersimpan di GitHub, coba ambil raw atau berikan tautan langsung
+  if (arc.github_url) {
+    try {
+      const token = await getActiveGitHubToken(env);
+      const cleanName = arc.file_name.replace(/[^a-zA-Z0-9._-]/g, "_");
+      const path = `archives/${cleanName}`;
+      const rawRes = await fetch(`https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/${path}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
+      if (rawRes.ok) {
+        const ghBuf = await rawRes.arrayBuffer();
+        await sendDocument(env, chatId, {
+          bytes: ghBuf,
+          filename: arc.file_name
+        }, `📁 Arsip: ${arc.file_name}`);
+        return;
+      }
+    } catch (ghErr) {
+      console.warn("Gagal fetch raw dari GitHub:", ghErr);
+    }
+
+    await sendText(env, chatId,
+      `📁 *Dokumen Tersimpan di GitHub:*\n\n` +
+      `• Nama: \`${escapeHtml(arc.file_name)}\`\n` +
+      `• Repositori: [Buka Dokumen di GitHub](${arc.github_url})`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🐙 Buka di Repositori GitHub", url: arc.github_url }]
+          ]
+        }
+      }
+    );
+    return;
   }
 
   await sendText(env, chatId, "❌ Berkas fisik dokumen tidak ditemukan.");
@@ -1957,6 +2047,30 @@ async function handleMessage(env, message) {
       }
     }
 
+    if (adminState === "awaiting_github_token") {
+      if (text.startsWith("/")) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      } else {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        const test = await validateGitHubToken(text.trim(), "sakahayang-code/multimedia-ai-bot");
+        if (!test.ok) {
+          await sendText(env, chatId, `❌ Token GitHub ditolak atau tidak valid:\n${test.error}\n\nKetik /setghtoken lagi untuk mengulang.`);
+          return;
+        }
+        await env.DB.prepare(`
+          INSERT INTO settings(key, value) VALUES('github_token', ?)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        `).bind(text.trim()).run();
+        await sendText(env, chatId,
+          `✅ *Token GitHub Berhasil Disimpan!*\n\n` +
+          `• Repositori Target: \`sakahayang-code/multimedia-ai-bot\`\n` +
+          `• Izin Terverifikasi: OK\n\n` +
+          `Mulai sekarang seluruh dokumen arsip yang diunggah akan otomatis dicommit dan disimpan ke repositori GitHub bot ini.`
+        );
+        return;
+      }
+    }
+
     if (adminState === "awaiting_archive_upload") {
       if (text.startsWith("/cancel")) {
         await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
@@ -2142,6 +2256,85 @@ async function handleMessage(env, message) {
       }
     }
     await sendTimezoneMenu(env, chatId, userId);
+    return;
+  }
+
+  // Perintah Pengaturan GitHub Token (/setghtoken, /getghtoken, /resetghtoken)
+  if (text.startsWith("/setghtoken") || text.startsWith("/setgithub")) {
+    if (!admin) {
+      await sendText(env, chatId, "Perintah ini khusus administrator.");
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length > 1) {
+      const directToken = parts.slice(1).join("").trim();
+      const test = await validateGitHubToken(directToken, "sakahayang-code/multimedia-ai-bot");
+      if (!test.ok) {
+        await sendText(env, chatId, `❌ Token GitHub ditolak:\n${test.error}`);
+        return;
+      }
+      await env.DB.prepare(`
+        INSERT INTO settings(key, value) VALUES('github_token', ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+      `).bind(directToken).run();
+      await sendText(env, chatId,
+        `✅ *Token GitHub Berhasil Disimpan!*\n\n` +
+        `• Repositori: \`sakahayang-code/multimedia-ai-bot\`\n` +
+        `Mulai sekarang dokumen arsip akan otomatis dicommit ke repositori GitHub bot.`
+      );
+      return;
+    }
+
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_github_token')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_github_token'
+    `).bind(`admin_state_${userId}`).run();
+
+    const currentToken = await getActiveGitHubToken(env);
+    const isCustom = await hasCustomGitHubToken(env);
+
+    await sendText(env, chatId,
+      `🐙 *Pengaturan GitHub Token (Arsip Dokumen)*\n\n` +
+      `• Token aktif: \`${maskGitHubToken(currentToken)}\`\n` +
+      `• Sumber: ${isCustom ? "Kustom (Database D1)" : (env.GITHUB_TOKEN ? "Cloudflare Secret" : "Belum Diatur")}\n` +
+      `• Repositori: \`sakahayang-code/multimedia-ai-bot\`\n\n` +
+      `Silakan kirimkan GitHub Personal Access Token (PAT) Anda sekarang.\n\n` +
+      `🌐 *Buat Token GitHub di Sini:*\n` +
+      `https://github.com/settings/tokens/new?scopes=repo&description=Multimedia-AI-Bot-Archives\n\n` +
+      `Tips:\n` +
+      `• Ketik /cancel untuk membatalkan\n` +
+      `• Ketik /resetghtoken untuk menghapus token\n` +
+      `• Anda juga bisa langsung mengetik: /setghtoken <TOKEN>`
+    );
+    return;
+  }
+
+  if (text.startsWith("/getghtoken") || text.startsWith("/cekgithub")) {
+    if (!admin) {
+      await sendText(env, chatId, "Perintah ini khusus administrator.");
+      return;
+    }
+    const currentToken = await getActiveGitHubToken(env);
+    const isCustom = await hasCustomGitHubToken(env);
+    await sendText(env, chatId,
+      `🐙 *Status Integrasi GitHub Bot*\n\n` +
+      `• Token aktif: \`${maskGitHubToken(currentToken)}\`\n` +
+      `• Sumber Token: ${isCustom ? "Kustom (Database D1)" : (env.GITHUB_TOKEN ? "Cloudflare Secret" : "Belum Diatur")}\n` +
+      `• Repositori Target: \`sakahayang-code/multimedia-ai-bot\`\n` +
+      `• Direktori Arsip: \`archives/\`\n\n` +
+      `Gunakan /setghtoken <TOKEN> untuk memperbarui atau /resetghtoken untuk menghapus.`
+    );
+    return;
+  }
+
+  if (text.startsWith("/resetghtoken") || text.startsWith("/delghtoken")) {
+    if (!admin) {
+      await sendText(env, chatId, "Perintah ini khusus administrator.");
+      return;
+    }
+    await env.DB.prepare("DELETE FROM settings WHERE key='github_token'").run();
+    await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+    await sendText(env, chatId, "✅ Token GitHub kustom telah dihapus dari database D1.");
     return;
   }
 
@@ -3051,6 +3244,27 @@ small{color:#94a3b8}
       <div id="archiveStatsBadge" class="badge badge-blue">0 Berkas</div>
     </div>
 
+    <!-- PENGATURAN GITHUB TOKEN -->
+    <div style="background:#0f172a;border:1px solid #263451;padding:14px;border-radius:12px;margin-bottom:18px">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+        <h4 style="margin:0;font-size:14px;color:#38bdf8">🐙 Integrasi Repositori GitHub Bot</h4>
+        <div id="ghStatusBadge" class="badge" style="background:#1e293b;color:#94a3b8">Memuat status GitHub...</div>
+      </div>
+      <p class="muted" style="margin:0 0 10px;font-size:13px">
+        Dokumen yang diunggah akan otomatis dicommit dan disimpan ke repositori GitHub:
+        <a href="https://github.com/sakahayang-code/multimedia-ai-bot/tree/main/archives" target="_blank" style="color:#60a5fa;text-decoration:underline">sakahayang-code/multimedia-ai-bot/archives/</a>
+      </p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <input type="password" id="newGhToken" placeholder="Tempel GitHub Personal Access Token (ghp_...)" style="flex:1;min-width:240px" />
+        <button onclick="saveGhToken()" style="background:#2563eb;width:auto;margin:0;padding:10px 18px">Simpan Token</button>
+        <button onclick="resetGhToken()" style="background:#475569;width:auto;margin:0;padding:10px 14px">Reset</button>
+      </div>
+      <div id="ghTokenMsg" class="muted" style="margin-top:6px;font-size:12px"></div>
+      <div style="margin-top:6px;font-size:12px;color:#64748b">
+        Belum punya token? <a href="https://github.com/settings/tokens/new?scopes=repo&description=Multimedia-AI-Bot-Archives" target="_blank" style="color:#60a5fa;text-decoration:underline">Buat GitHub Token dengan izin repo di sini</a>.
+      </div>
+    </div>
+
     <!-- FORM UNGGAH DOKUMEN -->
     <div style="background:#0f172a;border:1px solid #263451;padding:16px;border-radius:12px;margin-bottom:18px">
       <h4 style="margin:0 0 10px;font-size:14px;color:#60a5fa">📤 Unggah Berkas / Dokumen Baru</h4>
@@ -3205,6 +3419,7 @@ function showDashboard(stats) {
   loadKey();
   loadPassword();
   loadArchives();
+  loadGhToken();
 }
 
 async function handleLogin() {
@@ -3563,6 +3778,7 @@ function renderArchives(list) {
       '<td style="font-size:12px;color:#94a3b8">' + esc(dateStr) + '</td>' +
       '<td style="font-size:12px;color:#cbd5e1">' + esc(a.notes || "-") + '</td>' +
       '<td style="text-align:center;white-space:nowrap">' +
+        (a.github_url ? '<a href="' + esc(a.github_url) + '" target="_blank" style="display:inline-block;background:#1e293b;color:#38bdf8;border:1px solid #334155;margin:0 3px;padding:4px 8px;font-size:12px;border-radius:6px;text-decoration:none">🐙 GitHub</a>' : '') +
         '<button data-id="' + esc(a.id) + '" onclick="downloadArchive(this.dataset.id)" style="background:#2563eb;width:auto;margin:0 3px;padding:5px 10px;font-size:12px;border-radius:6px">⬇️ Unduh</button>' +
         '<button data-id="' + esc(a.id) + '" onclick="deleteArchive(this.dataset.id)" style="background:#ef4444;width:auto;margin:0 3px;padding:5px 10px;font-size:12px;border-radius:6px">🗑️ Hapus</button>' +
       '</td>' +
@@ -3667,6 +3883,64 @@ async function deleteArchive(id) {
   }
 }
 
+async function loadGhToken() {
+  try {
+    const res = await api("/admin/api/ghtoken");
+    const badge = document.getElementById("ghStatusBadge");
+    if (badge) {
+      if (res.hasToken) {
+        badge.className = "badge badge-green";
+        badge.textContent = "✅ GitHub Terhubung (" + res.token + ")";
+      } else {
+        badge.className = "badge";
+        badge.style.background = "#450a0a";
+        badge.style.color = "#fca5a5";
+        badge.textContent = "⚠️ GitHub Belum Diatur";
+      }
+    }
+  } catch (e) {}
+}
+
+async function saveGhToken() {
+  const token = document.getElementById("newGhToken").value.trim();
+  const msg = document.getElementById("ghTokenMsg");
+  if (!token) {
+    msg.style.color = "#f87171";
+    msg.textContent = "Masukkan GitHub token terlebih dahulu.";
+    return;
+  }
+  msg.style.color = "#94a3b8";
+  msg.textContent = "Memverifikasi token ke GitHub...";
+  try {
+    const res = await api("/admin/api/ghtoken", {
+      method: "POST",
+      body: JSON.stringify({ token })
+    });
+    msg.style.color = "#34d399";
+    msg.textContent = "✅ Token GitHub valid & berhasil disimpan!";
+    document.getElementById("newGhToken").value = "";
+    await loadGhToken();
+  } catch (e) {
+    msg.style.color = "#f87171";
+    msg.textContent = e.message;
+  }
+}
+
+async function resetGhToken() {
+  if (!confirm("Reset GitHub Token ke default Cloudflare?")) return;
+  const msg = document.getElementById("ghTokenMsg");
+  msg.textContent = "Mereset...";
+  try {
+    await api("/admin/api/ghtoken/reset", { method: "POST" });
+    msg.style.color = "#34d399";
+    msg.textContent = "Token GitHub kustom berhasil direset.";
+    await loadGhToken();
+  } catch (e) {
+    msg.style.color = "#f87171";
+    msg.textContent = e.message;
+  }
+}
+
 function startApp() {
   const p = document.getElementById("loginPassword");
   if (p) {
@@ -3689,6 +3963,41 @@ if (document.readyState === "loading") {
 async function adminApi(request, env, pathname, url) {
   if (!(await adminAuthorized(request, env, url))) {
     return json({ error: "Sandi administrator tidak valid atau sesi telah berakhir." }, 401);
+  }
+
+  // --- API GITHUB TOKEN ---
+  if (pathname === "/admin/api/ghtoken" && request.method === "GET") {
+    const token = await getActiveGitHubToken(env);
+    const isCustom = await hasCustomGitHubToken(env);
+    return json({
+      token: maskGitHubToken(token),
+      hasToken: Boolean(token),
+      isCustom,
+      repo: "sakahayang-code/multimedia-ai-bot"
+    });
+  }
+
+  if (pathname === "/admin/api/ghtoken" && request.method === "POST") {
+    const body = await request.json();
+    const token = String(body.token || "").trim();
+    if (!token) return json({ ok: false, error: "Token tidak boleh kosong." }, 400);
+
+    const test = await validateGitHubToken(token, "sakahayang-code/multimedia-ai-bot");
+    if (!test.ok) {
+      return json({ ok: false, error: "Token GitHub tidak valid: " + test.error }, 400);
+    }
+
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES('github_token', ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(token).run();
+
+    return json({ ok: true, repo: test.repo });
+  }
+
+  if (pathname === "/admin/api/ghtoken/reset" && request.method === "POST") {
+    await env.DB.prepare("DELETE FROM settings WHERE key='github_token'").run();
+    return json({ ok: true });
   }
 
   // --- API ARSIP DOKUMEN ADMIN ---
@@ -3749,6 +4058,21 @@ async function adminApi(request, env, pathname, url) {
         }, 400);
       }
 
+      // Unggah berkas ke repositori GitHub bot
+      let githubUrl = null;
+      try {
+        const ghRes = await uploadFileToGitHub(env, {
+          fileName,
+          bytes: arrayBuffer,
+          notes
+        });
+        if (ghRes.ok) {
+          githubUrl = ghRes.htmlUrl;
+        }
+      } catch (ghErr) {
+        console.warn("Gagal unggah ke GitHub dari Web Dashboard:", ghErr);
+      }
+
       const arcId = "arc_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
       await saveAdminArchive(env, {
         id: arcId,
@@ -3757,6 +4081,7 @@ async function adminApi(request, env, pathname, url) {
         mimeType,
         fileId: telegramFileId,
         fileData,
+        githubUrl,
         notes,
         uploadedBy: "Web Dashboard (Admin)"
       });
@@ -3807,6 +4132,10 @@ async function adminApi(request, env, pathname, url) {
       } catch (e) {
         return json({ error: "Gagal mengunduh file dari Telegram: " + e.message }, 500);
       }
+    }
+
+    if (arc.github_url) {
+      return Response.redirect(arc.github_url, 302);
     }
 
     return json({ error: "Konten file tidak tersedia." }, 404);
