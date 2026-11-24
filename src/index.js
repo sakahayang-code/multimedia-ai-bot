@@ -1311,6 +1311,136 @@ async function setWaAiDisclaimer(env, disclaimer) {
   }
 }
 
+// --- WHATSAPP DOCUMENT ACCESS WHITELIST HELPERS ---
+function normalizePhoneNumber(phone) {
+  if (!phone) return "";
+  let clean = String(phone).split("@")[0].split(":")[0].replace(/\D/g, "");
+  if (clean.startsWith("0")) {
+    clean = "62" + clean.slice(1);
+  } else if (clean.startsWith("8")) {
+    clean = "62" + clean;
+  }
+  return clean;
+}
+
+async function getWaConnectedPhone(env) {
+  try {
+    if (env.DB) {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key='wa_connected_phone'").first();
+      if (row?.value) return normalizePhoneNumber(row.value);
+    }
+  } catch (e) {
+    console.error("Gagal membaca wa_connected_phone:", e);
+  }
+  return null;
+}
+
+async function getWaDocAllowedNumbers(env) {
+  try {
+    if (env.DB) {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key='wa_doc_allowed_numbers'").first();
+      if (row?.value) {
+        const parsed = JSON.parse(row.value);
+        if (Array.isArray(parsed)) {
+          return parsed.map(item => {
+            if (typeof item === "string") {
+              return { phone: normalizePhoneNumber(item), name: "Pengguna" };
+            }
+            return {
+              phone: normalizePhoneNumber(item.phone || item.number || ""),
+              name: item.name || "Pengguna"
+            };
+          }).filter(x => Boolean(x.phone));
+        }
+      }
+    }
+  } catch (e) {
+    console.error("Gagal membaca wa_doc_allowed_numbers:", e);
+  }
+  return [];
+}
+
+async function setWaDocAllowedNumbers(env, list) {
+  try {
+    if (env.DB) {
+      const cleanedList = (list || []).map(item => {
+        if (typeof item === "string") {
+          return { phone: normalizePhoneNumber(item), name: "Pengguna" };
+        }
+        return {
+          phone: normalizePhoneNumber(item.phone || item.number || ""),
+          name: item.name || "Pengguna"
+        };
+      }).filter(x => Boolean(x.phone));
+
+      await env.DB.prepare(`
+        INSERT INTO settings(key, value) VALUES('wa_doc_allowed_numbers', ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+      `).bind(JSON.stringify(cleanedList)).run();
+    }
+  } catch (e) {
+    console.error("Gagal menyimpan wa_doc_allowed_numbers:", e);
+  }
+}
+
+async function isWaUserAllowedForDocs(env, fromPhone) {
+  const cleanIncoming = normalizePhoneNumber(fromPhone);
+  if (!cleanIncoming) return false;
+
+  // 1. Nomor bot WhatsApp yang terhubung otomatis diizinkan (admin sendiri)
+  const connected = await getWaConnectedPhone(env);
+  if (connected && cleanIncoming === connected) return true;
+
+  // 2. Admin Phone dari Environment Variable jika ada
+  if (env.ADMIN_PHONE) {
+    const adminPhones = String(env.ADMIN_PHONE).split(",").map(p => normalizePhoneNumber(p));
+    if (adminPhones.includes(cleanIncoming)) return true;
+  }
+
+  // 3. Nomor yang terdaftar di whitelist database
+  const allowedList = await getWaDocAllowedNumbers(env);
+  return allowedList.some(item => normalizePhoneNumber(item.phone) === cleanIncoming);
+}
+
+async function sendAdminWaDocAccessMenu(env, chatId) {
+  const allowed = await getWaDocAllowedNumbers(env);
+  const connectedPhone = await getWaConnectedPhone(env);
+
+  let text = "🔐 *Kelola Izin Akses Dokumen WhatsApp*\n\n" +
+    "Fitur ini memastikan hanya nomor tertentu yang dapat mencari, meminta, dan mengunduh berkas fisik arsip dokumen bot di WhatsApp. Pengguna lain **tidak akan pernah dikirimi dokumen**.\n\n";
+
+  text += `📱 *Nomor Bot Terhubung:* \`${connectedPhone ? "+" + connectedPhone : "(Belum terhubung)"}\` _(Otomatis diizinkan)_\n\n`;
+
+  if (allowed.length === 0) {
+    text += "⚠️ *Daftar Pengguna Diizinkan:*\n_Belum ada nomor tambahan yang didaftarkan. Saat ini hanya nomor bot/admin yang dapat meminta dokumen._\n\n";
+  } else {
+    text += `*Daftar Pengguna Diizinkan (${allowed.length}):*\n`;
+    allowed.forEach((item, idx) => {
+      text += `${idx + 1}. 👤 *${item.name || "Pengguna"}*: \`+${item.phone}\`\n`;
+    });
+    text += "\n";
+  }
+
+  text += "💡 *Panduan Perintah:*\n" +
+    "• Tambah: `/addwadoc <nomor> | <nama>`\n" +
+    "  _Contoh:_ `/addwadoc 08123456789 | Budi Staff`\n" +
+    "• Hapus: `/delwadoc <nomor>`\n" +
+    "  _Contoh:_ `/delwadoc 08123456789`\n" +
+    "• Lihat: `/listwadoc`\n\n" +
+    "Atau gunakan tombol di bawah:";
+
+  const buttons = [
+    [{ text: "➕ Tambah Nomor Izin", callback_data: "wa_add_doc_num" }],
+    allowed.length > 0 ? [{ text: "🗑️ Hapus Nomor Izin", callback_data: "wa_del_doc_num_prompt" }] : [],
+    [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }, { text: "👑 Panel Admin", callback_data: "menu_admin" }]
+  ].filter(b => b.length > 0);
+
+  await sendText(env, chatId, text, {
+    parse_mode: "Markdown",
+    reply_markup: { inline_keyboard: buttons }
+  });
+}
+
 async function sendAdminWaKeywordsMenu(env, chatId) {
   const mode = await getWaReplyMode(env);
   const keywords = await getWaKeywords(env);
@@ -1366,7 +1496,7 @@ async function sendAdminWaKeywordsMenu(env, chatId) {
 
 async function handleWhatsAppMessage(env, payload, origin) {
   try {
-    const fromPhone = String(payload.from || "").replace(/\D/g, "");
+    const fromPhone = normalizePhoneNumber(payload.from);
     const text = (payload.text || "").trim();
     const pushName = payload.name || "Pengguna WhatsApp";
     if (!fromPhone || !text) return null;
@@ -1374,8 +1504,21 @@ async function handleWhatsAppMessage(env, payload, origin) {
     const replyMode = await getWaReplyMode(env);
     const keywords = await getWaKeywords(env);
     const waConfig = await getWaGatewayConfig(env);
+    const isDocPermitted = await isWaUserAllowedForDocs(env, fromPhone);
     const workerOrigin = origin || "https://multimedia-ai-bot.info-sakahayang.workers.dev";
     const secretKey = waConfig.secret || "multimedia-wa-secret-2026";
+
+    // Helper untuk pesan penolakan akses dokumen jika tidak diizinkan
+    const getAccessDeniedReply = async () => {
+      let msg = `⛔ *Akses Dokumen Dibatasi*\n\n` +
+        `Maaf ${pushName}, nomor WhatsApp Anda (+${fromPhone}) belum terdaftar sebagai pengguna yang diizinkan untuk mengakses atau mengunduh arsip dokumen bot.\n\n` +
+        `Silakan hubungi administrator untuk meminta izin akses dokumen.`;
+      const disclaimer = await getWaAiDisclaimer(env);
+      if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
+        msg = `${msg.trim()}\n\n──────────────────\n${disclaimer.trim()}`;
+      }
+      return msg;
+    };
 
     // Helper untuk membuat respon berkas dokumen fisik
     const makeDocResponse = async (targetDoc, customCaption = "") => {
@@ -1424,6 +1567,9 @@ async function handleWhatsAppMessage(env, payload, origin) {
       const candidateQ = fileReqMatch[1].replace(/[?!.]+$/, "").trim();
       const targetDoc = await findArchiveDocument(env, candidateQ);
       if (targetDoc) {
+        if (!isDocPermitted) {
+          return await getAccessDeniedReply();
+        }
         return await makeDocResponse(targetDoc);
       }
       if (replyMode !== "keyword_only" || matchedKeyword) {
@@ -1445,6 +1591,9 @@ async function handleWhatsAppMessage(env, payload, origin) {
         const extraNote = (fileTagMatch[2] || "").trim();
         const targetDoc = await findArchiveDocument(env, docQuery);
         if (targetDoc) {
+          if (!isDocPermitted) {
+            return await getAccessDeniedReply();
+          }
           return await makeDocResponse(targetDoc, extraNote);
         } else {
           return `⚠️ Berkas arsip untuk kata kunci "${matchedKeyword.keyword}" (${docQuery}) tidak ditemukan.`;
@@ -1457,6 +1606,9 @@ async function handleWhatsAppMessage(env, payload, origin) {
       // Cek apakah pesan tepat sama dengan nama file arsip (misal: "laporan.pdf")
       const directDoc = await findArchiveDocument(env, text);
       if (directDoc && (matchCandidateScore(directDoc.file_name, text) >= 90 || matchCandidateScore(directDoc.name, text) >= 90)) {
+        if (!isDocPermitted) {
+          return null; // Pengguna tidak diizinkan tidak dilayani
+        }
         return await makeDocResponse(directDoc);
       }
       // Jangan dibalas sama sekali
@@ -1600,6 +1752,7 @@ async function sendAdminWhatsAppMenu(env, chatId) {
   const status = await getWaGatewayStatus(env);
   const mode = await getWaReplyMode(env);
   const keywords = await getWaKeywords(env);
+  const allowedDocs = await getWaDocAllowedNumbers(env);
   const modeBadge = mode === "keyword_only" ? "🔒 *Hanya Kata Kunci (Dibatasi)*" : "🤖 *Semua Pesan (AI Bebas)*";
 
   let statusText = "";
@@ -1610,11 +1763,13 @@ async function sendAdminWhatsAppMenu(env, chatId) {
       "📱 *Integrasi WhatsApp Multi-Device (Baileys)*\n\n" +
       "⚠️ *Status Gateway: Belum Dikonfigurasi*\n\n" +
       `🎯 *Mode Balasan:* ${modeBadge}\n` +
-      `📝 *Kata Kunci Aktif:* \`${keywords.length}\` kata kunci\n\n` +
+      `📝 *Kata Kunci Aktif:* \`${keywords.length}\` kata kunci\n` +
+      `🔐 *Izin Akses Dokumen:* \`${allowedDocs.length}\` nomor diizinkan\n\n` +
       "Server WhatsApp Gateway belum dihubungkan. Jalankan skrip instalasi di Termux HP Anda.";
 
     buttons = [
       [{ text: "📝 Kelola Kata Kunci & Jawaban", callback_data: "wa_manage_keywords" }],
+      [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "⚙️ Atur URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "📖 Panduan Deploy Gateway", callback_data: "wa_guide" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
@@ -1626,12 +1781,13 @@ async function sendAdminWhatsAppMenu(env, chatId) {
       `⚠️ *Status:* 🔴 Offline / Tidak Dapat Dihubungi\n` +
       `Keterangan: ${status.error || "Gagal terkoneksi"}\n\n` +
       `🎯 *Mode Balasan:* ${modeBadge}\n` +
-      `📝 *Kata Kunci Aktif:* \`${keywords.length}\` kata kunci\n\n` +
+      `📝 *Kata Kunci Aktif:* \`${keywords.length}\` kata kunci\n` +
+      `🔐 *Izin Akses Dokumen:* \`${allowedDocs.length}\` nomor diizinkan\n\n` +
       "Pastikan Termux di HP Anda sedang aktif.";
 
     buttons = [
       [{ text: "🔄 Coba Hubungkan Ulang", callback_data: "wa_refresh_status" }],
-      [{ text: "📝 Kelola Kata Kunci & Jawaban", callback_data: "wa_manage_keywords" }],
+      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
     ];
@@ -1644,14 +1800,15 @@ async function sendAdminWhatsAppMenu(env, chatId) {
       `📱 *Nomor WhatsApp:* \`+${phone}\`\n` +
       `👤 *Nama:* ${status.user?.name || "-"}\n\n` +
       `🎯 *Mode Balasan:* ${modeBadge}\n` +
-      `📝 *Kata Kunci Aktif:* \`${keywords.length}\` kata kunci\n\n` +
+      `📝 *Kata Kunci Aktif:* \`${keywords.length}\` kata kunci\n` +
+      `🔐 *Izin Akses Dokumen:* \`${allowedDocs.length}\` nomor diizinkan\n\n` +
       (mode === "keyword_only"
-        ? "🔒 *Aturan Aktif:* Bot hanya akan membalas pesan WhatsApp yang cocok dengan kata kunci terdaftar. Pesan lainnya tidak akan dibalas otomatis."
-        : "🤖 *Aturan Aktif:* Bot membalas semua pesan WhatsApp yang masuk menggunakan AI Gemini.");
+        ? "🔒 *Aturan Aktif:* Bot hanya akan membalas pesan WhatsApp yang cocok dengan kata kunci terdaftar. Pengambilan dokumen hanya dilayani bagi nomor yang diizinkan."
+        : "🤖 *Aturan Aktif:* Bot membalas semua pesan WhatsApp yang masuk menggunakan AI Gemini. Pengambilan berkas fisik dokumen dibatasi hanya bagi nomor yang diizinkan.");
 
     buttons = [
       [{ text: mode === "keyword_only" ? "🔓 Ubah ke Mode Semua Pesan (AI)" : "🔒 Ubah ke Mode Hanya Kata Kunci", callback_data: "wa_toggle_mode" }],
-      [{ text: "📝 Kelola Kata Kunci & Jawaban", callback_data: "wa_manage_keywords" }],
+      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }, { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }],
       [{ text: "🔌 Logout WhatsApp", callback_data: "wa_disconnect" }],
       [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
@@ -1663,12 +1820,13 @@ async function sendAdminWhatsAppMenu(env, chatId) {
       `🌐 *URL Gateway:* \`${url}\`\n` +
       `🟡 *Status Koneksi:* **MENUNGGU SCAN QR CODE**\n\n` +
       `🎯 *Mode Balasan:* ${modeBadge}\n` +
-      `📝 *Kata Kunci Aktif:* \`${keywords.length}\` kata kunci\n\n` +
+      `📝 *Kata Kunci Aktif:* \`${keywords.length}\` kata kunci\n` +
+      `🔐 *Izin Akses Dokumen:* \`${allowedDocs.length}\` nomor diizinkan\n\n` +
       "Klik tombol **📷 Minta QR Code WhatsApp** di bawah untuk menampilkan QR Code langsung di chat ini, lalu scan dari aplikasi WhatsApp di HP Anda.";
 
     buttons = [
       [{ text: "📷 Minta QR Code WhatsApp", callback_data: "wa_scan_qr" }],
-      [{ text: "📝 Kelola Kata Kunci & Jawaban", callback_data: "wa_manage_keywords" }],
+      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "🔄 Cek Status Koneksi", callback_data: "wa_refresh_status" }],
       [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
@@ -3374,6 +3532,89 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // Submenu: Kelola Izin Akses Dokumen WhatsApp
+  if (data === "wa_doc_access_menu") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await sendAdminWaDocAccessMenu(env, chatId);
+    return;
+  }
+
+  // Prompt Tambah Nomor Izin Akses Dokumen
+  if (data === "wa_add_doc_num") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_wa_add_doc_num')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_wa_add_doc_num'
+    `).bind(`admin_state_${userId}`).run();
+
+    await sendText(env, chatId,
+      "➕ *Tambah Nomor Izin Dokumen WhatsApp*\n\n" +
+      "Silakan kirimkan nomor HP WhatsApp yang ingin diizinkan:\n\n" +
+      "Format: `<nomor_hp> | <nama/keterangan>`\n\n" +
+      "📌 *Contoh 1 (Dengan Nama):*\n" +
+      "`081234567890 | Budi Santoso`\n\n" +
+      "📌 *Contoh 2 (Hanya Nomor):*\n" +
+      "`081234567890`\n\n" +
+      "Ketik /cancel untuk membatalkan.",
+      { parse_mode: "Markdown" }
+    );
+    return;
+  }
+
+  // Prompt Hapus Nomor Izin Akses Dokumen
+  if (data === "wa_del_doc_num_prompt") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const allowed = await getWaDocAllowedNumbers(env);
+    if (allowed.length === 0) {
+      await sendText(env, chatId, "Belum ada nomor izin akses dokumen terdaftar untuk dihapus.");
+      return;
+    }
+    const buttons = allowed.map((item, idx) => [
+      { text: `🗑️ +${item.phone} (${item.name || "Pengguna"})`, callback_data: `wa_del_doc_${idx}` }
+    ]);
+    buttons.push([{ text: "🔙 Batal / Kembali", callback_data: "wa_doc_access_menu" }]);
+    await sendText(env, chatId,
+      "🗑️ *Pilih Nomor yang Ingin Dicabut Izin Aksesnya:*\n\nKetuk salah satu nomor di bawah untuk mencabut izin akses dokumennya:",
+      {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: buttons }
+      }
+    );
+    return;
+  }
+
+  // Aksi Hapus Nomor Izin Akses Dokumen Spesifik
+  if (data.startsWith("wa_del_doc_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const idx = parseInt(data.replace("wa_del_doc_", ""), 10);
+    const allowed = await getWaDocAllowedNumbers(env);
+    if (idx >= 0 && idx < allowed.length) {
+      const removed = allowed.splice(idx, 1)[0];
+      await setWaDocAllowedNumbers(env, allowed);
+      await answerCallback(env, query.id, `Izin untuk +${removed.phone} dicabut.`);
+      await sendText(env, chatId, `🗑️ Izin akses dokumen WhatsApp untuk *+${removed.phone}* (${removed.name || "Pengguna"}) telah berhasil dicabut.`);
+    } else {
+      await answerCallback(env, query.id, "Nomor tidak ditemukan.");
+    }
+    await sendAdminWaDocAccessMenu(env, chatId);
+    return;
+  }
+
   // Update Gateway WhatsApp dari Telegram
   if (data === "wa_update_gateway") {
     if (!admin) {
@@ -4189,6 +4430,64 @@ async function handleMessage(env, message) {
           await sendText(env, chatId, "⚠️ Kata kunci yang ingin diedit tidak ditemukan.");
           await sendAdminWaKeywordsMenu(env, chatId);
         }
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_wa_add_doc_num") {
+      if (text.startsWith("/")) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      } else {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        let parts = text.split("|");
+        if (parts.length < 2 && text.includes("\n")) {
+          parts = text.split("\n");
+        }
+        const phoneRaw = parts[0].trim();
+        const nameRaw = parts[1] ? parts.slice(1).join("|").trim() : "Pengguna";
+
+        const cleanPhone = normalizePhoneNumber(phoneRaw);
+        if (!cleanPhone || cleanPhone.length < 8) {
+          await sendText(env, chatId,
+            "⚠️ Nomor telepon tidak valid.\nHarap masukkan minimal 8 digit nomor HP yang benar (contoh: `081234567890` atau `6281234567890`).",
+            {
+              parse_mode: "Markdown",
+              reply_markup: {
+                inline_keyboard: [
+                  [{ text: "➕ Coba Tambah Lagi", callback_data: "wa_add_doc_num" }],
+                  [{ text: "🔐 Menu Izin Dokumen", callback_data: "wa_doc_access_menu" }]
+                ]
+              }
+            }
+          );
+          return;
+        }
+
+        const allowed = await getWaDocAllowedNumbers(env);
+        const existingIdx = allowed.findIndex(item => item.phone === cleanPhone);
+        if (existingIdx >= 0) {
+          allowed[existingIdx].name = nameRaw;
+        } else {
+          allowed.push({ phone: cleanPhone, name: nameRaw });
+        }
+        await setWaDocAllowedNumbers(env, allowed);
+
+        await sendText(env, chatId,
+          "✅ *Izin Akses Dokumen WhatsApp Berhasil Disimpan!*\n\n" +
+          `📱 Nomor: \`+${cleanPhone}\`\n` +
+          `👤 Nama: *${nameRaw}*\n\n` +
+          "Nomor ini sekarang diizinkan untuk mencari, meminta, dan mengunduh berkas fisik arsip dokumen bot di WhatsApp.",
+          {
+            parse_mode: "Markdown",
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "➕ Tambah Nomor Lain", callback_data: "wa_add_doc_num" }],
+                [{ text: "🔐 Lihat Daftar Izin", callback_data: "wa_doc_access_menu" }],
+                [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+              ]
+            }
+          }
+        );
         return;
       }
     }
@@ -5513,6 +5812,109 @@ async function handleMessage(env, message) {
       );
       return;
     }
+  }
+
+  // Perintah Izin Akses Dokumen WhatsApp
+  if (text.startsWith("/wadoc") || text.startsWith("/listwadoc")) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
+      return;
+    }
+    await sendAdminWaDocAccessMenu(env, chatId);
+    return;
+  }
+
+  if (text.startsWith("/addwadoc")) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
+      return;
+    }
+    const raw = text.replace(/^\/addwadoc\s*/, "").trim();
+    if (!raw) {
+      await sendText(env, chatId,
+        "⚙️ *Format Tambah Izin Akses Dokumen WhatsApp:*\n" +
+        "`/addwadoc <nomor_hp> | <nama>`\n\n" +
+        "📌 *Contoh 1 (Dengan Nama):*\n" +
+        "`/addwadoc 081234567890 | Budi Santoso`\n\n" +
+        "📌 *Contoh 2 (Hanya Nomor):*\n" +
+        "`/addwadoc 081234567890`",
+        { parse_mode: "Markdown" }
+      );
+      return;
+    }
+    let parts = raw.split("|");
+    if (parts.length < 2 && raw.includes("\n")) {
+      parts = raw.split("\n");
+    }
+    const phoneRaw = parts[0].trim();
+    const nameRaw = parts[1] ? parts.slice(1).join("|").trim() : "Pengguna";
+    const cleanPhone = normalizePhoneNumber(phoneRaw);
+    if (!cleanPhone || cleanPhone.length < 8) {
+      await sendText(env, chatId, "⚠️ Nomor telepon tidak valid (minimal 8 digit).");
+      return;
+    }
+    const allowed = await getWaDocAllowedNumbers(env);
+    const existingIdx = allowed.findIndex(item => item.phone === cleanPhone);
+    if (existingIdx >= 0) {
+      allowed[existingIdx].name = nameRaw;
+    } else {
+      allowed.push({ phone: cleanPhone, name: nameRaw });
+    }
+    await setWaDocAllowedNumbers(env, allowed);
+    await sendText(env, chatId,
+      `✅ *Izin Akses Dokumen WhatsApp Diberikan!*\n\n` +
+      `📱 Nomor: \`+${cleanPhone}\`\n` +
+      `👤 Nama: *${nameRaw}*\n\n` +
+      "Nomor ini sekarang diizinkan untuk mencari, meminta, dan mengunduh berkas fisik dokumen di WhatsApp.",
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🔐 Lihat Daftar Izin", callback_data: "wa_doc_access_menu" }],
+            [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  if (text.startsWith("/delwadoc")) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
+      return;
+    }
+    const raw = text.replace(/^\/delwadoc\s*/, "").trim();
+    if (!raw) {
+      const allowed = await getWaDocAllowedNumbers(env);
+      if (allowed.length === 0) {
+        await sendText(env, chatId, "Belum ada nomor izin terdaftar untuk dihapus.");
+        return;
+      }
+      const buttons = allowed.map((item, idx) => [
+        { text: `🗑️ +${item.phone} (${item.name || "Pengguna"})`, callback_data: `wa_del_doc_${idx}` }
+      ]);
+      buttons.push([{ text: "🔙 Kembali", callback_data: "wa_doc_access_menu" }]);
+      await sendText(env, chatId,
+        "🗑️ *Pilih Nomor yang Ingin Dicabut Izin Aksesnya:*\n\nKetuk salah satu tombol di bawah:",
+        {
+          parse_mode: "Markdown",
+          reply_markup: { inline_keyboard: buttons }
+        }
+      );
+      return;
+    }
+    const cleanPhone = normalizePhoneNumber(raw);
+    const allowed = await getWaDocAllowedNumbers(env);
+    const filtered = allowed.filter(item => item.phone !== cleanPhone);
+    if (filtered.length === allowed.length) {
+      await sendText(env, chatId, `⚠️ Nomor \`+${cleanPhone}\` tidak ditemukan dalam daftar izin akses.`);
+      return;
+    }
+    await setWaDocAllowedNumbers(env, filtered);
+    await sendText(env, chatId, `🗑️ Izin akses dokumen untuk *+${cleanPhone}* berhasil dicabut.`);
+    await sendAdminWaDocAccessMenu(env, chatId);
+    return;
   }
 
   if (text.startsWith("/waupdate")) {
@@ -6883,6 +7285,8 @@ async function adminApi(request, env, pathname, url) {
     const replyMode = await getWaReplyMode(env);
     const keywords = await getWaKeywords(env);
     const aiDisclaimer = await getWaAiDisclaimer(env);
+    const docAllowedNumbers = await getWaDocAllowedNumbers(env);
+    const connectedPhone = await getWaConnectedPhone(env);
     let gatewayStatus = null;
     if (config.url) {
       gatewayStatus = await getWaGatewayStatus(env);
@@ -6893,6 +7297,8 @@ async function adminApi(request, env, pathname, url) {
       replyMode,
       keywords,
       aiDisclaimer,
+      docAllowedNumbers,
+      connectedPhone,
       gatewayStatus
     });
   }
@@ -6913,17 +7319,24 @@ async function adminApi(request, env, pathname, url) {
     if (body.aiDisclaimer !== undefined) {
       await setWaAiDisclaimer(env, String(body.aiDisclaimer));
     }
+    if (body.docAllowedNumbers !== undefined && Array.isArray(body.docAllowedNumbers)) {
+      await setWaDocAllowedNumbers(env, body.docAllowedNumbers);
+    }
     const updated = await getWaGatewayConfig(env);
     const replyMode = await getWaReplyMode(env);
     const keywords = await getWaKeywords(env);
     const aiDisclaimer = await getWaAiDisclaimer(env);
+    const docAllowedNumbers = await getWaDocAllowedNumbers(env);
+    const connectedPhone = await getWaConnectedPhone(env);
     return json({
       ok: true,
       url: updated.url,
       hasSecret: Boolean(updated.secret),
       replyMode,
       keywords,
-      aiDisclaimer
+      aiDisclaimer,
+      docAllowedNumbers,
+      connectedPhone
     });
   }
 
