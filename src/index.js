@@ -4227,7 +4227,7 @@ small{color:#94a3b8}
       <div style="margin-bottom:14px">
         <label style="display:block;margin-bottom:6px;font-size:13px;font-weight:600;color:#cbd5e1">Nama Pengguna (Username)</label>
         <div style="position:relative">
-          <input id="loginUsername" type="text" value="Multimediatama Ai Bot" readonly class="readonly-input" />
+          <input id="loginUsername" type="text" value="Multimediatama Ai Bot" autocomplete="username" class="readonly-input" />
           <span class="badge badge-blue" style="position:absolute;right:10px;top:50%;transform:translateY(-50%)">Otomatis Terisi</span>
         </div>
       </div>
@@ -4597,7 +4597,9 @@ async function handleLogin() {
   btn.textContent = "Memverifikasi...";
   msg.style.display = "none";
 
-  const token = "Basic " + safeBtoa("Multimediatama Ai Bot:" + pass);
+  const user = (document.getElementById("loginUsername")?.value || "Multimediatama Ai Bot").trim() || "Multimediatama Ai Bot";
+  const token = "Basic " + safeBtoa(user + ":" + pass);
+  let d = null;
   try {
     const r = await fetch("/admin/api/stats", {
       headers: { Authorization: token, "Content-Type": "application/json" }
@@ -4605,18 +4607,24 @@ async function handleLogin() {
     if (!r.ok) {
       throw new Error("Sandi salah atau akses ditolak");
     }
-    const d = await r.json();
+    d = await r.json();
     setAuth(token);
-    showDashboard(d);
   } catch (e) {
     msg.style.display = "block";
     msg.style.background = "#450a0a";
     msg.style.border = "1px solid #7f1d1d";
     msg.style.color = "#fca5a5";
     msg.innerHTML = "❌ Sandi salah atau akses ditolak.<br>Gunakan perintah <code style='color:#93c5fa'>/getpass</code> di bot Telegram untuk melihat sandi aktif.";
+    return;
   } finally {
     btn.disabled = false;
     btn.textContent = "Masuk ke Dashboard";
+  }
+
+  try {
+    showDashboard(d);
+  } catch (e) {
+    console.error("showDashboard error:", e);
   }
 }
 
@@ -4655,7 +4663,11 @@ async function init() {
       });
       if (r.ok) {
         const d = await r.json();
-        showDashboard(d);
+        try {
+          showDashboard(d);
+        } catch (e) {
+          console.error("showDashboard error in init:", e);
+        }
         return;
       }
     } catch {}
@@ -4709,9 +4721,9 @@ async function loadUsers() {
 
 async function editUserQuota(telegramId, name, currentVal) {
   const promptVal = prompt(
-    "Atur batas kuota pesan khusus untuk " + name + " (ID: " + telegramId + "):\n\n" +
-    "• Masukkan angka (contoh: 50, 100, 500)\n" +
-    "• Masukkan 'unlimited' untuk akses tanpa batas\n" +
+    "Atur batas kuota pesan khusus untuk " + name + " (ID: " + telegramId + "):\\n\\n" +
+    "• Masukkan angka (contoh: 50, 100, 500)\\n" +
+    "• Masukkan 'unlimited' untuk akses tanpa batas\\n" +
     "• Masukkan 'reset' untuk mengembalikan ke kuota umum default",
     currentVal || "100"
   );
