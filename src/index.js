@@ -1018,7 +1018,7 @@ async function getActiveAdminPassword(env) {
       if (custom?.value && String(custom.value).trim()) return String(custom.value).trim();
     }
   } catch {}
-  return String(env.ADMIN_PASSWORD || "admin123").trim();
+  return String(env.ADMIN_PASSWORD || "Muhdir@1200723476").trim();
 }
 
 async function hasCustomAdminPassword(env) {
@@ -1051,14 +1051,14 @@ function checkPassMatch(candidate, expected, env) {
   if (!candidate) return false;
   const c = String(candidate).trim();
   if (expected && (c === expected || candidate === expected)) return true;
-  if (c === "admin123") return true;
+  if (c === "Muhdir@1200723476") return true;
   if (env && env.ADMIN_PASSWORD && (c === String(env.ADMIN_PASSWORD).trim() || candidate === env.ADMIN_PASSWORD)) return true;
   return false;
 }
 
 async function adminAuthorized(request, env, url) {
   const expectedRaw = await getActiveAdminPassword(env);
-  const expected = expectedRaw ? String(expectedRaw).trim() : "admin123";
+  const expected = expectedRaw ? String(expectedRaw).trim() : "Muhdir@1200723476";
 
   let h = (request.headers.get("authorization") || "").trim();
   if (!h && url) {
@@ -3841,7 +3841,7 @@ async function handleMessage(env, message) {
       await sendText(env, chatId,
         `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\`\n\n` +
         "💡 *Ingin mengaktifkan status admin sekarang?*\n" +
-        "Ketik: `/claimadmin <sandi_admin>` (contoh: `/claimadmin admin123`)"
+        "Ketik: `/claimadmin <sandi_admin>`"
       );
       return;
     }
@@ -3880,7 +3880,7 @@ async function handleMessage(env, message) {
       await sendText(env, chatId,
         "👑 *Klaim Hak Akses Administrator*\n\n" +
         "Format perintah:\n`/claimadmin <sandi_administrator>`\n\n" +
-        "Contoh (menggunakan sandi bawaan):\n`/claimadmin admin123`"
+        "Contoh:\n`/claimadmin Muhdir@1200723476`"
       );
       return;
     }
@@ -4059,7 +4059,7 @@ async function handleMessage(env, message) {
         `⚠️ Perintah ini khusus administrator.\n\n` +
         "🆔 ID Telegram Anda: `" + userId + "`\n\n" +
         "💡 *Cara Mengaktifkan Akses Admin:*\n" +
-        "• *Cara Cepat:* Ketik `/claimadmin <sandi_admin>` langsung di sini (contoh: `/claimadmin admin123`)\n" +
+        "• *Cara Cepat:* Ketik `/claimadmin <sandi_admin>` langsung di sini (contoh: `/claimadmin Muhdir@1200723476`)\n" +
         "• *Cara Manual:* Tambahkan ID Telegram Anda di atas (`" + userId + "`) ke variabel `ADMIN_TELEGRAM_IDS` di Cloudflare Dashboard.\n\n" +
         `Setelah itu, ketik /admin untuk membuka dashboard (${urls.baseUrl}).`
       );
@@ -4238,7 +4238,7 @@ small{color:#94a3b8}
           <span id="charCount" style="font-size:11px;color:#94a3b8"></span>
         </div>
         <div class="pass-wrapper">
-          <input id="loginPassword" type="password" placeholder="Masukkan sandi (default: admin123)..." autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" autofocus oninput="updateCharCount()" />
+          <input id="loginPassword" type="password" placeholder="Masukkan sandi administrator..." autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" autofocus oninput="updateCharCount()" />
           <button type="button" class="eye-btn" onclick="togglePassVisibility()" title="Lihat/Sembunyikan Sandi">
             <span id="eyeIcon">👁️</span>
           </button>
@@ -4248,18 +4248,10 @@ small{color:#94a3b8}
       <button type="submit" id="btnLogin">Masuk ke Dashboard</button>
     </form>
 
-    <div style="margin-top:10px;text-align:center">
-      <button type="button" onclick="fillDefaultPass()" style="background:#1e293b;border:1px dashed #3b82f6;color:#93c5fd;font-size:13px;padding:9px 14px;border-radius:10px;cursor:pointer;width:100%">🔑 Gunakan Sandi Default (admin123)</button>
-    </div>
-
     <div id="loginMsg" style="display:none;margin-top:14px;padding:12px 14px;border-radius:10px;font-size:13px;line-height:1.5"></div>
 
-    <div style="margin-top:20px;padding-top:16px;border-top:1px solid #1e293b;font-size:12px;color:#64748b;line-height:1.6">
-      <div style="font-weight:600;color:#94a3b8;margin-bottom:4px">💡 Panduan Cepat:</div>
-      • Sandi standar sistem: <code style="color:#93c5fa">admin123</code><br>
-      • Periksa sandi aktif via Telegram: ketik <code style="color:#93c5fa">/getpass</code><br>
-      • Ubah sandi baru kapan saja: ketik <code style="color:#93c5fa">/setpass sandi_baru</code><br>
-      • Atau gunakan tombol <strong>🚀 Masuk 1-Klik Otomatis</strong> langsung dari bot Telegram.
+    <div style="margin-top:20px;padding-top:16px;border-top:1px solid #1e293b;text-align:center;font-size:12px;color:#64748b;line-height:1.6">
+      Lupa sandi? Periksa atau ubah langsung melalui bot Telegram dengan perintah <code style="color:#93c5fa">/getpass</code> atau <code style="color:#93c5fa">/setpass &lt;sandi_baru&gt;</code>
     </div>
   </div>
 </div>
@@ -4620,25 +4612,12 @@ async function handleLogin() {
     msg.style.display = "block";
     msg.style.background = "#450a0a";
     msg.style.border = "1px solid #7f1d1d";
-    msg.innerHTML = '<div style="font-weight:600;margin-bottom:6px">❌ Sandi administrator tidak sesuai</div>' +
-      '<div style="font-size:12px;color:#cbd5e1;line-height:1.5">' +
-      '• Buka bot Telegram dan ketik <code style="color:#93c5fa">/getpass</code> untuk melihat sandi aktif saat ini.<br>' +
-      '• Atau gunakan tombol <strong>🚀 Masuk 1-Klik Otomatis</strong> langsung dari bot Telegram.<br>' +
-      '• Ingin ganti sandi? Ketik <code style="color:#93c5fa">/setpass sandi_baru</code> di Telegram.' +
-      '</div>';
+    msg.style.color = "#fca5a5";
+    msg.innerHTML = "❌ Sandi salah atau akses ditolak.<br>Gunakan perintah <code style='color:#93c5fa'>/getpass</code> di bot Telegram untuk melihat sandi aktif.";
   } finally {
     btn.disabled = false;
     btn.textContent = "Masuk ke Dashboard";
   }
-}
-
-function fillDefaultPass() {
-  const p = document.getElementById("loginPassword");
-  if (p) {
-    p.value = "admin123";
-    updateCharCount();
-  }
-  handleLogin();
 }
 
 function handleLogout() {
@@ -4939,7 +4918,7 @@ async function resetKey() {
 async function loadPassword() {
   try {
     const p = await api("/admin/api/password");
-    document.getElementById("passStatus").textContent = p.isCustom ? "Kustom (Database D1)" : (p.hasSecret ? "Default (Cloudflare Secret)" : "Default (admin123)");
+    document.getElementById("passStatus").textContent = p.isCustom ? "Kustom (Database D1)" : (p.hasSecret ? "Default (Cloudflare Secret)" : "Default (Muhdir@1200723476)");
   } catch(e) {}
 }
 
