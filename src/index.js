@@ -1290,14 +1290,18 @@ async function sendAdminWaKeywordsMenu(env, chatId) {
     "• *Keterangan Otomatis AI:* `/setwadisclaimer <teks>` untuk mengubah catatan kaki balasan AI (atau `/setwadisclaimer off`).\n\n" +
     "Anda juga dapat menggunakan perintah cepat:\n" +
     "`/setwakt <kata_kunci> | <jawaban>`\n" +
+    "`/editwakt <kata_kunci> | <jawaban_baru>`\n" +
     "`/delwakt <kata_kunci>`\n" +
     "`/wamode <keyword|all>`\n" +
     "`/setwadisclaimer <teks>`";
 
   const buttons = [
     [{ text: "➕ Tambah Kata Kunci", callback_data: "wa_add_keyword" }],
-    keywords.length > 0 ? [{ text: "🗑️ Hapus Kata Kunci", callback_data: "wa_del_keyword_prompt" }] : [],
-    [{ text: "✏️ Ubah Keterangan Otomatis AI", callback_data: "wa_set_disclaimer_prompt" }],
+    keywords.length > 0 ? [
+      { text: "✏️ Edit Kata Kunci", callback_data: "wa_edit_keyword_prompt" },
+      { text: "🗑️ Hapus Kata Kunci", callback_data: "wa_del_keyword_prompt" }
+    ] : [],
+    [{ text: "💬 Ubah Keterangan Otomatis", callback_data: "wa_set_disclaimer_prompt" }],
     [{ text: mode === "keyword_only" ? "🔓 Ubah ke Mode Semua Pesan (AI)" : "🔒 Ubah ke Mode Hanya Kata Kunci", callback_data: "wa_toggle_mode" }],
     [{ text: "🔄 Reset Kata Kunci Bawaan", callback_data: "wa_reset_keywords" }],
     [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }, { text: "👑 Panel Admin", callback_data: "menu_admin" }]
@@ -3115,6 +3119,69 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // Prompt Edit Kata Kunci WhatsApp
+  if (data === "wa_edit_keyword_prompt") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const keywords = await getWaKeywords(env);
+    if (keywords.length === 0) {
+      await sendText(env, chatId, "Belum ada kata kunci terdaftar untuk diedit.");
+      return;
+    }
+    const buttons = keywords.map((k, idx) => [
+      { text: `✏️ ${k.keyword}`, callback_data: `wa_edit_kw_${idx}` }
+    ]);
+    buttons.push([{ text: "🔙 Batal / Kembali", callback_data: "wa_manage_keywords" }]);
+    await sendText(env, chatId,
+      "✏️ *Pilih Kata Kunci yang Ingin Diedit:*\n\nKetuk salah satu kata kunci di bawah untuk mengubah jawaban atau teks kata kuncinya:",
+      {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: buttons }
+      }
+    );
+    return;
+  }
+
+  // Masuk Mode Edit Kata Kunci Spesifik
+  if (data.startsWith("wa_edit_kw_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const idx = parseInt(data.replace("wa_edit_kw_", ""), 10);
+    const keywords = await getWaKeywords(env);
+    if (idx < 0 || idx >= keywords.length) {
+      await answerCallback(env, query.id, "Kata kunci tidak ditemukan.");
+      await sendAdminWaKeywordsMenu(env, chatId);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const target = keywords[idx];
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(`admin_state_${userId}`, `awaiting_wa_keyword_edit_${idx}`).run();
+
+    const isAi = (target.reply || "").trim().toUpperCase() === "[AI]";
+    await sendText(env, chatId,
+      `✏️ *Edit Kata Kunci:*\n\n` +
+      `🔑 *Kata Kunci Saat Ini:* \`${target.keyword}\`\n` +
+      `💬 *Jawaban Saat Ini:* ${isAi ? "🤖 _[Dijawab AI Gemini]_" : `"${target.reply}"`}\n\n` +
+      "Silakan kirimkan format baru:\n" +
+      "`<kata_kunci> | <jawaban>`\n\n" +
+      "💡 *Tips:* \n" +
+      `• Jika hanya ingin mengubah jawaban: \`${target.keyword} | jawaban baru Anda\`\n` +
+      `• Jika ingin mengubah kata kuncinya: \`kata_kunci_baru | ${target.reply}\`\n` +
+      `• Jika ingin dijawab oleh AI Gemini: \`${target.keyword} | [AI]\`\n\n` +
+      "Ketik /cancel untuk membatalkan.",
+      { parse_mode: "Markdown" }
+    );
+    return;
+  }
+
   // Prompt Hapus Kata Kunci WhatsApp
   if (data === "wa_del_keyword_prompt") {
     if (!admin) {
@@ -3898,6 +3965,71 @@ async function handleMessage(env, message) {
             }
           }
         );
+        return;
+      }
+    }
+
+    if (adminState && adminState.startsWith("awaiting_wa_keyword_edit_")) {
+      if (text.startsWith("/")) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      } else {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        const idx = parseInt(adminState.replace("awaiting_wa_keyword_edit_", ""), 10);
+        let parts = text.split("|");
+        if (parts.length < 2 && text.includes("\n")) {
+          parts = text.split("\n");
+        }
+        if (parts.length < 2) {
+          await sendText(env, chatId,
+            "⚠️ Format tidak valid.\n\nHarap gunakan format:\n`<kata_kunci> | <jawaban>`\n\nContoh:\n`TOKEN ABM | Token baru adalah XYZ`\n\nKetik /cancel untuk membatalkan.",
+            {
+              parse_mode: "Markdown",
+              reply_markup: {
+                inline_keyboard: [
+                  [{ text: "✏️ Coba Edit Lagi", callback_data: `wa_edit_kw_${idx}` }],
+                  [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }]
+                ]
+              }
+            }
+          );
+          return;
+        }
+
+        const newKeyword = parts[0].trim();
+        const newReply = parts.slice(1).join("|").trim();
+
+        if (!newKeyword || !newReply) {
+          await sendText(env, chatId, "⚠️ Kata kunci dan jawaban tidak boleh kosong.");
+          return;
+        }
+
+        const keywords = await getWaKeywords(env);
+        if (idx >= 0 && idx < keywords.length) {
+          const oldKeyword = keywords[idx].keyword;
+          keywords[idx] = { keyword: newKeyword, reply: newReply };
+          await setWaKeywords(env, keywords);
+
+          const isAi = newReply.toUpperCase() === "[AI]";
+          await sendText(env, chatId,
+            "✅ *Kata Kunci WhatsApp Berhasil Diperbarui!*\n\n" +
+            `🔑 Kata Kunci: \`${newKeyword}\` ${oldKeyword.toLowerCase() !== newKeyword.toLowerCase() ? `_(diubah dari \`${oldKeyword}\`)_` : ""}\n` +
+            `💬 Jawaban: ${isAi ? "🤖 _[Dijawab AI Gemini]_" : `"${newReply}"`}\n\n` +
+            "Perubahan langsung aktif di WhatsApp.",
+            {
+              parse_mode: "Markdown",
+              reply_markup: {
+                inline_keyboard: [
+                  [{ text: "✏️ Edit Kata Kunci Lain", callback_data: "wa_edit_keyword_prompt" }],
+                  [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }],
+                  [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+                ]
+              }
+            }
+          );
+        } else {
+          await sendText(env, chatId, "⚠️ Kata kunci yang ingin diedit tidak ditemukan.");
+          await sendAdminWaKeywordsMenu(env, chatId);
+        }
         return;
       }
     }
@@ -5069,6 +5201,110 @@ async function handleMessage(env, message) {
       }
     );
     return;
+  }
+
+  if (text.startsWith("/editwakt") || text.startsWith("/editwakeyword")) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
+      return;
+    }
+    const raw = text.replace(/^\/(?:editwakt|editwakeyword)\s*/, "").trim();
+    if (!raw) {
+      const keywords = await getWaKeywords(env);
+      if (keywords.length === 0) {
+        await sendText(env, chatId, "Belum ada kata kunci terdaftar untuk diedit.");
+        return;
+      }
+      const buttons = keywords.map((k, idx) => [
+        { text: `✏️ ${k.keyword}`, callback_data: `wa_edit_kw_${idx}` }
+      ]);
+      buttons.push([{ text: "🔙 Kembali", callback_data: "wa_manage_keywords" }]);
+      await sendText(env, chatId,
+        "✏️ *Pilih Kata Kunci yang Ingin Diedit:*\n\nKetuk tombol di bawah untuk langsung mengedit kata kunci:",
+        {
+          parse_mode: "Markdown",
+          reply_markup: { inline_keyboard: buttons }
+        }
+      );
+      return;
+    }
+
+    let parts = raw.split("|");
+    if (parts.length < 2 && raw.includes("\n")) {
+      parts = raw.split("\n");
+    }
+    if (parts.length < 2) {
+      await sendText(env, chatId,
+        "⚙️ *Format Edit Kata Kunci WhatsApp:*\n\n" +
+        "📌 *Cara 1: Mengubah Jawaban Kata Kunci*\n" +
+        "`/editwakt <kata_kunci> | <jawaban_baru>`\n" +
+        "Contoh:\n" +
+        "`/editwakt TOKEN ABM | Token baru: 12345`\n\n" +
+        "📌 *Cara 2: Mengubah Kata Kunci Sekaligus Jawaban*\n" +
+        "`/editwakt <kata_kunci_lama> | <kata_kunci_baru> | <jawaban_baru>`\n" +
+        "Contoh:\n" +
+        "`/editwakt TOKEN ABM | TOKEN UJIAN | Token ujian: 99999`\n\n" +
+        "Atau ketik `/editwakt` saja untuk memilih lewat tombol interaktif.",
+        { parse_mode: "Markdown" }
+      );
+      return;
+    }
+
+    const keywords = await getWaKeywords(env);
+    if (parts.length === 2) {
+      const targetKw = parts[0].trim().toLowerCase();
+      const newReply = parts[1].trim();
+      const idx = keywords.findIndex(k => k.keyword.toLowerCase() === targetKw);
+      if (idx < 0) {
+        await sendText(env, chatId, `⚠️ Kata kunci \`${parts[0].trim()}\` tidak ditemukan dalam daftar. Ketik \`/wakt\` untuk melihat daftar kata kunci.`);
+        return;
+      }
+      keywords[idx].reply = newReply;
+      await setWaKeywords(env, keywords);
+      const isAi = newReply.toUpperCase() === "[AI]";
+      await sendText(env, chatId,
+        "✅ *Jawaban Kata Kunci Berhasil Diperbarui!*\n\n" +
+        `🔑 Kata Kunci: \`${keywords[idx].keyword}\`\n` +
+        `💬 Jawaban Baru: ${isAi ? "🤖 _[Dijawab AI Gemini]_" : `"${newReply}"`}`,
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "✏️ Edit Kata Kunci Lain", callback_data: "wa_edit_keyword_prompt" }],
+              [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }]
+            ]
+          }
+        }
+      );
+      return;
+    } else {
+      const targetKw = parts[0].trim().toLowerCase();
+      const newKeyword = parts[1].trim();
+      const newReply = parts.slice(2).join("|").trim();
+      const idx = keywords.findIndex(k => k.keyword.toLowerCase() === targetKw);
+      if (idx < 0) {
+        await sendText(env, chatId, `⚠️ Kata kunci lama \`${parts[0].trim()}\` tidak ditemukan dalam daftar.`);
+        return;
+      }
+      keywords[idx] = { keyword: newKeyword, reply: newReply };
+      await setWaKeywords(env, keywords);
+      const isAi = newReply.toUpperCase() === "[AI]";
+      await sendText(env, chatId,
+        "✅ *Kata Kunci WhatsApp Berhasil Diperbarui!*\n\n" +
+        `🔑 Kata Kunci: \`${newKeyword}\` _(diubah dari \`${parts[0].trim()}\`)_\n` +
+        `💬 Jawaban: ${isAi ? "🤖 _[Dijawab AI Gemini]_" : `"${newReply}"`}`,
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "✏️ Edit Kata Kunci Lain", callback_data: "wa_edit_keyword_prompt" }],
+              [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }]
+            ]
+          }
+        }
+      );
+      return;
+    }
   }
 
   if (text.startsWith("/delwakt ")) {
