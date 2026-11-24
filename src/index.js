@@ -1053,6 +1053,86 @@ async function hasCustomDailyLimit(env) {
   return false;
 }
 
+async function getUserCustomLimit(env, userId) {
+  try {
+    if (env.DB) {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key=?")
+        .bind(`user_limit_${userId}`).first();
+      if (row?.value !== undefined && row?.value !== null) {
+        const val = String(row.value).trim().toLowerCase();
+        if (val === "unlimited" || val === "-1" || val === "inf" || val === "vip") {
+          return -1;
+        }
+        const n = parseInt(val, 10);
+        if (!isNaN(n) && n >= 0) {
+          return n;
+        }
+      }
+    }
+  } catch (e) {
+    console.error("Gagal membaca user_limit:", e);
+  }
+  return null;
+}
+
+async function setUserCustomLimit(env, userId, limit) {
+  const cleanId = String(userId || "").trim();
+  if (!cleanId) return { ok: false, error: "ID Telegram tidak valid." };
+
+  const valStr = String(limit === undefined || limit === null ? "" : limit).trim().toLowerCase();
+  if (valStr === "reset" || valStr === "default" || valStr === "null" || valStr === "" || limit === null) {
+    await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`user_limit_${cleanId}`).run();
+    return { ok: true, reset: true, limit: null };
+  }
+
+  let finalVal;
+  if (valStr === "unlimited" || valStr === "-1" || valStr === "vip" || valStr === "inf") {
+    finalVal = "unlimited";
+  } else {
+    const num = parseInt(valStr, 10);
+    if (isNaN(num) || num < 0 || num > 100000) {
+      return { ok: false, error: "Jumlah kuota harus angka antara 0 sampai 100.000 atau 'unlimited'." };
+    }
+    finalVal = String(num);
+  }
+
+  await env.DB.prepare(`
+    INSERT INTO settings(key, value) VALUES(?, ?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+  `).bind(`user_limit_${cleanId}`, finalVal).run();
+
+  return { ok: true, reset: false, limit: finalVal };
+}
+
+async function getEffectiveUserLimit(env, userId) {
+  if (isAdmin(env, userId)) {
+    return {
+      limit: -1,
+      isCustom: false,
+      isUnlimited: true,
+      isAdmin: true
+    };
+  }
+
+  const custom = await getUserCustomLimit(env, userId);
+  if (custom !== null) {
+    return {
+      limit: custom,
+      isCustom: true,
+      isUnlimited: custom === -1,
+      isAdmin: false
+    };
+  }
+
+  const globalLimit = await getDailyLimit(env);
+  return {
+    limit: globalLimit,
+    isCustom: false,
+    isUnlimited: false,
+    isAdmin: false
+  };
+}
+
 async function getUserRole(env, userId) {
   try {
     if (env.DB) {
@@ -1385,13 +1465,16 @@ async function allowed(env, id, admin, timezone) {
   const user = await env.DB.prepare("SELECT is_blocked FROM users WHERE telegram_id=?")
     .bind(String(id)).first();
   if (user?.is_blocked) return false;
-  const limit = await getDailyLimit(env);
+
+  const effective = await getEffectiveUserLimit(env, id);
+  if (effective.isUnlimited) return true;
+
   const tz = timezone || (await getUserTimezone(env, id));
   const userToday = today(tz);
   const row = await env.DB.prepare(
     "SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?"
   ).bind(String(id), userToday).first();
-  return Number(row?.message_count || 0) < limit;
+  return Number(row?.message_count || 0) < effective.limit;
 }
 
 async function incrementUsage(env, id, timezone) {
@@ -3167,6 +3250,138 @@ async function handleMessage(env, message) {
     return;
   }
 
+  // Pengaturan Kuota Personal / Khusus Pengguna Tertentu oleh Admin
+  if (
+    text.startsWith("/setkuotauser") ||
+    text.startsWith("/setuserquota") ||
+    text.startsWith("/setuserlimit")
+  ) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length < 3) {
+      await sendText(env, chatId,
+        "⚙️ *Pengaturan Kuota Khusus Pengguna*\n\n" +
+        "Gunakan format:\n" +
+        "`/setkuotauser <ID_TELEGRAM> <JUMLAH|unlimited|reset>`\n\n" +
+        "• Contoh memberi 100 pesan/hari:\n" +
+        "`/setkuotauser 123456789 100`\n\n" +
+        "• Contoh memberi akses tanpa batas (Unlimited):\n" +
+        "`/setkuotauser 123456789 unlimited`\n\n" +
+        "• Contoh mengembalikan ke kuota umum default:\n" +
+        "`/setkuotauser 123456789 reset`\n\n" +
+        "💡 *Tips:* Anda bisa melihat daftar ID pengguna di Dashboard Web Admin atau perintah /getkuota."
+      );
+      return;
+    }
+
+    const targetId = parts[1].trim();
+    const rawLimit = parts[2].trim().toLowerCase();
+
+    const targetUser = await env.DB.prepare("SELECT first_name, username FROM users WHERE telegram_id=?").bind(targetId).first();
+    const displayName = targetUser
+      ? `${targetUser.first_name || ""}${targetUser.username ? ` (@${targetUser.username})` : ""}`.trim()
+      : `ID ${targetId}`;
+
+    const res = await setUserCustomLimit(env, targetId, rawLimit);
+    if (!res.ok) {
+      await sendText(env, chatId, `❌ ${res.error}`);
+      return;
+    }
+
+    if (res.reset) {
+      const globalLimit = await getDailyLimit(env);
+      await sendText(env, chatId,
+        `✅ *Kuota Khusus Berhasil Dihapus!*\n\n` +
+        `• Pengguna: *${escapeHtml(displayName)}* (\`${targetId}\`)\n` +
+        `• Status: Mengikuti Kuota Umum Default (${globalLimit} pesan/hari)`
+      );
+      return;
+    }
+
+    const limitDesc = res.limit === "unlimited" ? "👑 Unlimited (Tanpa Batas)" : `${res.limit} pesan/hari`;
+    await sendText(env, chatId,
+      `✅ *Kuota Khusus Berhasil Disimpan!*\n\n` +
+      `• Pengguna: *${escapeHtml(displayName)}* (\`${targetId}\`)\n` +
+      `• Batas Kuota Baru: *${limitDesc}*\n\n` +
+      `Pengguna ini sekarang memiliki kuota pesan tersendiri yang berbeda dari pengguna lainnya.`
+    );
+    return;
+  }
+
+  if (
+    text.startsWith("/getkuotauser") ||
+    text.startsWith("/cekkuotauser") ||
+    text.startsWith("/userquota")
+  ) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length < 2) {
+      await sendText(env, chatId, "Gunakan format: `/getkuotauser <ID_TELEGRAM>`\nContoh: `/getkuotauser 123456789`");
+      return;
+    }
+    const targetId = parts[1].trim();
+    const targetUser = await env.DB.prepare("SELECT first_name, username, is_blocked, last_seen FROM users WHERE telegram_id=?").bind(targetId).first();
+    const displayName = targetUser
+      ? `${targetUser.first_name || ""}${targetUser.username ? ` (@${targetUser.username})` : ""}`.trim()
+      : `ID ${targetId}`;
+
+    const targetTz = await getUserTimezone(env, targetId);
+    const tzMeta = TIMEZONE_OPTIONS[targetTz] || { name: targetTz, short: targetTz, flag: "🌐" };
+    const row = await env.DB.prepare("SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?")
+      .bind(targetId, today(targetTz)).first();
+    const count = Number(row?.message_count || 0);
+
+    const effective = await getEffectiveUserLimit(env, targetId);
+    const limitLabel = effective.isUnlimited
+      ? "👑 Unlimited (Tanpa Batas)"
+      : `${effective.limit} pesan/hari ${effective.isCustom ? "(Khusus Personal)" : "(Kuota Umum Global)"}`;
+
+    const remaining = effective.isUnlimited ? "Unlimited" : `${Math.max(0, effective.limit - count)} pesan`;
+
+    await sendText(env, chatId,
+      `📊 *Informasi Kuota Pengguna:*\n\n` +
+      `• Pengguna: *${escapeHtml(displayName)}*\n` +
+      `• ID Telegram: \`${targetId}\`\n` +
+      `• Status Akun: ${targetUser?.is_blocked ? "❌ Diblokir" : "✅ Aktif"}\n` +
+      `• Batas Kuota: *${limitLabel}*\n` +
+      `• Terpakai Hari Ini: ${count} pesan\n` +
+      `• Sisa Kuota Hari Ini: ${remaining}\n` +
+      `• Zona Waktu: ${tzMeta.flag} ${tzMeta.name}\n\n` +
+      `Gunakan:\n` +
+      `• \`/setkuotauser ${targetId} <jumlah>\` untuk mengubah kuota\n` +
+      `• \`/resetkuotauser ${targetId}\` untuk mengembalikan ke default\n` +
+      `• \`/resetuser ${targetId}\` untuk reset pemakaian hari ini`
+    );
+    return;
+  }
+
+  if (
+    text.startsWith("/resetkuotauser") ||
+    text.startsWith("/deluserquota") ||
+    text.startsWith("/deluserlimit")
+  ) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length < 2) {
+      await sendText(env, chatId, "Gunakan format: `/resetkuotauser <ID_TELEGRAM>`\nContoh: `/resetkuotauser 123456789`");
+      return;
+    }
+    const targetId = parts[1].trim();
+    await setUserCustomLimit(env, targetId, "reset");
+    const globalLimit = await getDailyLimit(env);
+    await sendText(env, chatId, `✅ Kuota khusus untuk pengguna ID \`${targetId}\` telah dihapus. Pengguna kini mengikuti kuota umum (${globalLimit} pesan/hari).`);
+    return;
+  }
+
   // Pengaturan API Key oleh Admin
   if (text.startsWith("/setkey") || text.startsWith("/apikey")) {
     if (!admin) {
@@ -3363,24 +3578,38 @@ async function handleMessage(env, message) {
     const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz, flag: "🌐" };
     const row = await env.DB.prepare("SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?")
       .bind(userId, today(userTz)).first();
-    const limit = await getDailyLimit(env);
     const count = Number(row?.message_count || 0);
-    const remaining = Math.max(0, limit - count);
+    const effective = await getEffectiveUserLimit(env, userId);
 
     if (admin) {
       const isCustom = await hasCustomDailyLimit(env);
+      const globalLimit = await getDailyLimit(env);
       await sendText(env, chatId,
         `📊 *Status Penggunaan & Kuota (Akun Administrator)*\n\n` +
         `• Akun Anda: Tidak terbatas (Unlimited)\n` +
-        `• Kuota pengguna reguler: ${limit} pesan/hari (${isCustom ? "Kustom D1" : "Default Cloudflare"})\n` +
+        `• Kuota umum pengguna reguler: ${globalLimit} pesan/hari (${isCustom ? "Kustom D1" : "Default Cloudflare"})\n` +
         `• Zona waktu aktif: ${tzMeta.flag} ${tzMeta.name} (${userTz})\n` +
         `• Waktu lokal saat ini: ${formatUserDateTime(new Date(), userTz)}\n\n` +
-        `Gunakan /setkuota <jumlah> untuk mengubah batas kuota pengguna, atau /getkuota untuk melihat statistik lengkap.`
+        `Perintah Pengaturan Kuota:\n` +
+        `• /setkuota <jumlah> : Ubah kuota umum semua pengguna\n` +
+        `• /setkuotauser <ID> <jumlah> : Atur kuota khusus untuk 1 pengguna\n` +
+        `• /getkuotauser <ID> : Cek status kuota pengguna tertentu\n` +
+        `• /getkuota : Statistik ringkasan seluruh pengguna`
+      );
+    } else if (effective.isUnlimited) {
+      await sendText(env, chatId,
+        `📊 *Status Kuota Pesan Anda:*\n\n` +
+        `• Kuota Anda: 👑 **Khusus Unlimited (Tanpa Batas)**\n` +
+        `• Pesan terkirim hari ini: ${count} pesan\n` +
+        `• Zona waktu: ${tzMeta.flag} ${tzMeta.name}\n` +
+        `• Status: Anda memiliki kuota khusus tanpa batas dari administrator.`
       );
     } else {
+      const remaining = Math.max(0, effective.limit - count);
+      const customTag = effective.isCustom ? " _(Kuota Khusus Personal)_" : "";
       await sendText(env, chatId,
         `📊 *Kuota Penggunaan Anda Hari Ini:*\n\n` +
-        `• Terpakai: ${count}/${limit} pesan\n` +
+        `• Terpakai: ${count}/${effective.limit} pesan${customTag}\n` +
         `• Sisa kuota: ${remaining} pesan\n` +
         `• Zona waktu: ${tzMeta.flag} ${tzMeta.name}\n` +
         `• Reset kuota: Setiap hari pukul 00:00 ${tzMeta.short}`
@@ -3421,9 +3650,12 @@ async function handleMessage(env, message) {
         "• /setweb [main|katalog] <URL> : Atur URL Website\n" +
         "• /tambahweb <Nama> | <URL> : Tambah website lain ke daftar\n" +
         "• /hapusweb <Nama> : Hapus website lain dari daftar\n" +
-        "• /setkuota <JUMLAH> : Atur kuota pengguna non-admin\n" +
-        "• /getkuota : Cek batas kuota & statistik pemakaian\n" +
-        "• /resetkuota : Kembalikan batas kuota ke default\n" +
+        "• /setkuota <JUMLAH> : Atur kuota umum pengguna non-admin\n" +
+        "• /setkuotauser <ID> <JUMLAH> : Atur kuota khusus untuk 1 pengguna\n" +
+        "• /getkuotauser <ID> : Cek status kuota pengguna tertentu\n" +
+        "• /resetkuotauser <ID> : Kembalikan kuota user ke kuota umum\n" +
+        "• /getkuota : Cek batas kuota umum & statistik pemakaian\n" +
+        "• /resetkuota : Kembalikan batas kuota umum ke default\n" +
         "• /resetuser <ID> : Reset pemakaian user tertentu hari ini\n" +
         "• /setkey [KEY] : Ganti API Key Gemini\n" +
         "• /getkey : Cek API Key yang aktif\n" +
@@ -3493,9 +3725,9 @@ async function handleMessage(env, message) {
   }
   const userTz = await getUserTimezone(env, userId);
   if (!await allowed(env, userId, admin, userTz)) {
-    const limit = await getDailyLimit(env);
+    const effective = await getEffectiveUserLimit(env, userId);
     const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz };
-    await sendText(env, chatId, user.is_blocked ? "Akses Anda dibatasi administrator." : `Kuota harian Anda (${limit} pesan) telah habis. Coba lagi besok setelah reset harian pukul 00:00 ${tzMeta.short}.`);
+    await sendText(env, chatId, user.is_blocked ? "Akses Anda dibatasi administrator." : `Kuota harian Anda (${effective.limit} pesan) telah habis. Coba lagi besok setelah reset harian pukul 00:00 ${tzMeta.short}.`);
     return;
   }
 
@@ -3832,11 +4064,29 @@ small{color:#94a3b8}
   </div>
 
   <div class="panel">
-    <h3>Pengguna terbaru</h3>
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
+      <div>
+        <h3 style="margin:0 0 4px">👥 Daftar Pengguna &amp; Kuota Pesan Individual</h3>
+        <p class="muted" style="margin:0;font-size:13px">Kelola kuota pesan khusus per masing-masing akun, reset pemakaian hari ini, atau atur kuota tanpa batas.</p>
+      </div>
+      <div id="userStatsBadge" class="badge badge-blue">Memuat...</div>
+    </div>
     <div class="tablewrap">
       <table>
-        <thead><tr><th>ID Telegram</th><th>Nama</th><th>Username</th><th>Status</th></tr></thead>
-        <tbody id="list"></tbody>
+        <thead>
+          <tr>
+            <th>ID Telegram</th>
+            <th>Nama</th>
+            <th>Username</th>
+            <th>Hari Ini</th>
+            <th>Batas Kuota</th>
+            <th>Status</th>
+            <th style="text-align:center">Aksi</th>
+          </tr>
+        </thead>
+        <tbody id="list">
+          <tr><td colspan="7" class="muted" style="text-align:center;padding:16px">Memuat data pengguna...</td></tr>
+        </tbody>
       </table>
     </div>
   </div>
@@ -3971,11 +4221,83 @@ async function init() {
 
 async function loadUsers() {
   try {
-    const u = await api("/admin/api/users");
-    document.getElementById("list").innerHTML = u.users.map(x =>
-      '<tr><td>' + x.telegram_id + '</td><td>' + esc(x.first_name) + '</td><td>@' + esc(x.username) + '</td><td>' + (x.is_blocked ? '<span style="color:#f87171">Diblokir</span>' : '<span style="color:#34d399">Aktif</span>') + '</td></tr>'
-    ).join("");
-  } catch(e) {}
+    const res = await api("/admin/api/users");
+    const users = res.users || [];
+    const globalLimit = res.globalLimit || 30;
+    const badge = document.getElementById("userStatsBadge");
+    if (badge) badge.textContent = users.length + " Pengguna";
+
+    const tbody = document.getElementById("list");
+    if (!tbody) return;
+    if (users.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="7" class="muted" style="text-align:center;padding:16px">Belum ada data pengguna.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = users.map(x => {
+      let quotaBadge = '';
+      if (x.customLimit === 'unlimited') {
+        quotaBadge = '<span class="badge" style="background:#065f46;color:#6ee7b7">👑 Unlimited</span>';
+      } else if (x.customLimit !== null && x.customLimit !== undefined) {
+        quotaBadge = '<span class="badge" style="background:#1e3a8a;color:#93c5fd">Khusus: ' + esc(x.customLimit) + '/hari</span>';
+      } else {
+        quotaBadge = '<span class="badge" style="background:#1e293b;color:#94a3b8">Default (' + globalLimit + '/hari)</span>';
+      }
+
+      return '<tr>' +
+        '<td><code>' + esc(x.telegram_id) + '</code></td>' +
+        '<td><strong>' + esc(x.first_name || '-') + '</strong></td>' +
+        '<td>' + (x.username ? '@' + esc(x.username) : '<span class="muted">-</span>') + '</td>' +
+        '<td>' + (x.todayUsage || 0) + ' pesan</td>' +
+        '<td>' + quotaBadge + '</td>' +
+        '<td>' + (x.is_blocked ? '<span style="color:#f87171">Diblokir</span>' : '<span style="color:#34d399">Aktif</span>') + '</td>' +
+        '<td style="text-align:center;white-space:nowrap">' +
+          '<button data-id="' + esc(x.telegram_id) + '" data-name="' + esc(x.first_name || x.telegram_id) + '" data-curr="' + esc(x.customLimit || '') + '" onclick="editUserQuota(this.dataset.id, this.dataset.name, this.dataset.curr)" style="background:#2563eb;width:auto;margin:0 2px;padding:5px 9px;font-size:12px;border-radius:6px">⚙️ Kuota</button>' +
+          '<button data-id="' + esc(x.telegram_id) + '" onclick="resetUserUsage(this.dataset.id)" style="background:#475569;width:auto;margin:0 2px;padding:5px 9px;font-size:12px;border-radius:6px">🔄 Reset</button>' +
+        '</td>' +
+      '</tr>';
+    }).join("");
+  } catch(e) {
+    console.error("loadUsers error:", e);
+  }
+}
+
+async function editUserQuota(telegramId, name, currentVal) {
+  const promptVal = prompt(
+    "Atur batas kuota pesan khusus untuk " + name + " (ID: " + telegramId + "):\n\n" +
+    "• Masukkan angka (contoh: 50, 100, 500)\n" +
+    "• Masukkan 'unlimited' untuk akses tanpa batas\n" +
+    "• Masukkan 'reset' untuk mengembalikan ke kuota umum default",
+    currentVal || "100"
+  );
+  if (promptVal === null) return;
+  const val = promptVal.trim();
+  if (!val) return;
+
+  try {
+    await api("/admin/api/users/quota", {
+      method: "POST",
+      body: JSON.stringify({ telegram_id: telegramId, limit: val })
+    });
+    alert("Batas kuota pengguna berhasil diperbarui!");
+    await loadUsers();
+  } catch (e) {
+    alert("Gagal mengubah kuota: " + e.message);
+  }
+}
+
+async function resetUserUsage(telegramId) {
+  if (!confirm("Reset penggunaan pesan hari ini untuk ID: " + telegramId + " menjadi 0?")) return;
+  try {
+    await api("/admin/api/users/reset-usage", {
+      method: "POST",
+      body: JSON.stringify({ telegram_id: telegramId })
+    });
+    alert("Penggunaan pesan hari ini berhasil direset ke 0!");
+    await loadUsers();
+  } catch (e) {
+    alert("Gagal reset penggunaan: " + e.message);
+  }
 }
 
 let currentOtherWebsites = [];
@@ -4731,8 +5053,53 @@ async function adminApi(request, env, pathname, url) {
     return json({ users: users.n, messages: messages.n, active: active.n });
   }
   if (pathname === "/admin/api/users" && request.method === "GET") {
-    const { results } = await env.DB.prepare("SELECT telegram_id, username, first_name, is_blocked FROM users ORDER BY last_seen DESC LIMIT 100").all();
-    return json({ users: results });
+    const globalLimit = await getDailyLimit(env);
+    const { results } = await env.DB.prepare("SELECT telegram_id, username, first_name, is_blocked, last_seen FROM users ORDER BY last_seen DESC LIMIT 100").all();
+    const userList = results || [];
+
+    const customLimits = await env.DB.prepare("SELECT key, value FROM settings WHERE key LIKE 'user_limit_%'").all();
+    const limitMap = new Map();
+    (customLimits?.results || []).forEach(r => {
+      const uId = r.key.replace("user_limit_", "");
+      limitMap.set(uId, r.value);
+    });
+
+    const todayUsage = await env.DB.prepare("SELECT telegram_id, message_count FROM usage_daily WHERE usage_date=?").bind(today()).all();
+    const usageMap = new Map();
+    (todayUsage?.results || []).forEach(r => {
+      usageMap.set(r.telegram_id, r.message_count);
+    });
+
+    const enriched = userList.map(u => ({
+      telegram_id: u.telegram_id,
+      username: u.username,
+      first_name: u.first_name,
+      is_blocked: u.is_blocked,
+      last_seen: u.last_seen,
+      customLimit: limitMap.get(u.telegram_id) || null,
+      todayUsage: usageMap.get(u.telegram_id) || 0,
+      globalLimit
+    }));
+
+    return json({ users: enriched, globalLimit });
+  }
+
+  if (pathname === "/admin/api/users/quota" && request.method === "POST") {
+    const body = await request.json();
+    const telegramId = String(body.telegram_id || "").trim();
+    if (!telegramId) return json({ ok: false, error: "ID Telegram diperlukan." }, 400);
+    const limit = body.limit;
+    const res = await setUserCustomLimit(env, telegramId, limit);
+    return json(res);
+  }
+
+  if (pathname === "/admin/api/users/reset-usage" && request.method === "POST") {
+    const body = await request.json();
+    const telegramId = String(body.telegram_id || "").trim();
+    if (!telegramId) return json({ ok: false, error: "ID Telegram diperlukan." }, 400);
+    const targetTz = await getUserTimezone(env, telegramId);
+    await env.DB.prepare("DELETE FROM usage_daily WHERE telegram_id=? AND usage_date=?").bind(telegramId, today(targetTz)).run();
+    return json({ ok: true, telegram_id: telegramId });
   }
   if (pathname === "/admin/api/websites" && request.method === "GET") {
     const data = await getWebsites(env);
