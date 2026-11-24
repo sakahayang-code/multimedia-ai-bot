@@ -1,4 +1,5 @@
 import { telegram, sendText, sendPhoto, answerCallback, getTelegramFile, sendDocument } from "./lib/telegram.js";
+import { WA_INDEX_BASE64, WA_PACKAGE_BASE64 } from "./wa-gateway-source.js";
 import {
   getActiveGitHubToken,
   hasCustomGitHubToken,
@@ -1210,6 +1211,30 @@ async function handleWhatsAppMessage(env, payload) {
 async function handleWhatsAppWebhook(env, payload) {
   if (!payload || !payload.event) {
     return json({ ok: false, error: "Missing event in payload" }, 400);
+  }
+
+  if (payload.event === "register_gateway") {
+    const newUrl = String(payload.url || "").trim();
+    if (newUrl) {
+      await setWaGatewayConfig(env, newUrl, undefined);
+      await broadcastToAdmins(env,
+        "🎉 *WhatsApp Gateway Termux Berhasil Terhubung!*\n\n" +
+        `🌐 URL Gateway: \`${newUrl}\`\n` +
+        "✅ Gateway di ponsel Android Anda telah aktif & Cloudflare Tunnel terhubung.\n\n" +
+        "Silakan klik tombol di bawah untuk meminta QR Code dan menghubungkan WhatsApp Anda:",
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "📷 Minta QR Code WhatsApp", callback_data: "wa_scan_qr" }],
+              [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+            ]
+          }
+        }
+      );
+      return json({ ok: true, registered: newUrl });
+    }
+    return json({ ok: false, error: "URL is empty" }, 400);
   }
 
   if (payload.event === "connected") {
@@ -6326,6 +6351,90 @@ export default {
         console.error("WhatsApp webhook error:", e);
         return json({ ok: false, error: e.message }, 500);
       }
+    }
+    if (url.pathname === "/wa/files/package.json" && request.method === "GET") {
+      return new Response(atob(WA_PACKAGE_BASE64), {
+        headers: { "content-type": "application/json; charset=utf-8" }
+      });
+    }
+    if (url.pathname === "/wa/files/index.js" && request.method === "GET") {
+      return new Response(atob(WA_INDEX_BASE64), {
+        headers: { "content-type": "application/javascript; charset=utf-8" }
+      });
+    }
+    if (url.pathname === "/wa/setup" && request.method === "GET") {
+      const script = `#!/data/data/com.termux/files/usr/bin/bash
+set -e
+
+echo ""
+echo "=================================================="
+echo "  🚀 Pemasangan WhatsApp Gateway Multimediatama"
+echo "  (Termux Android • 100% Gratis Selamanya)"
+echo "=================================================="
+echo ""
+
+echo "📦 [1/5] Memeriksa paket Node.js, git & cloudflared..."
+pkg update -y || true
+pkg install nodejs-lts git cloudflared curl -y
+
+echo "📁 [2/5] Menyiapkan direktori aplikasi..."
+mkdir -p ~/wa-gateway
+cd ~/wa-gateway
+
+echo "⬇️ [3/5] Mengunduh kode bot WhatsApp..."
+curl -sL "${url.origin}/wa/files/package.json" -o package.json
+curl -sL "${url.origin}/wa/files/index.js" -o index.js
+
+cat <<'STARTSCRIPT' > ~/wa-gateway/start.sh
+#!/data/data/com.termux/files/usr/bin/bash
+cd ~/wa-gateway
+pkill -f "node index.js" || true
+pkill -f "cloudflared tunnel" || true
+nohup node index.js > ~/wa-gateway/gateway.log 2>&1 &
+sleep 2
+rm -f ~/wa-gateway/tunnel.log
+nohup cloudflared tunnel --url http://127.0.0.1:7860 > ~/wa-gateway/tunnel.log 2>&1 &
+echo "⏳ Menghubungkan tunnel ke Cloudflare (5-10 detik)..."
+for i in {1..20}; do
+  sleep 2
+  TUNNEL_URL=$(grep -o 'https://[-a-zA-Z0-9@:%._\\+~#=]*\\.trycloudflare\\.com' ~/wa-gateway/tunnel.log | head -n 1 || true)
+  if [ -n "$TUNNEL_URL" ]; then
+    break
+  fi
+done
+if [ -n "$TUNNEL_URL" ]; then
+  echo "🌐 URL: $TUNNEL_URL"
+  curl -s -X POST "${url.origin}/whatsapp/webhook" \\
+    -H "Content-Type: application/json" \\
+    -H "x-gateway-secret: multimedia-wa-secret-2026" \\
+    -d "{\\"event\\":\\"register_gateway\\",\\"url\\":\\"$TUNNEL_URL\\"}"
+  echo "✅ Terhubung otomatis ke Bot Telegram!"
+fi
+STARTSCRIPT
+chmod +x ~/wa-gateway/start.sh
+
+echo "⚙️ [4/5] Menginstal dependensi Baileys (1-2 menit)..."
+npm install --omit=dev
+
+echo "🚀 [5/5] Menjalankan server dan Cloudflare Tunnel..."
+bash ~/wa-gateway/start.sh
+
+echo ""
+echo "=================================================="
+echo "  🎉 PEMASANGAN SELESAI DENGAN SUKSES!"
+echo "=================================================="
+echo "Bot Telegram Anda telah otomatis menerima URL gateway ini."
+echo "Silakan buka Telegram, ketik /whatsapp lalu klik:"
+echo "📷 Minta QR Code WhatsApp"
+echo ""
+echo "💡 Catatan:"
+echo "Jika Termux tertutup atau HP restart, cukup ketik:"
+echo "bash ~/wa-gateway/start.sh"
+echo "=================================================="
+`;
+      return new Response(script, {
+        headers: { "content-type": "text/plain; charset=utf-8" }
+      });
     }
     return new Response("Multimediatama Ai Bot is running. See /health.", { status: 200 });
   }
