@@ -6389,11 +6389,13 @@ curl -sL "${url.origin}/wa/files/index.js" -o index.js
 
 cat <<'STARTSCRIPT' > ~/wa-gateway/start.sh
 #!/data/data/com.termux/files/usr/bin/bash
+termux-wake-lock || true
 cd ~/wa-gateway
 if [ ! -d ~/wa-gateway/node_modules/@whiskeysockets ]; then
   echo "⚙️ Menginstal dependensi Baileys..."
   npm install --omit=dev --allow-git=all
 fi
+pkill -f "daemon.sh" || true
 pkill -f "node index.js" || true
 pkill -f "cloudflared tunnel" || true
 nohup node index.js > ~/wa-gateway/gateway.log 2>&1 &
@@ -6401,21 +6403,49 @@ sleep 2
 rm -f ~/wa-gateway/tunnel.log
 nohup cloudflared tunnel --url http://127.0.0.1:7860 > ~/wa-gateway/tunnel.log 2>&1 &
 echo "⏳ Menghubungkan tunnel ke Cloudflare (5-10 detik)..."
-for i in {1..20}; do
+LAST_URL=""
+for i in {1..25}; do
   sleep 2
   TUNNEL_URL=$(grep -o 'https://[-a-zA-Z0-9@:%._\\+~#=]*\\.trycloudflare\\.com' ~/wa-gateway/tunnel.log | head -n 1 || true)
   if [ -n "$TUNNEL_URL" ]; then
+    LAST_URL="$TUNNEL_URL"
     break
   fi
 done
-if [ -n "$TUNNEL_URL" ]; then
-  echo "🌐 URL: $TUNNEL_URL"
+if [ -n "$LAST_URL" ]; then
+  echo "🌐 URL: $LAST_URL"
   curl -s -X POST "${url.origin}/whatsapp/webhook" \\
     -H "Content-Type: application/json" \\
     -H "x-gateway-secret: multimedia-wa-secret-2026" \\
-    -d "{\\"event\\":\\"register_gateway\\",\\"url\\":\\"$TUNNEL_URL\\"}"
+    -d "{\\"event\\":\\"register_gateway\\",\\"url\\":\\"$LAST_URL\\"}"
   echo "✅ Terhubung otomatis ke Bot Telegram!"
 fi
+
+cat <<'DAEMON' > ~/wa-gateway/daemon.sh
+#!/data/data/com.termux/files/usr/bin/bash
+LAST_REG=""
+while true; do
+  sleep 15
+  if ! pgrep -f "node index.js" > /dev/null; then
+    nohup node ~/wa-gateway/index.js >> ~/wa-gateway/gateway.log 2>&1 &
+  fi
+  if ! pgrep -f "cloudflared tunnel" > /dev/null; then
+    rm -f ~/wa-gateway/tunnel.log
+    nohup cloudflared tunnel --url http://127.0.0.1:7860 > ~/wa-gateway/tunnel.log 2>&1 &
+    sleep 6
+  fi
+  CURR_URL=$(grep -o 'https://[-a-zA-Z0-9@:%._\\+~#=]*\\.trycloudflare\\.com' ~/wa-gateway/tunnel.log | tail -n 1 || true)
+  if [ -n "$CURR_URL" ] && [ "$CURR_URL" != "$LAST_REG" ]; then
+    LAST_REG="$CURR_URL"
+    curl -s -X POST "${url.origin}/whatsapp/webhook" \\
+      -H "Content-Type: application/json" \\
+      -H "x-gateway-secret: multimedia-wa-secret-2026" \\
+      -d "{\\"event\\":\\"register_gateway\\",\\"url\\":\\"$CURR_URL\\"}" > /dev/null 2>&1 || true
+  fi
+done
+DAEMON
+chmod +x ~/wa-gateway/daemon.sh
+nohup bash ~/wa-gateway/daemon.sh > /dev/null 2>&1 &
 STARTSCRIPT
 chmod +x ~/wa-gateway/start.sh
 

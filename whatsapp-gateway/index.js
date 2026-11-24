@@ -104,19 +104,37 @@ async function connectToWhatsApp() {
 
       if (connection === "close") {
         const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const errMessage = lastDisconnect?.error?.message || "";
         const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+        const wasConnected = isConnected;
         isConnected = false;
         connectedUser = null;
         connectionStatus = "disconnected";
-        logger.warn({ statusCode, shouldReconnect }, "Koneksi WhatsApp tertutup");
+        logger.warn({ statusCode, errMessage, shouldReconnect, wasConnected }, "Koneksi WhatsApp tertutup");
 
-        await notifyWorker({
-          event: "disconnected",
-          reason: lastDisconnect?.error?.message || "Connection closed",
-          statusCode
-        });
+        // Hanya kirim notifikasi disconnected ke Telegram JIKA bot sebelumnya memang sudah aktif terhubung
+        // Jangan kirim notifikasi jika hanya sesi QR kedaluwarsa atau saat restart pairing (515)
+        if (wasConnected && statusCode !== 515 && statusCode !== DisconnectReason.restartRequired) {
+          await notifyWorker({
+            event: "disconnected",
+            reason: errMessage || "Connection closed",
+            statusCode
+          });
+        }
 
-        if (shouldReconnect) {
+        if (statusCode === 515 || statusCode === DisconnectReason.restartRequired) {
+          logger.info("Pairing berhasil / restart diperlukan, menghubungkan kembali langsung...");
+          setTimeout(connectToWhatsApp, 1000);
+        } else if (errMessage.includes("QR refs attempts ended") || statusCode === 408) {
+          logger.info("QR scan kedaluwarsa. Membersihkan dan menyiapkan sesi baru...");
+          currentQr = null;
+          currentQrBuffer = null;
+          try {
+            fs.rmSync(SESSION_DIR, { recursive: true, force: true });
+            fs.mkdirSync(SESSION_DIR, { recursive: true });
+          } catch {}
+          setTimeout(connectToWhatsApp, 2000);
+        } else if (shouldReconnect) {
           logger.info("Mencoba menghubungkan ulang ke WhatsApp dalam 5 detik...");
           setTimeout(connectToWhatsApp, 5000);
         } else {
@@ -269,7 +287,10 @@ app.get("/qr.png", requireSecret, async (req, res) => {
     if (currentQr) {
       currentQrBuffer = await qrcode.toBuffer(currentQr, { type: "png", margin: 2, width: 380 });
     } else {
-      return res.status(404).send("QR Code belum tersedia atau sedang dibuat. Silakan coba beberapa detik lagi.");
+      if (!sock || connectionStatus === "disconnected") {
+        connectToWhatsApp();
+      }
+      return res.status(404).send("QR Code sedang dibuat atau diperbarui. Silakan klik tombol Minta QR lagi dalam 3 detik.");
     }
   }
   res.setHeader("Content-Type", "image/png");
