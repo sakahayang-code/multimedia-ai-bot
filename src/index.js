@@ -1383,16 +1383,36 @@ async function setWaDocAllowedNumbers(env, list) {
   }
 }
 
-async function getWaConnectedLid(env) {
+async function getAllWaConnectedPhones(env) {
+  const phones = [];
   try {
     if (env.DB) {
-      const row = await env.DB.prepare("SELECT value FROM settings WHERE key='wa_connected_lid'").first();
-      if (row?.value) return String(row.value).replace(/\D/g, "");
+      const rows = await env.DB.prepare("SELECT key, value FROM settings WHERE key LIKE 'wa_connected_phone%'").all();
+      if (rows?.results) {
+        for (const r of rows.results) {
+          const norm = normalizePhoneNumber(r.value);
+          if (norm && !phones.includes(norm)) phones.push(norm);
+        }
+      }
     }
-  } catch (e) {
-    console.error("Gagal membaca wa_connected_lid:", e);
-  }
-  return null;
+  } catch {}
+  return phones;
+}
+
+async function getAllWaConnectedLids(env) {
+  const lids = [];
+  try {
+    if (env.DB) {
+      const rows = await env.DB.prepare("SELECT key, value FROM settings WHERE key LIKE 'wa_connected_lid%'").all();
+      if (rows?.results) {
+        for (const r of rows.results) {
+          const clean = String(r.value || "").replace(/\D/g, "");
+          if (clean && !lids.includes(clean)) lids.push(clean);
+        }
+      }
+    }
+  } catch {}
+  return lids;
 }
 
 async function isWaUserAllowedForDocs(env, fromPhone, incomingLid = null) {
@@ -1400,16 +1420,14 @@ async function isWaUserAllowedForDocs(env, fromPhone, incomingLid = null) {
   const cleanLid = incomingLid ? String(incomingLid).replace(/\D/g, "") : "";
   if (!cleanIncoming && !cleanLid) return false;
 
-  // 1. Nomor bot WhatsApp yang terhubung otomatis diizinkan (admin sendiri)
-  const connected = await getWaConnectedPhone(env);
-  if (connected && cleanIncoming && cleanIncoming === connected) return true;
+  // 1. Nomor-nomor bot WhatsApp yang terhubung otomatis diizinkan (admin sendiri)
+  const connectedPhones = await getAllWaConnectedPhones(env);
+  if (cleanIncoming && connectedPhones.includes(cleanIncoming)) return true;
 
-  // Cek apakah LID cocok dengan wa_connected_lid
-  const connectedLid = await getWaConnectedLid(env);
-  if (connectedLid) {
-    if (cleanLid && cleanLid === connectedLid) return true;
-    if (cleanIncoming && cleanIncoming === connectedLid) return true;
-  }
+  // Cek apakah LID cocok dengan salah satu bot WhatsApp yang terhubung
+  const connectedLids = await getAllWaConnectedLids(env);
+  if (cleanLid && connectedLids.includes(cleanLid)) return true;
+  if (cleanIncoming && connectedLids.includes(cleanIncoming)) return true;
 
   // 2. Admin Phone dari Environment Variable jika ada
   if (env.ADMIN_PHONE && cleanIncoming) {
@@ -1746,33 +1764,63 @@ async function handleWhatsAppWebhook(env, payload, origin) {
 
   if (payload.event === "connected") {
     const phone = payload.phone || payload.id;
+    const sessId = payload.session || "default";
+
     await env.DB.prepare(`
-      INSERT INTO settings(key, value) VALUES('wa_connected_phone', ?)
+      INSERT INTO settings(key, value) VALUES(?, ?)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value
-    `).bind(String(phone)).run();
+    `).bind(`wa_connected_phone_${sessId}`, String(phone)).run();
+
+    if (sessId === "default") {
+      await env.DB.prepare(`
+        INSERT INTO settings(key, value) VALUES('wa_connected_phone', ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+      `).bind(String(phone)).run();
+    }
+    if (sessId === "bot2") {
+      await env.DB.prepare(`
+        INSERT INTO settings(key, value) VALUES('wa_connected_phone_bot2', ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+      `).bind(String(phone)).run();
+    }
 
     if (payload.lid) {
       await env.DB.prepare(`
-        INSERT INTO settings(key, value) VALUES('wa_connected_lid', ?)
+        INSERT INTO settings(key, value) VALUES(?, ?)
         ON CONFLICT(key) DO UPDATE SET value=excluded.value
-      `).bind(String(payload.lid)).run();
+      `).bind(`wa_connected_lid_${sessId}`, String(payload.lid)).run();
+      if (sessId === "default") {
+        await env.DB.prepare(`
+          INSERT INTO settings(key, value) VALUES('wa_connected_lid', ?)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        `).bind(String(payload.lid)).run();
+      }
     }
 
+    const sessionLabel = payload.sessionName || (sessId === "bot2" ? "Bot WhatsApp Ke-2" : "Bot WhatsApp Utama");
     await broadcastToAdmins(env,
-      "🎉 *WhatsApp Berhasil Terhubung!*\n\n" +
+      `🎉 *${sessionLabel} Berhasil Terhubung!*\n\n` +
       `📱 Nomor HP: \`+${phone}\`\n` +
       `👤 Nama Akun: *${payload.name || "WhatsApp"}*\n\n` +
-      "✅ Bot AI Multimediatama sekarang aktif melayani pesan dari WhatsApp secara otomatis!",
+      "✅ Bot AI Multimediatama sekarang aktif melayani pesan dari akun WhatsApp ini secara otomatis!",
       { parse_mode: "Markdown" }
     );
     return json({ ok: true });
   }
 
   if (payload.event === "disconnected") {
-    await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_phone'").run();
-    await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_lid'").run();
+    const sessId = payload.session || "default";
+    if (sessId === "default") {
+      await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_phone'").run();
+      await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_lid'").run();
+      await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_phone_default'").run();
+    } else {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`wa_connected_phone_${sessId}`).run();
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`wa_connected_lid_${sessId}`).run();
+    }
+    const sessionLabel = payload.sessionName || (sessId === "bot2" ? "Bot WhatsApp Ke-2" : "Bot WhatsApp Utama");
     await broadcastToAdmins(env,
-      "⚠️ *Koneksi WhatsApp Terputus!*\n\n" +
+      `⚠️ *Koneksi ${sessionLabel} Terputus!*\n\n` +
       `Keterangan: ${payload.reason || "Koneksi tertutup"}\n\n` +
       "Ketik /whatsapp di Telegram untuk melihat status atau scan QR ulang.",
       { parse_mode: "Markdown" }
@@ -1805,7 +1853,7 @@ async function sendAdminWhatsAppMenu(env, chatId) {
 
   if (!url) {
     statusText =
-      "📱 *Integrasi WhatsApp Multi-Device (Baileys)*\n\n" +
+      "📱 *Integrasi WhatsApp Multi-Device (Multi-Bot)*\n\n" +
       "⚠️ *Status Gateway: Belum Dikonfigurasi*\n\n" +
       `🎯 *Mode Balasan:* ${modeBadge}\n` +
       `📝 *Kata Kunci Aktif:* \`${keywords.length}\` kata kunci\n` +
@@ -1821,7 +1869,7 @@ async function sendAdminWhatsAppMenu(env, chatId) {
     ];
   } else if (!status.ok) {
     statusText =
-      "📱 *Integrasi WhatsApp Multi-Device (Baileys)*\n\n" +
+      "📱 *Integrasi WhatsApp Multi-Device (Multi-Bot)*\n\n" +
       `🌐 *URL Gateway:* \`${url}\`\n` +
       `⚠️ *Status:* 🔴 Offline / Tidak Dapat Dihubungi\n` +
       `Keterangan: ${status.error || "Gagal terkoneksi"}\n\n` +
@@ -1836,10 +1884,61 @@ async function sendAdminWhatsAppMenu(env, chatId) {
       [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
     ];
+  } else if (Array.isArray(status.sessions) && status.sessions.length > 0) {
+    // Mode Multi-Session
+    const sessionDetails = [];
+    const actionRows = [];
+
+    for (let i = 0; i < status.sessions.length; i++) {
+      const s = status.sessions[i];
+      const sName = s.name || (s.id === "bot2" ? "Bot Kedua" : "Bot Utama");
+      const sId = s.id || `bot${i + 1}`;
+
+      if (s.connected) {
+        const phone = s.user?.phone || "Aktif";
+        const userName = s.user?.name || "WhatsApp Bot";
+        sessionDetails.push(
+          `🤖 *${i + 1}. ${sName}* (\`${sId}\`)\n` +
+          `• Status: 🟢 *TERHUBUNG*\n` +
+          `• Nomor: \`+${phone}\`\n` +
+          `• Akun: ${userName}`
+        );
+        actionRows.push([{ text: `🔌 Logout ${sName}`, callback_data: `wa_disconnect_${sId}` }]);
+      } else {
+        sessionDetails.push(
+          `🤖 *${i + 1}. ${sName}* (\`${sId}\`)\n` +
+          `• Status: 🟡 *MENUNGGU SCAN QR*\n` +
+          `• Keterangan: Belum terhubung`
+        );
+        actionRows.push([{ text: `📷 Scan QR ${sName}`, callback_data: `wa_scan_qr_${sId}` }]);
+      }
+    }
+
+    statusText =
+      "📱 *Integrasi WhatsApp Multi-Device (Multi-Bot)*\n\n" +
+      `🌐 *URL Gateway:* \`${url}\`\n` +
+      `🎯 *Mode Balasan:* ${modeBadge}\n` +
+      `📝 *Kata Kunci Aktif:* \`${keywords.length}\` kata kunci\n` +
+      `🔐 *Izin Akses Dokumen:* \`${allowedDocs.length}\` nomor diizinkan\n\n` +
+      "──────── *Status Sesi WhatsApp* ────────\n" +
+      sessionDetails.join("\n\n") + "\n" +
+      "────────────────────────────────────\n\n" +
+      (mode === "keyword_only"
+        ? "🔒 *Aturan Aktif:* Seluruh bot WhatsApp yang terhubung hanya membalas pesan yang cocok dengan kata kunci terdaftar. Pengambilan dokumen hanya dilayani bagi nomor yang diizinkan."
+        : "🤖 *Aturan Aktif:* Seluruh bot WhatsApp yang terhubung membalas semua pesan menggunakan AI Gemini. Pengambilan berkas fisik dokumen dibatasi hanya bagi nomor yang diizinkan.");
+
+    buttons = [
+      ...actionRows,
+      [{ text: mode === "keyword_only" ? "🔓 Ubah ke Mode Semua Pesan (AI)" : "🔒 Ubah ke Mode Hanya Kata Kunci", callback_data: "wa_toggle_mode" }],
+      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
+      [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }, { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }],
+      [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
+      [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
+    ];
   } else if (status.connected) {
     const phone = status.user?.phone || "Aktif";
     statusText =
-      "📱 *Integrasi WhatsApp Multi-Device (Baileys)*\n\n" +
+      "📱 *Integrasi WhatsApp Multi-Device (Multi-Bot)*\n\n" +
       `🌐 *URL Gateway:* \`${url}\`\n` +
       `🟢 *Status Koneksi:* **TERHUBUNG**\n` +
       `📱 *Nomor WhatsApp:* \`+${phone}\`\n` +
@@ -1852,16 +1951,17 @@ async function sendAdminWhatsAppMenu(env, chatId) {
         : "🤖 *Aturan Aktif:* Bot membalas semua pesan WhatsApp yang masuk menggunakan AI Gemini. Pengambilan berkas fisik dokumen dibatasi hanya bagi nomor yang diizinkan.");
 
     buttons = [
+      [{ text: "📷 Scan QR Bot Kedua", callback_data: "wa_scan_qr_bot2" }],
       [{ text: mode === "keyword_only" ? "🔓 Ubah ke Mode Semua Pesan (AI)" : "🔒 Ubah ke Mode Hanya Kata Kunci", callback_data: "wa_toggle_mode" }],
       [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }, { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }],
-      [{ text: "🔌 Logout WhatsApp", callback_data: "wa_disconnect" }],
+      [{ text: "🔌 Logout WhatsApp Utama", callback_data: "wa_disconnect_default" }],
       [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
     ];
   } else {
     statusText =
-      "📱 *Integrasi WhatsApp Multi-Device (Baileys)*\n\n" +
+      "📱 *Integrasi WhatsApp Multi-Device (Multi-Bot)*\n\n" +
       `🌐 *URL Gateway:* \`${url}\`\n` +
       `🟡 *Status Koneksi:* **MENUNGGU SCAN QR CODE**\n\n` +
       `🎯 *Mode Balasan:* ${modeBadge}\n` +
@@ -1870,7 +1970,7 @@ async function sendAdminWhatsAppMenu(env, chatId) {
       "Klik tombol **📷 Minta QR Code WhatsApp** di bawah untuk menampilkan QR Code langsung di chat ini, lalu scan dari aplikasi WhatsApp di HP Anda.";
 
     buttons = [
-      [{ text: "📷 Minta QR Code WhatsApp", callback_data: "wa_scan_qr" }],
+      [{ text: "📷 Minta QR Code WhatsApp", callback_data: "wa_scan_qr_default" }],
       [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "🔄 Cek Status Koneksi", callback_data: "wa_refresh_status" }],
       [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
@@ -3211,8 +3311,8 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
-  // Scan QR Code WhatsApp
-  if (data === "wa_scan_qr") {
+  // Scan QR Code WhatsApp (Multi-Bot: wa_scan_qr, wa_scan_qr_default, wa_scan_qr_bot2)
+  if (data === "wa_scan_qr" || data.startsWith("wa_scan_qr_")) {
     if (!admin) {
       await answerCallback(env, query.id, "Khusus administrator!", true);
       return;
@@ -3223,10 +3323,13 @@ async function handleCallbackQuery(env, query) {
       await sendAdminWhatsAppMenu(env, chatId);
       return;
     }
-    await answerCallback(env, query.id, "Mengambil QR Code WhatsApp...");
+    const sessId = data.startsWith("wa_scan_qr_") ? data.replace("wa_scan_qr_", "") : "default";
+    const sessionLabel = sessId === "bot2" ? "Bot Kedua" : "Bot Utama";
+
+    await answerCallback(env, query.id, `Mengambil QR Code ${sessionLabel}...`);
 
     try {
-      const res = await fetch(`${url}/qr.png`, {
+      const res = await fetch(`${url}/qr.png?session=${sessId}`, {
         headers: { "x-gateway-secret": secret },
         signal: AbortSignal.timeout(10000)
       });
@@ -3234,8 +3337,8 @@ async function handleCallbackQuery(env, query) {
       if (res.ok && (res.headers.get("content-type") || "").includes("image")) {
         const qrBytes = await res.arrayBuffer();
         await sendPhoto(env, chatId, qrBytes,
-          "📷 *Scan QR Code WhatsApp*\n\n" +
-          "1. Buka aplikasi WhatsApp di HP Anda.\n" +
+          `📷 *Scan QR Code WhatsApp (${sessionLabel})*\n\n` +
+          "1. Buka aplikasi WhatsApp di HP yang ingin dijadikan bot.\n" +
           "2. Masuk ke **Menu (Titik 3) > Perangkat Tertaut > Tautkan Perangkat**.\n" +
           "3. Arahkan kamera HP ke gambar QR Code di atas.\n\n" +
           "⏱️ *QR Code berlaku selama ~30-60 detik.* Jika habis waktu, klik tombol **🔄 Minta QR Baru** di bawah.",
@@ -3243,7 +3346,7 @@ async function handleCallbackQuery(env, query) {
             parse_mode: "Markdown",
             reply_markup: {
               inline_keyboard: [
-                [{ text: "🔄 Minta QR Baru", callback_data: "wa_scan_qr" }],
+                [{ text: "🔄 Minta QR Baru", callback_data: `wa_scan_qr_${sessId}` }],
                 [{ text: "🔄 Cek Status Terhubung", callback_data: "wa_refresh_status" }],
                 [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
               ]
@@ -3255,11 +3358,11 @@ async function handleCallbackQuery(env, query) {
 
       const errText = await res.text();
       await sendText(env, chatId,
-        `⚠️ *QR Code Belum Tersedia*\n\n${errText || "Sedang menginisialisasi sesi WhatsApp. Silakan klik tombol di bawah untuk mencoba lagi dalam 5-10 detik."}`,
+        `⚠️ *QR Code ${sessionLabel} Belum Tersedia*\n\n${errText || "Sedang menginisialisasi sesi WhatsApp. Silakan klik tombol di bawah untuk mencoba lagi dalam 5-10 detik."}`,
         {
           reply_markup: {
             inline_keyboard: [
-              [{ text: "🔄 Coba Lagi", callback_data: "wa_scan_qr" }],
+              [{ text: "🔄 Coba Lagi", callback_data: `wa_scan_qr_${sessId}` }],
               [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
             ]
           }
@@ -3269,7 +3372,7 @@ async function handleCallbackQuery(env, query) {
       await sendText(env, chatId, `⚠️ Gagal menghubungi gateway WhatsApp: ${err.message}`, {
         reply_markup: {
           inline_keyboard: [
-            [{ text: "🔄 Coba Lagi", callback_data: "wa_scan_qr" }],
+            [{ text: "🔄 Coba Lagi", callback_data: `wa_scan_qr_${sessId}` }],
             [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
           ]
         }
@@ -3278,8 +3381,8 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
-  // Putuskan Koneksi WhatsApp (Logout)
-  if (data === "wa_disconnect") {
+  // Putuskan Koneksi WhatsApp (Logout) - Multi-Bot: wa_disconnect, wa_disconnect_default, wa_disconnect_bot2
+  if (data === "wa_disconnect" || data.startsWith("wa_disconnect_")) {
     if (!admin) {
       await answerCallback(env, query.id, "Khusus administrator!", true);
       return;
@@ -3289,29 +3392,37 @@ async function handleCallbackQuery(env, query) {
       await answerCallback(env, query.id, "URL Gateway belum diatur!", true);
       return;
     }
-    await answerCallback(env, query.id, "Memutuskan sesi WhatsApp...");
+    const sessId = data.startsWith("wa_disconnect_") ? data.replace("wa_disconnect_", "") : "default";
+    const sessionLabel = sessId === "bot2" ? "Bot Kedua" : "Bot Utama";
+
+    await answerCallback(env, query.id, `Memutuskan sesi ${sessionLabel}...`);
     try {
-      const res = await fetch(`${url}/logout`, {
+      const res = await fetch(`${url}/logout?session=${sessId}`, {
         method: "POST",
         headers: { "x-gateway-secret": secret },
         signal: AbortSignal.timeout(8000)
       });
       const d = await res.json().catch(() => ({}));
-      await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_phone'").run();
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`wa_connected_phone_${sessId}`).run();
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`wa_connected_lid_${sessId}`).run();
+      if (sessId === "default") {
+        await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_phone'").run();
+        await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_lid'").run();
+      }
       await sendText(env, chatId,
-        "🔌 *Koneksi WhatsApp Berhasil Diputuskan*\n\n" +
+        `🔌 *Koneksi ${sessionLabel} Berhasil Diputuskan*\n\n` +
         (d.message || "Sesi autentikasi telah dihapus. Anda dapat scan QR baru kapan saja untuk menghubungkan kembali."),
         {
           reply_markup: {
             inline_keyboard: [
-              [{ text: "📷 Scan QR Baru", callback_data: "wa_scan_qr" }],
+              [{ text: `📷 Scan QR ${sessionLabel}`, callback_data: `wa_scan_qr_${sessId}` }],
               [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
             ]
           }
         }
       );
     } catch (e) {
-      await sendText(env, chatId, "⚠️ Gagal memutuskan koneksi: " + e.message);
+      await sendText(env, chatId, `⚠️ Gagal memutuskan koneksi ${sessionLabel}: ` + e.message);
     }
     return;
   }
