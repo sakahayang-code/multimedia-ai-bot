@@ -6380,6 +6380,8 @@ pkg install nodejs-lts git cloudflared curl -y
 echo "📁 [2/5] Menyiapkan direktori aplikasi..."
 mkdir -p ~/wa-gateway
 cd ~/wa-gateway
+echo "allow-git=all" > ~/.npmrc
+echo "allow-git=all" > ~/wa-gateway/.npmrc
 
 echo "⬇️ [3/5] Mengunduh kode bot WhatsApp..."
 curl -sL "${url.origin}/wa/files/package.json" -o package.json
@@ -6388,6 +6390,10 @@ curl -sL "${url.origin}/wa/files/index.js" -o index.js
 cat <<'STARTSCRIPT' > ~/wa-gateway/start.sh
 #!/data/data/com.termux/files/usr/bin/bash
 cd ~/wa-gateway
+if [ ! -d ~/wa-gateway/node_modules/@whiskeysockets ]; then
+  echo "⚙️ Menginstal dependensi Baileys..."
+  npm install --omit=dev --allow-git=all
+fi
 pkill -f "node index.js" || true
 pkill -f "cloudflared tunnel" || true
 nohup node index.js > ~/wa-gateway/gateway.log 2>&1 &
@@ -6414,7 +6420,7 @@ STARTSCRIPT
 chmod +x ~/wa-gateway/start.sh
 
 echo "⚙️ [4/5] Menginstal dependensi Baileys (1-2 menit)..."
-npm install --omit=dev
+npm install --omit=dev --allow-git=all
 
 echo "🚀 [5/5] Menjalankan server dan Cloudflare Tunnel..."
 bash ~/wa-gateway/start.sh
