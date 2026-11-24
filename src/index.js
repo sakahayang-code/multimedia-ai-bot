@@ -1383,23 +1383,49 @@ async function setWaDocAllowedNumbers(env, list) {
   }
 }
 
-async function isWaUserAllowedForDocs(env, fromPhone) {
+async function getWaConnectedLid(env) {
+  try {
+    if (env.DB) {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key='wa_connected_lid'").first();
+      if (row?.value) return String(row.value).replace(/\D/g, "");
+    }
+  } catch (e) {
+    console.error("Gagal membaca wa_connected_lid:", e);
+  }
+  return null;
+}
+
+async function isWaUserAllowedForDocs(env, fromPhone, incomingLid = null) {
   const cleanIncoming = normalizePhoneNumber(fromPhone);
-  if (!cleanIncoming) return false;
+  const cleanLid = incomingLid ? String(incomingLid).replace(/\D/g, "") : "";
+  if (!cleanIncoming && !cleanLid) return false;
 
   // 1. Nomor bot WhatsApp yang terhubung otomatis diizinkan (admin sendiri)
   const connected = await getWaConnectedPhone(env);
-  if (connected && cleanIncoming === connected) return true;
+  if (connected && cleanIncoming && cleanIncoming === connected) return true;
+
+  // Cek apakah LID cocok dengan wa_connected_lid
+  const connectedLid = await getWaConnectedLid(env);
+  if (connectedLid) {
+    if (cleanLid && cleanLid === connectedLid) return true;
+    if (cleanIncoming && cleanIncoming === connectedLid) return true;
+  }
 
   // 2. Admin Phone dari Environment Variable jika ada
-  if (env.ADMIN_PHONE) {
+  if (env.ADMIN_PHONE && cleanIncoming) {
     const adminPhones = String(env.ADMIN_PHONE).split(",").map(p => normalizePhoneNumber(p));
     if (adminPhones.includes(cleanIncoming)) return true;
   }
 
-  // 3. Nomor yang terdaftar di whitelist database
+  // 3. Nomor/LID yang terdaftar di whitelist database
   const allowedList = await getWaDocAllowedNumbers(env);
-  return allowedList.some(item => normalizePhoneNumber(item.phone) === cleanIncoming);
+  return allowedList.some(item => {
+    const p = normalizePhoneNumber(item.phone);
+    if (cleanIncoming && p === cleanIncoming) return true;
+    if (cleanLid && (item.phone === cleanLid || p === cleanLid)) return true;
+    if (cleanIncoming && item.phone === cleanIncoming) return true;
+    return false;
+  });
 }
 
 async function sendAdminWaDocAccessMenu(env, chatId) {
@@ -1496,22 +1522,33 @@ async function sendAdminWaKeywordsMenu(env, chatId) {
 
 async function handleWhatsAppMessage(env, payload, origin) {
   try {
-    const fromPhone = normalizePhoneNumber(payload.from);
+    const effectivePhone = payload.realPhone || payload.from;
+    const fromPhone = normalizePhoneNumber(effectivePhone);
+    const incomingLid = payload.lid ? String(payload.lid).replace(/\D/g, "") : (String(payload.from || "").length >= 14 ? String(payload.from).replace(/\D/g, "") : null);
     const text = (payload.text || "").trim();
     const pushName = payload.name || "Pengguna WhatsApp";
-    if (!fromPhone || !text) return null;
+    if (!fromPhone && !incomingLid) return null;
+    if (!text) return null;
 
     const replyMode = await getWaReplyMode(env);
     const keywords = await getWaKeywords(env);
     const waConfig = await getWaGatewayConfig(env);
-    const isDocPermitted = await isWaUserAllowedForDocs(env, fromPhone);
+    const isDocPermitted = await isWaUserAllowedForDocs(env, fromPhone, incomingLid);
     const workerOrigin = origin || "https://multimedia-ai-bot.info-sakahayang.workers.dev";
     const secretKey = waConfig.secret || "multimedia-wa-secret-2026";
 
     // Helper untuk pesan penolakan akses dokumen jika tidak diizinkan
     const getAccessDeniedReply = async () => {
+      let displayId = fromPhone;
+      if (fromPhone && fromPhone.length <= 13) {
+        displayId = `+${fromPhone}`;
+      } else if (incomingLid) {
+        displayId = `ID Akun: ${incomingLid}`;
+      } else {
+        displayId = `ID: ${fromPhone}`;
+      }
       let msg = `⛔ *Akses Dokumen Dibatasi*\n\n` +
-        `Maaf ${pushName}, nomor WhatsApp Anda (+${fromPhone}) belum terdaftar sebagai pengguna yang diizinkan untuk mengakses atau mengunduh arsip dokumen bot.\n\n` +
+        `Maaf ${pushName}, nomor/akun WhatsApp Anda (${displayId}) belum terdaftar sebagai pengguna yang diizinkan untuk mengakses atau mengunduh arsip dokumen bot.\n\n` +
         `Silakan hubungi administrator untuk meminta izin akses dokumen.`;
       const disclaimer = await getWaAiDisclaimer(env);
       if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
@@ -1714,6 +1751,13 @@ async function handleWhatsAppWebhook(env, payload, origin) {
       ON CONFLICT(key) DO UPDATE SET value=excluded.value
     `).bind(String(phone)).run();
 
+    if (payload.lid) {
+      await env.DB.prepare(`
+        INSERT INTO settings(key, value) VALUES('wa_connected_lid', ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+      `).bind(String(payload.lid)).run();
+    }
+
     await broadcastToAdmins(env,
       "🎉 *WhatsApp Berhasil Terhubung!*\n\n" +
       `📱 Nomor HP: \`+${phone}\`\n` +
@@ -1726,6 +1770,7 @@ async function handleWhatsAppWebhook(env, payload, origin) {
 
   if (payload.event === "disconnected") {
     await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_phone'").run();
+    await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_lid'").run();
     await broadcastToAdmins(env,
       "⚠️ *Koneksi WhatsApp Terputus!*\n\n" +
       `Keterangan: ${payload.reason || "Koneksi tertutup"}\n\n` +

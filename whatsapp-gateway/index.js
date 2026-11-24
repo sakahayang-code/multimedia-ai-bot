@@ -155,9 +155,11 @@ async function connectToWhatsApp() {
         connectionStatus = "connected";
 
         const phone = (sock.user?.id || "").split(":")[0] || (sock.user?.id || "").split("@")[0];
+        const lid = (sock.user?.lid || "").split(":")[0] || (sock.user?.lid || "").split("@")[0];
         connectedUser = {
           id: sock.user?.id,
           phone,
+          lid,
           name: sock.user?.name || "WhatsApp User"
         };
 
@@ -166,6 +168,7 @@ async function connectToWhatsApp() {
         await notifyWorker({
           event: "connected",
           phone,
+          lid,
           id: sock.user?.id,
           name: sock.user?.name || "Admin WhatsApp"
         });
@@ -192,9 +195,45 @@ async function connectToWhatsApp() {
 
         if (!messageText.trim()) continue;
 
-        const phone = jid.split("@")[0];
+        // Resolusi nomor telepon asli vs LID (Linked Identity JID)
+        let realPhone = "";
+        let senderLid = "";
+
+        if (jid.endsWith("@s.whatsapp.net")) {
+          realPhone = jid.split("@")[0].split(":")[0];
+        } else if (jid.endsWith("@lid")) {
+          senderLid = jid.split("@")[0].split(":")[0];
+        }
+
+        // 1. Cek remoteJidAlt / participantAlt di m.key (Baileys v6.7+/v7)
+        const altJid = m.key?.remoteJidAlt || m.key?.participantAlt;
+        if (altJid) {
+          if (altJid.includes("@s.whatsapp.net")) {
+            realPhone = altJid.split("@")[0].split(":")[0];
+          } else if (altJid.includes("@lid") && !senderLid) {
+            senderLid = altJid.split("@")[0].split(":")[0];
+          }
+        }
+
+        // 2. Cek senderPn / participantPn jika tersedia
+        const pnJid = m.key?.senderPn || m.senderPn || m.key?.participantPn || m.participantPn;
+        if (pnJid && !realPhone) {
+          realPhone = pnJid.split("@")[0].split(":")[0];
+        }
+
+        // 3. Cek lidMapping jika ada dan remoteJid adalah @lid
+        if (!realPhone && senderLid && sock.signalRepository?.lidMapping?.getPNForLID) {
+          try {
+            const mappedPn = await sock.signalRepository.lidMapping.getPNForLID(jid);
+            if (mappedPn) {
+              realPhone = mappedPn.split("@")[0].split(":")[0];
+            }
+          } catch {}
+        }
+
+        const phone = realPhone || senderLid || jid.split("@")[0].split(":")[0];
         const pushName = m.pushName || "Pengguna WhatsApp";
-        logger.info({ from: phone, text: messageText }, "Pesan WhatsApp masuk");
+        logger.info({ from: phone, realPhone, lid: senderLid, text: messageText }, "Pesan WhatsApp masuk");
 
         // Kirim indikator sedang mengetik (typing indicator)
         try {
@@ -205,6 +244,8 @@ async function connectToWhatsApp() {
         const workerRes = await notifyWorker({
           event: "message",
           from: phone,
+          realPhone: realPhone || undefined,
+          lid: senderLid || undefined,
           jid,
           name: pushName,
           text: messageText,
