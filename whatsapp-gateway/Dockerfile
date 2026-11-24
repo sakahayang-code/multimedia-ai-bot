@@ -2,14 +2,17 @@ FROM node:22-alpine
 
 WORKDIR /app
 
-# Install dependensi (gunakan npm install agar tidak mewajibkan package-lock.json)
+# Install dependensi git dan sertifikat untuk Baileys libsignal
+RUN apk add --no-cache git ca-certificates && \
+    git config --global url."https://github.com/".insteadOf ssh://git@github.com/ && \
+    git config --global url."https://".insteadOf git:// && \
+    git config --global http.sslVerify false
+
 COPY package*.json ./
 RUN npm install --omit=dev
 
-# Copy source code
 COPY . .
 
-# Buat folder sesi dan beri izin baca/tulis penuh (kompatibel Hugging Face non-root user 1000 & Docker)
 RUN mkdir -p /app/auth_info_baileys && chmod -R 777 /app
 
 ENV PORT=7860
