@@ -1133,6 +1133,142 @@ async function getEffectiveUserLimit(env, userId) {
   };
 }
 
+async function sendAdminUserQuotaMenu(env, chatId, page = 1) {
+  const limit = 6;
+  const offset = (page - 1) * limit;
+  const totalUsersRow = await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first();
+  const total = Number(totalUsersRow?.n || 0);
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const globalLimit = await getDailyLimit(env);
+  const isCustomGlobal = await hasCustomDailyLimit(env);
+
+  const { results } = await env.DB.prepare(
+    "SELECT telegram_id, username, first_name, is_blocked, last_seen FROM users ORDER BY last_seen DESC LIMIT ? OFFSET ?"
+  ).bind(limit, offset).all();
+  const users = results || [];
+
+  let text =
+    `📊 *Pengaturan Kuota Harian Pengguna*\n\n` +
+    `Silakan klik salah satu nama pengguna di bawah ini untuk mengatur batas kuota pesan hariannya secara individual.\n\n` +
+    `• 🌐 *Kuota Umum Global:* ${globalLimit} pesan/hari (${isCustomGlobal ? "Kustom D1" : "Default Cloudflare"})\n` +
+    `• 👥 *Total Pengguna:* ${total} orang\n` +
+    `• 📄 *Halaman:* ${page} dari ${totalPages}\n\n`;
+
+  if (users.length === 0) {
+    text += `_Belum ada data pengguna yang terdaftar di database bot._\n`;
+  } else {
+    text += `*Daftar Nama Pengguna:*\n`;
+    for (let i = 0; i < users.length; i++) {
+      const u = users[i];
+      const num = offset + i + 1;
+      const effective = await getEffectiveUserLimit(env, u.telegram_id);
+      const name = u.first_name || (u.username ? `@${u.username}` : `ID ${u.telegram_id}`);
+      const limitTag = effective.isUnlimited
+        ? "👑 Unlimited"
+        : (effective.isCustom ? `⭐ ${effective.limit}/hari (Khusus)` : `${effective.limit}/hari`);
+      text += `${num}. *${escapeHtml(name)}* — ${limitTag}\n`;
+    }
+    text += `\n_Klik tombol pengguna di bawah untuk mengatur kuotanya:_`;
+  }
+
+  const inlineKeyboard = [];
+
+  // Tombol untuk masing-masing user
+  users.forEach((u) => {
+    const name = u.first_name || (u.username ? `@${u.username}` : u.telegram_id);
+    const shortName = name.length > 20 ? name.slice(0, 18) + ".." : name;
+    inlineKeyboard.push([
+      { text: `👤 ${shortName} (Atur Kuota)`, callback_data: `q_user_${u.telegram_id}` }
+    ]);
+  });
+
+  // Navigasi pagination
+  const navRow = [];
+  if (page > 1) {
+    navRow.push({ text: "⬅️ Sebelumnya", callback_data: `menu_quotas_p${page - 1}` });
+  }
+  if (page < totalPages) {
+    navRow.push({ text: "Berikutnya ➡️", callback_data: `menu_quotas_p${page + 1}` });
+  }
+  if (navRow.length > 0) inlineKeyboard.push(navRow);
+
+  // Opsi kuota umum
+  inlineKeyboard.push([
+    { text: "🌐 Atur Kuota Umum (Semua User)", callback_data: "edit_global_quota" }
+  ]);
+
+  // Tombol navigasi panel
+  inlineKeyboard.push([
+    { text: "👑 Panel Admin", callback_data: "menu_admin" },
+    { text: "🔙 Menu Utama", callback_data: "menu_home" }
+  ]);
+
+  await sendText(env, chatId, text, {
+    reply_markup: { inline_keyboard: inlineKeyboard }
+  });
+}
+
+async function sendUserQuotaDetailMenu(env, chatId, targetId) {
+  const targetUser = await env.DB.prepare("SELECT telegram_id, username, first_name, is_blocked FROM users WHERE telegram_id=?").bind(targetId).first();
+  const displayName = targetUser
+    ? `${targetUser.first_name || ""}${targetUser.username ? ` (@${targetUser.username})` : ""}`.trim()
+    : `ID ${targetId}`;
+
+  const effective = await getEffectiveUserLimit(env, targetId);
+  const targetTz = await getUserTimezone(env, targetId);
+  const tzMeta = TIMEZONE_OPTIONS[targetTz] || { name: targetTz, short: targetTz, flag: "🌐" };
+  const globalLimit = await getDailyLimit(env);
+
+  const row = await env.DB.prepare("SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?")
+    .bind(targetId, today(targetTz)).first();
+  const count = Number(row?.message_count || 0);
+
+  const quotaLabel = effective.isUnlimited
+    ? "👑 Unlimited (Tanpa Batas)"
+    : `${effective.limit} pesan/hari ${effective.isCustom ? "⭐ (Khusus Personal)" : `(Mengikuti Kuota Umum ${globalLimit}/hari)`}`;
+
+  const remaining = effective.isUnlimited ? "Tanpa Batas" : `${Math.max(0, effective.limit - count)} pesan`;
+
+  const text =
+    `⚙️ *Pengaturan Kuota Pengguna*\n\n` +
+    `• 👤 *Nama Pengguna:* *${escapeHtml(displayName)}*\n` +
+    `• 🆔 *ID Telegram:* \`${targetId}\`\n` +
+    `• 📊 *Batas Kuota Saat Ini:* *${quotaLabel}*\n` +
+    `• 💬 *Pesan Terpakai Hari Ini:* ${count} pesan\n` +
+    `• ⏳ *Sisa Kuota Hari Ini:* ${remaining}\n` +
+    `• 🌐 *Zona Waktu:* ${tzMeta.flag} ${tzMeta.name}\n\n` +
+    `Pilih kuota cepat di bawah ini atau klik **✏️ Masukkan Angka Manual**:`;
+
+  const keyboard = [
+    [
+      { text: "25 / hari", callback_data: `sq_${targetId}_25` },
+      { text: "50 / hari", callback_data: `sq_${targetId}_50` },
+      { text: "100 / hari", callback_data: `sq_${targetId}_100` }
+    ],
+    [
+      { text: "200 / hari", callback_data: `sq_${targetId}_200` },
+      { text: "500 / hari", callback_data: `sq_${targetId}_500` },
+      { text: "👑 Unlimited", callback_data: `sq_${targetId}_unlimited` }
+    ],
+    [
+      { text: "✏️ Masukkan Angka Manual", callback_data: `sq_manual_${targetId}` }
+    ],
+    [
+      { text: `↩️ Kembalikan ke Kuota Umum (${globalLimit}/hr)`, callback_data: `sq_${targetId}_reset` }
+    ],
+    [
+      { text: `🔄 Reset Pemakaian Hari Ini (${count} ➔ 0)`, callback_data: `sq_resetusage_${targetId}` }
+    ],
+    [
+      { text: "🔙 Kembali ke Daftar Pengguna", callback_data: "edit_quota" }
+    ]
+  ];
+
+  await sendText(env, chatId, text, {
+    reply_markup: { inline_keyboard: keyboard }
+  });
+}
+
 async function getUserRole(env, userId) {
   try {
     if (env.DB) {
@@ -2327,8 +2463,90 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
-  // Aksi Admin: Atur Kuota
-  if (data === "edit_quota") {
+  // Aksi Admin: Atur Kuota Pengguna (Menampilkan Daftar Pengguna)
+  if (data === "edit_quota" || data.startsWith("menu_quotas_p")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    let page = 1;
+    if (data.startsWith("menu_quotas_p")) {
+      page = Math.max(1, parseInt(data.replace("menu_quotas_p", ""), 10) || 1);
+    }
+    await sendAdminUserQuotaMenu(env, chatId, page);
+    return;
+  }
+
+  // Aksi Admin: Buka Menu Pengaturan Kuota untuk Pengguna Tertentu
+  if (data.startsWith("q_user_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const targetId = data.replace("q_user_", "");
+    await sendUserQuotaDetailMenu(env, chatId, targetId);
+    return;
+  }
+
+  // Aksi Admin: Aksi Pengaturan Kuota Cepat (sq_)
+  if (data.startsWith("sq_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+
+    if (data.startsWith("sq_manual_")) {
+      await answerCallback(env, query.id);
+      const targetId = data.replace("sq_manual_", "");
+      await env.DB.prepare(`
+        INSERT INTO settings(key, value) VALUES(?, ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+      `).bind(`admin_state_${userId}`, `awaiting_user_quota_${targetId}`).run();
+
+      const targetUser = await env.DB.prepare("SELECT first_name, username FROM users WHERE telegram_id=?").bind(targetId).first();
+      const displayName = targetUser
+        ? `${targetUser.first_name || ""}${targetUser.username ? ` (@${targetUser.username})` : ""}`.trim()
+        : `ID ${targetId}`;
+
+      await sendText(env, chatId,
+        `✏️ *Masukkan Kuota Khusus Pengguna*\n\n` +
+        `• Pengguna: *${escapeHtml(displayName)}* (\`${targetId}\`)\n\n` +
+        `Silakan ketikkan angka kuota baru yang Anda inginkan (contoh: 75, 150, 1000) atau ketik 'unlimited'.\n\n` +
+        `• Ketik /cancel untuk membatalkan.`
+      );
+      return;
+    }
+
+    if (data.startsWith("sq_resetusage_")) {
+      const targetId = data.replace("sq_resetusage_", "");
+      const targetTz = await getUserTimezone(env, targetId);
+      await env.DB.prepare("DELETE FROM usage_daily WHERE telegram_id=? AND usage_date=?").bind(targetId, today(targetTz)).run();
+      await answerCallback(env, query.id, "Pemakaian pesan hari ini berhasil direset ke 0!", true);
+      await sendUserQuotaDetailMenu(env, chatId, targetId);
+      return;
+    }
+
+    const rest = data.replace("sq_", "");
+    const lastUnderscore = rest.lastIndexOf("_");
+    if (lastUnderscore !== -1) {
+      const targetId = rest.slice(0, lastUnderscore);
+      const rawVal = rest.slice(lastUnderscore + 1);
+      const res = await setUserCustomLimit(env, targetId, rawVal);
+      if (res.ok) {
+        const alertMsg = res.reset
+          ? "Pengguna kini mengikuti kuota umum default."
+          : (res.limit === "unlimited" ? "👑 Kuota diatur ke Unlimited!" : `✅ Kuota diatur ke ${res.limit} pesan/hari!`);
+        await answerCallback(env, query.id, alertMsg, true);
+        await sendUserQuotaDetailMenu(env, chatId, targetId);
+        return;
+      }
+    }
+  }
+
+  // Aksi Admin: Atur Kuota Umum (Semua User)
+  if (data === "edit_global_quota") {
     if (!admin) {
       await answerCallback(env, query.id, "Khusus administrator!", true);
       return;
@@ -2343,10 +2561,10 @@ async function handleCallbackQuery(env, query) {
     const isCustom = await hasCustomDailyLimit(env);
 
     await sendText(env, chatId,
-      `📊 *Pengaturan Kuota Pengguna Non-Admin*\n\n` +
+      `🌐 *Pengaturan Kuota Umum (Semua Pengguna)*\n\n` +
       `• Kuota saat ini: ${currentLimit} pesan/hari\n` +
       `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare)"}\n\n` +
-      "Silakan kirimkan jumlah kuota harian baru (contoh: 50 atau 100).\n\n" +
+      "Silakan kirimkan jumlah kuota harian umum baru (contoh: 50 atau 100).\n\n" +
       "• Ketik /cancel untuk membatalkan.\n" +
       "• Ketik /resetkuota untuk kembali ke default Cloudflare."
     );
@@ -2622,8 +2840,28 @@ async function handleMessage(env, message) {
           `✅ Kuota harian pengguna non-admin berhasil diatur ke ${num} pesan/hari!\n\n` +
           `Semua pengguna selain admin kini dibatasi maksimal ${num} pesan per hari. Anda dapat mengeceknya dengan /getkuota atau mengembalikannya ke default dengan /resetkuota.`
         );
+        await sendAdminUserQuotaMenu(env, chatId, 1);
         return;
       }
+    }
+
+    if (adminState && adminState.startsWith("awaiting_user_quota_")) {
+      const targetId = adminState.replace("awaiting_user_quota_", "");
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (text.startsWith("/cancel")) {
+        await sendText(env, chatId, "Pengaturan kuota khusus dibatalkan.");
+        await sendUserQuotaDetailMenu(env, chatId, targetId);
+        return;
+      }
+      const res = await setUserCustomLimit(env, targetId, text.trim());
+      if (!res.ok) {
+        await sendText(env, chatId, `❌ ${res.error}\nKetik /cancel untuk membatalkan.`);
+        return;
+      }
+      const limitDesc = res.limit === "unlimited" ? "👑 Unlimited (Tanpa Batas)" : `${res.limit} pesan/hari`;
+      await sendText(env, chatId, `✅ Kuota khusus pengguna ID \`${targetId}\` berhasil disimpan ke: *${limitDesc}*.`);
+      await sendUserQuotaDetailMenu(env, chatId, targetId);
+      return;
     }
 
     if (adminState === "awaiting_website_main") {
@@ -3151,7 +3389,7 @@ async function handleMessage(env, message) {
   }
 
   // Pengaturan Kuota oleh Admin
-  if (text.startsWith("/setkuota") || text.startsWith("/setlimit")) {
+  if (text.startsWith("/setkuota") || text.startsWith("/setlimit") || text.startsWith("/aturkuota")) {
     if (!admin) {
       await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
       return;
@@ -3168,31 +3406,14 @@ async function handleMessage(env, message) {
         ON CONFLICT(key) DO UPDATE SET value=excluded.value
       `).bind(String(num)).run();
       await sendText(env, chatId,
-        `✅ Kuota harian pengguna non-admin berhasil diatur ke ${num} pesan/hari!\n\n` +
+        `✅ Kuota umum harian pengguna non-admin berhasil diatur ke ${num} pesan/hari!\n\n` +
         `Semua pengguna selain admin kini memiliki batas ${num} pesan per hari.`
       );
       return;
     }
 
-    // Mode interaktif
-    await env.DB.prepare(`
-      INSERT INTO settings(key, value) VALUES(?, 'awaiting_daily_limit')
-      ON CONFLICT(key) DO UPDATE SET value='awaiting_daily_limit'
-    `).bind(`admin_state_${userId}`).run();
-
-    const currentLimit = await getDailyLimit(env);
-    const isCustom = await hasCustomDailyLimit(env);
-
-    await sendText(env, chatId,
-      `📊 *Pengaturan Kuota Harian Pengguna Non-Admin*\n\n` +
-      `• Kuota aktif: ${currentLimit} pesan/hari\n` +
-      `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Variable)"}\n\n` +
-      `Silakan kirimkan jumlah kuota baru (contoh: 50 atau 100).\n\n` +
-      `Tips:\n` +
-      `• Ketik /cancel untuk membatalkan.\n` +
-      `• Ketik /resetkuota untuk kembali ke default (${env.DAILY_FREE_LIMIT || 30} pesan/hari).\n` +
-      `• Atau gunakan langsung: /setkuota <jumlah>`
-    );
+    // Tampilkan menu interaktif daftar pengguna untuk mengatur kuota
+    await sendAdminUserQuotaMenu(env, chatId, 1);
     return;
   }
 
