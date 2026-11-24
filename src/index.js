@@ -419,9 +419,12 @@ async function sendAdminArchivesMenu(env, chatId, page = 1) {
     ]);
   }
 
-  const dashboardUrl = env.ADMIN_DASHBOARD_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/admin";
+  const urls = await getAdminDashboardUrls(env);
   inlineKeyboard.push([
-    { text: "🖥️ Buka Arsip di Dashboard Web", url: dashboardUrl }
+    { text: "🚀 Masuk ke Arsip Web (1-Klik)", url: urls.oneClickUrl }
+  ]);
+  inlineKeyboard.push([
+    { text: "🖥️ Buka Dashboard Web", url: urls.baseUrl }
   ]);
   inlineKeyboard.push([
     { text: "👑 Panel Admin", callback_data: "menu_admin" },
@@ -995,36 +998,84 @@ async function getActiveAdminPassword(env) {
   try {
     if (env.DB) {
       const custom = await env.DB.prepare("SELECT value FROM settings WHERE key='admin_password'").first();
-      if (custom?.value) return custom.value;
+      if (custom?.value && String(custom.value).trim()) return String(custom.value).trim();
     }
   } catch {}
-  return env.ADMIN_PASSWORD || "admin123";
+  return String(env.ADMIN_PASSWORD || "admin123").trim();
 }
 
 async function hasCustomAdminPassword(env) {
   try {
     if (env.DB) {
       const custom = await env.DB.prepare("SELECT value FROM settings WHERE key='admin_password'").first();
-      return Boolean(custom?.value);
+      return Boolean(custom?.value && String(custom.value).trim());
     }
   } catch {}
   return false;
 }
 
-async function adminAuthorized(request, env, url) {
-  let h = request.headers.get("authorization") || "";
-  if (!h && url) {
-    const queryAuth = url.searchParams?.get("auth");
-    if (queryAuth) h = queryAuth;
-  }
-  const expectedPassword = await getActiveAdminPassword(env);
-  if (!h.startsWith("Basic ") || !expectedPassword) return false;
+async function getAdminDashboardUrls(env) {
+  const baseUrl = (env.ADMIN_DASHBOARD_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/admin").trim();
+  const pass = await getActiveAdminPassword(env);
+  let oneClickUrl = baseUrl;
   try {
-    const decoded = atob(h.slice(6));
-    const colonIdx = decoded.indexOf(":");
-    const password = colonIdx !== -1 ? decoded.slice(colonIdx + 1) : decoded;
-    return password === expectedPassword;
-  } catch { return false; }
+    const rawToken = btoa(unescape(encodeURIComponent("Multimediatama Ai Bot:" + pass)));
+    oneClickUrl = `${baseUrl}?auth=${encodeURIComponent("Basic " + rawToken)}`;
+  } catch {
+    try {
+      const rawToken = btoa("Multimediatama Ai Bot:" + pass);
+      oneClickUrl = `${baseUrl}?auth=${encodeURIComponent("Basic " + rawToken)}`;
+    } catch {}
+  }
+  return { baseUrl, oneClickUrl, pass };
+}
+
+async function adminAuthorized(request, env, url) {
+  const expectedRaw = await getActiveAdminPassword(env);
+  if (!expectedRaw) return false;
+  const expected = String(expectedRaw).trim();
+
+  let h = (request.headers.get("authorization") || "").trim();
+  if (!h && url) {
+    const qAuth = url.searchParams?.get("auth") || url.searchParams?.get("token");
+    if (qAuth) {
+      h = qAuth.trim();
+    } else {
+      const qPwd = url.searchParams?.get("pwd") || url.searchParams?.get("password") || url.searchParams?.get("pass");
+      if (qPwd && (qPwd.trim() === expected || qPwd === expected)) {
+        return true;
+      }
+    }
+  }
+
+  if (!h) return false;
+
+  // Normalize Bearer or raw base64 token if provided
+  if (h.startsWith("Bearer ")) {
+    h = "Basic " + h.slice(7).trim();
+  } else if (!h.startsWith("Basic ") && h.length >= 8 && !h.includes(":")) {
+    h = "Basic " + h;
+  }
+
+  if (h.startsWith("Basic ")) {
+    try {
+      const rawB64 = h.slice(6).trim();
+      let decoded = "";
+      try {
+        decoded = decodeURIComponent(escape(atob(rawB64)));
+      } catch {
+        decoded = atob(rawB64);
+      }
+      const colonIdx = decoded.indexOf(":");
+      const password = colonIdx !== -1 ? decoded.slice(colonIdx + 1) : decoded;
+      return password === expected || password.trim() === expected;
+    } catch {
+      return false;
+    }
+  }
+
+  // Direct password match in authorization header or fallback
+  return h === expected || h.trim() === expected;
 }
 
 async function getDailyLimit(env) {
@@ -2309,7 +2360,7 @@ async function handleCallbackQuery(env, query) {
       return;
     }
     await answerCallback(env, query.id);
-    const dashboardUrl = env.ADMIN_DASHBOARD_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/admin";
+    const urls = await getAdminDashboardUrls(env);
     await sendText(env, chatId,
       "👑 *Panel Kontrol Administrator*\n\n" +
       "Silakan pilih menu pengaturan bot di bawah ini:",
@@ -2317,12 +2368,15 @@ async function handleCallbackQuery(env, query) {
         reply_markup: {
           inline_keyboard: [
             [
+              { text: "🚀 Masuk 1-Klik ke Dashboard Web", url: urls.oneClickUrl }
+            ],
+            [
               { text: "👥 Divisi Karyawan AI", callback_data: "menu_staff" },
               { text: "📁 Arsip Dokumen Admin", callback_data: "menu_archives" }
             ],
             [
               { text: "🔍 Minta / Cari File", callback_data: "action_request_file" },
-              { text: "🖥️ Buka Dashboard Web", url: dashboardUrl }
+              { text: "🖥️ Buka Dashboard Web", url: urls.baseUrl }
             ],
             [
               { text: "🔑 Ganti API Key Gemini", callback_data: "edit_key" },
@@ -2349,22 +2403,24 @@ async function handleCallbackQuery(env, query) {
       return;
     }
     await answerCallback(env, query.id);
-    const currentPass = await getActiveAdminPassword(env);
+    const urls = await getAdminDashboardUrls(env);
     const isCustom = await hasCustomAdminPassword(env);
-    const dashboardUrl = env.ADMIN_DASHBOARD_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/admin";
     await sendText(env, chatId,
       "🔐 *Kredensial Login Dashboard Web Admin*\n\n" +
-      `🌐 *URL Dashboard:* ${dashboardUrl}\n` +
+      `🌐 *URL Dashboard:* ${urls.baseUrl}\n` +
       "👤 *Nama Pengguna:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
-      `🔑 *Sandi Aktif:* \`${currentPass}\`\n` +
+      `🔑 *Sandi Aktif:* \`${urls.pass}\`\n` +
       `📌 *Sumber Sandi:* ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret/Fallback)"}\n\n` +
+      "💡 *Cara Paling Praktis:*\n" +
+      "Klik tombol *🚀 Masuk 1-Klik Otomatis* untuk langsung membuka dashboard tanpa perlu memasukkan sandi!\n\n" +
       "Perintah Pengaturan Sandi:\n" +
       "• /setpass <sandi_baru> : Ubah sandi dashboard langsung\n" +
       "• /resetpass : Reset sandi ke default Cloudflare",
       {
         reply_markup: {
           inline_keyboard: [
-            [{ text: "🖥️ Buka Dashboard Web", url: dashboardUrl }],
+            [{ text: "🚀 Masuk 1-Klik Otomatis", url: urls.oneClickUrl }],
+            [{ text: "🖥️ Buka Dashboard (Manual)", url: urls.baseUrl }],
             [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
           ]
         }
@@ -2912,13 +2968,21 @@ async function handleMessage(env, message) {
           INSERT INTO settings(key, value) VALUES('admin_password', ?)
           ON CONFLICT(key) DO UPDATE SET value=excluded.value
         `).bind(newPass).run();
-        const dashboardUrl = env.ADMIN_DASHBOARD_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/admin";
+        const urls = await getAdminDashboardUrls(env);
         await sendText(env, chatId,
           "✅ *Sandi Administrator Berhasil Diperbarui!*\n\n" +
-          `🌐 *Dashboard:* ${dashboardUrl}\n` +
+          `🌐 *Dashboard:* ${urls.baseUrl}\n` +
           "👤 *Username:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
           `🔑 *Sandi Baru:* \`${newPass}\`\n\n` +
-          "Gunakan kredensial ini untuk login ke dashboard web."
+          "Gunakan kredensial ini untuk login ke dashboard web atau klik tautan 1-klik di bawah:",
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "🚀 Masuk 1-Klik ke Dashboard", url: urls.oneClickUrl }],
+                [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
+              ]
+            }
+          }
         );
         return;
       }
@@ -3706,13 +3770,21 @@ async function handleMessage(env, message) {
         INSERT INTO settings(key, value) VALUES('admin_password', ?)
         ON CONFLICT(key) DO UPDATE SET value=excluded.value
       `).bind(newPass).run();
-      const dashboardUrl = env.ADMIN_DASHBOARD_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/admin";
+      const urls = await getAdminDashboardUrls(env);
       await sendText(env, chatId,
         "✅ *Sandi Administrator Berhasil Disimpan!*\n\n" +
-        `🌐 *Dashboard:* ${dashboardUrl}\n` +
+        `🌐 *Dashboard:* ${urls.baseUrl}\n` +
         "👤 *Username:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
         `🔑 *Sandi Baru:* \`${newPass}\`\n\n` +
-        "Gunakan kredensial ini untuk login ke dashboard web."
+        "Gunakan kredensial ini untuk login ke dashboard web atau langsung buka lewat tautan 1-klik di bawah:",
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "🚀 Masuk 1-Klik ke Dashboard", url: urls.oneClickUrl }],
+              [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
+            ]
+          }
+        }
       );
       return;
     }
@@ -3744,23 +3816,25 @@ async function handleMessage(env, message) {
       await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
       return;
     }
-    const currentPass = await getActiveAdminPassword(env);
+    const urls = await getAdminDashboardUrls(env);
     const isCustom = await hasCustomAdminPassword(env);
-    const dashboardUrl = env.ADMIN_DASHBOARD_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/admin";
 
     await sendText(env, chatId,
       "🔑 *Kredensial Login Dashboard Web Admin*\n\n" +
-      `🌐 *URL Dashboard:* ${dashboardUrl}\n` +
+      `🌐 *URL Dashboard:* ${urls.baseUrl}\n` +
       "👤 *Nama Pengguna:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
-      `🔑 *Sandi Aktif:* \`${currentPass}\`\n` +
+      `🔑 *Sandi Aktif:* \`${urls.pass}\`\n` +
       `📌 *Sumber Sandi:* ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret/Fallback)"}\n\n` +
+      "💡 *Cara Masuk Paling Praktis:*\n" +
+      "Klik tombol *🚀 Masuk 1-Klik Otomatis* di bawah untuk langsung membuka dashboard tanpa perlu mengetik sandi!\n\n" +
       "Perintah bantuan:\n" +
       "• /setpass <sandi> : Ubah sandi dashboard web\n" +
       "• /resetpass : Reset sandi ke default Cloudflare",
       {
         reply_markup: {
           inline_keyboard: [
-            [{ text: "🖥️ Buka Dashboard Web", url: dashboardUrl }],
+            [{ text: "🚀 Masuk 1-Klik Otomatis", url: urls.oneClickUrl }],
+            [{ text: "🖥️ Buka Dashboard (Manual)", url: urls.baseUrl }],
             [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
           ]
         }
@@ -3776,10 +3850,18 @@ async function handleMessage(env, message) {
     }
     await env.DB.prepare("DELETE FROM settings WHERE key='admin_password'").run();
     await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
-    const defaultPass = env.ADMIN_PASSWORD || "admin123";
+    const urls = await getAdminDashboardUrls(env);
     await sendText(env, chatId,
       "✅ Sandi administrator kustom telah dihapus dari database D1.\n\n" +
-      `Bot kembali menggunakan sandi default: \`${defaultPass}\``
+      `Bot kembali menggunakan sandi default: \`${urls.pass}\``,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🚀 Masuk 1-Klik Otomatis", url: urls.oneClickUrl }],
+            [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
+          ]
+        }
+      }
     );
     return;
   }
@@ -3850,17 +3932,17 @@ async function handleMessage(env, message) {
     return;
   }
   if (text.startsWith("/admin") || text.startsWith("/dashboard")) {
-    const dashboardUrl = env.ADMIN_DASHBOARD_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/admin";
+    const urls = await getAdminDashboardUrls(env);
     if (admin) {
-      const currentPass = await getActiveAdminPassword(env);
       const isCustomPass = await hasCustomAdminPassword(env);
       await sendText(env, chatId,
         "👑 *Menu Administrator Aktif*\n\n" +
-        `🌐 *Tautan Dashboard Web Admin:*\n${dashboardUrl}\n\n` +
+        `🌐 *Tautan Dashboard Web Admin:*\n${urls.baseUrl}\n\n` +
         "🔑 *Kredensial Login Dashboard:*\n" +
         "• *Nama Pengguna:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
-        `• *Sandi:* \`${currentPass}\`\n` +
+        `• *Sandi:* \`${urls.pass}\`\n` +
         `• *Sumber Sandi:* ${isCustomPass ? "Kustom (Database D1)" : "Default (Cloudflare/Fallback)"}\n\n` +
+        "💡 *Tips Cepat:* Klik tombol *🚀 Masuk 1-Klik Otomatis* di bawah untuk langsung membuka dashboard tanpa perlu mengetik sandi!\n\n" +
         "Perintah Pengaturan Bot:\n" +
         "• /getpass : Cek kredensial login dashboard web\n" +
         "• /setpass <SANDI> : Ubah sandi administrator\n" +
@@ -3886,7 +3968,8 @@ async function handleMessage(env, message) {
         {
           reply_markup: {
             inline_keyboard: [
-              [{ text: "🖥️ Buka Dashboard Web", url: dashboardUrl }],
+              [{ text: "🚀 Masuk 1-Klik Otomatis", url: urls.oneClickUrl }],
+              [{ text: "🖥️ Buka Dashboard Web", url: urls.baseUrl }],
               [{ text: "👥 Divisi Karyawan AI", callback_data: "menu_staff" }],
               [{ text: "📁 Arsip Dokumen Admin", callback_data: "menu_archives" }],
               [{ text: "🌐 Daftar Website", callback_data: "menu_websites" }],
@@ -3904,7 +3987,7 @@ async function handleMessage(env, message) {
         `2. Buka Cloudflare Dashboard > Workers & Pages > multimedia-ai-bot > Settings > Variables and Secrets.\n` +
         `3. Tambahkan / perbarui variabel ADMIN_TELEGRAM_IDS dengan nilai ID di atas.\n` +
         `4. Klik Save and Deploy.\n\n` +
-        `Setelah itu, ketik /admin untuk mengakses dashboard (${dashboardUrl}).`
+        `Setelah itu, ketik /admin untuk mengakses dashboard (${urls.baseUrl}).`
       );
     }
     return;
@@ -4048,6 +4131,10 @@ small{color:#94a3b8}
 .badge-blue{background:#1e3a8a;color:#bfdbfe}
 .badge-green{background:#064e3b;color:#a7f3d0}
 .login-box{max-width:440px;margin:50px auto;background:#151e33;border:1px solid #263451;border-radius:18px;padding:28px;box-shadow:0 12px 36px rgba(0,0,0,0.4)}
+.pass-wrapper{position:relative;display:flex;align-items:center}
+.pass-wrapper input{padding-right:45px}
+.eye-btn{position:absolute;right:6px;width:36px;height:36px;margin:0;padding:0;display:flex;align-items:center;justify-content:center;background:transparent;border:0;color:#94a3b8;cursor:pointer;font-size:18px;border-radius:8px}
+.eye-btn:hover{background:rgba(255,255,255,0.06);color:#e2e8f0}
 .grid-2{display:grid;grid-template-columns:1fr 1fr;gap:10px}@media(max-width:600px){.grid-2{grid-template-columns:1fr}main{padding:14px}.login-box{margin:24px 8px;padding:20px}.tablewrap{overflow:auto}}
 </style>
 </head>
@@ -4071,16 +4158,27 @@ small{color:#94a3b8}
     </div>
 
     <div style="margin-bottom:16px">
-      <label style="display:block;margin-bottom:6px;font-size:13px;font-weight:600;color:#cbd5e1">Sandi Administrator</label>
-      <input id="loginPassword" type="password" placeholder="Masukkan sandi administrator..." autocomplete="current-password" autofocus />
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+        <label style="font-size:13px;font-weight:600;color:#cbd5e1">Sandi Administrator</label>
+        <span id="charCount" style="font-size:11px;color:#94a3b8"></span>
+      </div>
+      <div class="pass-wrapper">
+        <input id="loginPassword" type="password" placeholder="Masukkan sandi administrator..." autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" autofocus onkeydown="if(event.key==='Enter')handleLogin()" oninput="updateCharCount()" />
+        <button type="button" class="eye-btn" onclick="togglePassVisibility()" title="Lihat/Sembunyikan Sandi">
+          <span id="eyeIcon">👁️</span>
+        </button>
+      </div>
     </div>
 
     <button id="btnLogin" onclick="handleLogin()">Masuk ke Dashboard</button>
 
-    <div id="loginMsg" style="display:none;margin-top:14px;padding:11px 14px;border-radius:9px;font-size:13px;line-height:1.5"></div>
+    <div id="loginMsg" style="display:none;margin-top:14px;padding:12px 14px;border-radius:10px;font-size:13px;line-height:1.5"></div>
 
-    <div style="margin-top:20px;padding-top:16px;border-top:1px solid #1e293b;text-align:center;font-size:12px;color:#64748b;line-height:1.6">
-      Lupa sandi? Periksa atau ubah langsung melalui bot Telegram dengan perintah <code style="color:#93c5fa">/getpass</code> atau <code style="color:#93c5fa">/setpass &lt;sandi_baru&gt;</code>
+    <div style="margin-top:20px;padding-top:16px;border-top:1px solid #1e293b;font-size:12px;color:#64748b;line-height:1.6">
+      <div style="font-weight:600;color:#94a3b8;margin-bottom:4px">💡 Panduan Cepat:</div>
+      • Periksa sandi aktif via Telegram: ketik <code style="color:#93c5fa">/getpass</code><br>
+      • Ubah sandi baru kapan saja: ketik <code style="color:#93c5fa">/setpass sandi_baru</code><br>
+      • Atau gunakan tombol <strong>🚀 Masuk 1-Klik Otomatis</strong> langsung dari bot Telegram.
     </div>
   </div>
 </div>
@@ -4319,6 +4417,36 @@ function getAuth() { return localStorage.getItem(AUTH_KEY); }
 function setAuth(t) { localStorage.setItem(AUTH_KEY, t); }
 function clearAuth() { localStorage.removeItem(AUTH_KEY); }
 
+function safeBtoa(str) {
+  try {
+    return btoa(unescape(encodeURIComponent(str)));
+  } catch (e) {
+    return btoa(str);
+  }
+}
+
+function togglePassVisibility() {
+  const p = document.getElementById("loginPassword");
+  const icon = document.getElementById("eyeIcon");
+  if (!p) return;
+  if (p.type === "password") {
+    p.type = "text";
+    if (icon) icon.textContent = "🙈";
+  } else {
+    p.type = "password";
+    if (icon) icon.textContent = "👁️";
+  }
+}
+
+function updateCharCount() {
+  const p = document.getElementById("loginPassword");
+  const c = document.getElementById("charCount");
+  if (p && c) {
+    const len = p.value.length;
+    c.textContent = len > 0 ? (len + " karakter") : "";
+  }
+}
+
 async function api(path, opts = {}) {
   const auth = getAuth();
   const r = await fetch(path, {
@@ -4350,13 +4478,16 @@ function showLogin(msg) {
     m.style.background = "#1e293b";
     m.style.border = "1px solid #334155";
     m.style.color = "#93c5fd";
-    m.textContent = msg;
+    m.innerHTML = msg;
   } else {
     m.style.display = "none";
   }
   setTimeout(() => {
     const p = document.getElementById("loginPassword");
-    if (p) p.focus();
+    if (p) {
+      p.focus();
+      updateCharCount();
+    }
   }, 100);
 }
 
@@ -4386,14 +4517,14 @@ async function handleLogin() {
     msg.style.background = "#450a0a";
     msg.style.border = "1px solid #7f1d1d";
     msg.style.color = "#fca5a5";
-    msg.textContent = "Masukkan sandi administrator terlebih dahulu.";
+    msg.innerHTML = "⚠️ Masukkan sandi administrator terlebih dahulu.";
     return;
   }
   btn.disabled = true;
   btn.textContent = "Memverifikasi...";
   msg.style.display = "none";
 
-  const token = "Basic " + btoa("Multimediatama Ai Bot:" + pass);
+  const token = "Basic " + safeBtoa("Multimediatama Ai Bot:" + pass);
   try {
     const r = await fetch("/admin/api/stats", {
       headers: { Authorization: token, "Content-Type": "application/json" }
@@ -4408,8 +4539,12 @@ async function handleLogin() {
     msg.style.display = "block";
     msg.style.background = "#450a0a";
     msg.style.border = "1px solid #7f1d1d";
-    msg.style.color = "#fca5a5";
-    msg.innerHTML = "❌ Sandi salah atau akses ditolak.<br>Gunakan perintah <code style='color:#93c5fa'>/getpass</code> di bot Telegram untuk melihat sandi aktif.";
+    msg.innerHTML = '<div style="font-weight:600;margin-bottom:6px">❌ Sandi administrator tidak sesuai</div>' +
+      '<div style="font-size:12px;color:#cbd5e1;line-height:1.5">' +
+      '• Buka bot Telegram dan ketik <code style="color:#93c5fa">/getpass</code> untuk melihat sandi aktif saat ini.<br>' +
+      '• Atau gunakan tombol <strong>🚀 Masuk 1-Klik Otomatis</strong> langsung dari bot Telegram.<br>' +
+      '• Ingin ganti sandi? Ketik <code style="color:#93c5fa">/setpass sandi_baru</code> di Telegram.' +
+      '</div>';
   } finally {
     btn.disabled = false;
     btn.textContent = "Masuk ke Dashboard";
@@ -4418,11 +4553,31 @@ async function handleLogin() {
 
 function handleLogout() {
   clearAuth();
-  document.getElementById("loginPassword").value = "";
+  const p = document.getElementById("loginPassword");
+  if (p) p.value = "";
+  updateCharCount();
   showLogin("Anda telah berhasil keluar.");
 }
 
 async function init() {
+  // Check URL query parameters for 1-click direct login
+  try {
+    const params = new URLSearchParams(window.location.search);
+    let urlToken = params.get("auth") || params.get("token") || params.get("key");
+    const rawPass = params.get("pwd") || params.get("password") || params.get("pass");
+    if (rawPass) {
+      urlToken = "Basic " + safeBtoa("Multimediatama Ai Bot:" + rawPass.trim());
+    } else if (urlToken && !urlToken.startsWith("Basic ")) {
+      urlToken = "Basic " + urlToken;
+    }
+    if (urlToken) {
+      setAuth(urlToken);
+      try {
+        window.history.replaceState({}, document.title, window.location.pathname);
+      } catch {}
+    }
+  } catch {}
+
   const token = getAuth();
   if (token) {
     try {
@@ -4706,7 +4861,7 @@ async function savePassword() {
   try {
     await api("/admin/api/password", { method: "POST", body: JSON.stringify({ password: p }) });
     msg.textContent = "Sandi berhasil diubah! Memperbarui token sesi...";
-    const newAuth = "Basic " + btoa("Multimediatama Ai Bot:" + p);
+    const newAuth = "Basic " + safeBtoa("Multimediatama Ai Bot:" + p);
     setAuth(newAuth);
     document.getElementById("newPassword").value = "";
     await loadPassword();
@@ -5444,8 +5599,8 @@ export default {
     if (url.pathname === "/assets/banner.jpg") {
       return Response.redirect("https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/assets/banner.jpg", 302);
     }
-    if (url.pathname === "/admin" && request.method === "GET") {
-      return new Response(ADMIN_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+    if ((url.pathname === "/admin" || url.pathname === "/admin/") && request.method === "GET") {
+      return new Response(ADMIN_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store, no-cache, must-revalidate, max-age=0" } });
     }
     if (url.pathname.startsWith("/admin/api/")) return adminApi(request, env, url.pathname, url);
     if (url.pathname === "/webhook" && request.method === "POST") {
