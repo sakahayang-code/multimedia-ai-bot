@@ -224,6 +224,8 @@ async function connectToWhatsApp() {
           } catch (sendErr) {
             logger.error({ sendErr: sendErr.message, to: phone }, "Gagal mengirim balasan ke WhatsApp");
           }
+        } else {
+          logger.warn({ workerRes }, "Worker tidak mengembalikan reply untuk pesan WhatsApp");
         }
       }
     });

@@ -1172,40 +1172,50 @@ async function broadcastToAdmins(env, text, extra = {}) {
 }
 
 async function handleWhatsAppMessage(env, payload) {
-  const fromPhone = String(payload.from || "").replace(/\D/g, "");
-  const text = (payload.text || "").trim();
-  const pushName = payload.name || "Pengguna WhatsApp";
-  if (!fromPhone || !text) return null;
+  try {
+    const fromPhone = String(payload.from || "").replace(/\D/g, "");
+    const text = (payload.text || "").trim();
+    const pushName = payload.name || "Pengguna WhatsApp";
+    if (!fromPhone || !text) return null;
 
-  const userId = "wa:" + fromPhone;
-  const user = await ensureUser(env, {
-    id: userId,
-    username: fromPhone,
-    first_name: pushName
-  });
+    // Perintah kilat WhatsApp
+    if (text === "/start" || text.toLowerCase() === "menu") {
+      return `Halo *${pushName}*! 👋\n\nSaya adalah *Multimediatama AI Assistant*.\nSilakan kirimkan pertanyaan atau topik apa pun yang ingin Anda diskusikan, saya akan langsung menjawab secara otomatis 24 jam!`;
+    }
 
-  const isUserAllowed = await allowed(env, userId, false, "Asia/Jakarta");
-  if (!isUserAllowed) {
-    const effective = await getEffectiveUserLimit(env, userId);
-    return `Maaf ${pushName}, batas kuota pesan harian Anda (${effective.limit} pesan/hari) telah tercapai. Silakan coba lagi besok.`;
+    const userId = "wa:" + fromPhone;
+    const user = await ensureUser(env, {
+      id: userId,
+      username: fromPhone,
+      first_name: pushName
+    });
+
+    const isUserAllowed = await allowed(env, userId, false, "Asia/Jakarta");
+    if (!isUserAllowed) {
+      const effective = await getEffectiveUserLimit(env, userId);
+      return `Maaf ${pushName}, batas kuota pesan harian Anda (${effective.limit} pesan/hari) telah tercapai. Silakan coba lagi besok.`;
+    }
+
+    const history = await getHistory(env, userId);
+    const userRole = await getUserRole(env, userId);
+
+    const answer = await askGemini(env, {
+      prompt: text,
+      history,
+      memory: user?.long_memory || "",
+      role: userRole,
+      timezone: "Asia/Jakarta"
+    });
+
+    await incrementUsage(env, userId, "Asia/Jakarta");
+    await saveMessage(env, userId, "user", text);
+    await saveMessage(env, userId, "model", answer);
+
+    return answer;
+  } catch (err) {
+    console.error("Error handling WhatsApp message:", err);
+    return `Maaf ${payload.name || ""}, saat ini sistem AI sedang sibuk. Silakan coba kirim pesan beberapa saat lagi.`;
   }
-
-  const history = await getHistory(env, userId);
-  const userRole = await getUserRole(env, userId);
-
-  const answer = await askGemini(env, {
-    prompt: text,
-    history,
-    memory: user?.long_memory || "",
-    role: userRole,
-    timezone: "Asia/Jakarta"
-  });
-
-  await incrementUsage(env, userId, "Asia/Jakarta");
-  await saveMessage(env, userId, "user", text);
-  await saveMessage(env, userId, "model", answer);
-
-  return answer;
 }
 
 async function handleWhatsAppWebhook(env, payload) {
@@ -6346,6 +6356,7 @@ export default {
       try {
         const payload = await request.json();
         const res = await handleWhatsAppWebhook(env, payload);
+        if (res instanceof Response) return res;
         return json(res || { ok: true });
       } catch (e) {
         console.error("WhatsApp webhook error:", e);
