@@ -1341,6 +1341,10 @@ async function handleWhatsAppMessage(env, payload) {
     // Jika kata kunci cocok dan BUKAN memanggil AI ([AI]):
     if (matchedKeyword && (matchedKeyword.reply || "").trim().toUpperCase() !== "[AI]") {
       const customReply = matchedKeyword.reply.replace(/{nama}/gi, pushName);
+      const disclaimer = await getWaAiDisclaimer(env);
+      if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
+        return `${customReply.trim()}\n\n──────────────────\n${disclaimer.trim()}`;
+      }
       return customReply;
     }
 
