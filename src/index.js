@@ -1538,6 +1538,258 @@ async function sendAdminWaKeywordsMenu(env, chatId) {
   });
 }
 
+// ==========================================
+// INTEGRASI TOKEN ABM (KEMENDIKDASMEN)
+// ==========================================
+
+async function getAbmConfig(env) {
+  try {
+    const rows = await env.DB.prepare(`
+      SELECT key, value FROM settings 
+      WHERE key IN ('abm_username', 'abm_password', 'abm_school_name', 'abm_access_token', 'abm_token_expires_at', 'abm_restriction', 'abm_keywords')
+    `).all();
+    const map = {};
+    for (const r of (rows.results || [])) {
+      map[r.key] = r.value;
+    }
+    return {
+      username: map.abm_username || "",
+      password: map.abm_password || "",
+      schoolName: map.abm_school_name || "SMAS PLUS PESANTREN AMANAH MUHAMMADIYAH",
+      accessToken: map.abm_access_token || "",
+      tokenExpiresAt: Number(map.abm_token_expires_at || 0),
+      restriction: map.abm_restriction || "whitelist_only",
+      keywords: map.abm_keywords || "token, token abm, minta token, tokenabm"
+    };
+  } catch (e) {
+    console.error("Gagal membaca getAbmConfig:", e);
+    return {
+      username: "",
+      password: "",
+      schoolName: "SMAS PLUS PESANTREN AMANAH MUHAMMADIYAH",
+      accessToken: "",
+      tokenExpiresAt: 0,
+      restriction: "whitelist_only",
+      keywords: "token, token abm, minta token, tokenabm"
+    };
+  }
+}
+
+async function loginAbm(env, username, password) {
+  const u = (username || "").trim();
+  const p = (password || "").trim();
+  if (!u || !p) return { ok: false, error: "Username dan Password tidak boleh kosong." };
+
+  try {
+    const res = await fetch("https://dashboard-abm.bppp.kemendikdasmen.go.id/v1/dashboard-pengawas-service/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: u, password: p }),
+      signal: AbortSignal.timeout(15000)
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || Number(data.status_code) === 401 || !data.data?.token) {
+      return { ok: false, error: data.message || "Username atau Password salah." };
+    }
+
+    const token = data.data.token;
+    let schoolName = "";
+    let tokenExp = Date.now() + 24 * 3600 * 1000;
+
+    try {
+      const parts = token.split(".");
+      if (parts.length >= 2) {
+        const payloadStr = atob(parts[1].replace(/-/g, "+").replace(/_/g, "/"));
+        const payload = JSON.parse(payloadStr);
+        if (payload.nama_sekolah || payload.nama_lembaga || payload.sekolah) {
+          schoolName = payload.nama_sekolah || payload.nama_lembaga || payload.sekolah;
+        } else if (payload.name || payload.nama) {
+          schoolName = payload.name || payload.nama;
+        }
+        if (payload.exp) {
+          tokenExp = payload.exp * 1000;
+        }
+      }
+    } catch {}
+
+    if (!schoolName) {
+      schoolName = "SMAS PLUS PESANTREN AMANAH MUHAMMADIYAH";
+    }
+
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES
+        ('abm_username', ?),
+        ('abm_password', ?),
+        ('abm_school_name', ?),
+        ('abm_access_token', ?),
+        ('abm_token_expires_at', ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(u, p, schoolName, token, String(tokenExp)).run();
+
+    return { ok: true, token, schoolName };
+  } catch (err) {
+    return { ok: false, error: "Koneksi ke server ABM Kemendikdasmen gagal: " + err.message };
+  }
+}
+
+async function fetchAbmToken(env, forceRefresh = false) {
+  if (!forceRefresh) {
+    try {
+      const cached = await env.DB.prepare(`
+        SELECT key, value FROM settings WHERE key IN ('abm_cached_token', 'abm_cached_expires_until', 'abm_school_name')
+      `).all();
+      const map = {};
+      for (const r of (cached.results || [])) map[r.key] = r.value;
+      const cToken = map.abm_cached_token;
+      const cExpires = Number(map.abm_cached_expires_until || 0);
+      if (cToken && cExpires > Date.now()) {
+        const remainingSeconds = Math.max(1, Math.floor((cExpires - Date.now()) / 1000));
+        return {
+          ok: true,
+          cached: true,
+          token: cToken,
+          expiresIn: remainingSeconds,
+          schoolName: map.abm_school_name || "SMAS PLUS PESANTREN AMANAH MUHAMMADIYAH"
+        };
+      }
+    } catch {}
+  }
+
+  const config = await getAbmConfig(env);
+  if (!config.username || !config.password) {
+    return { ok: false, error: "Akun operator ABM belum diatur oleh Administrator di Telegram (/abm)." };
+  }
+
+  let bearerToken = config.accessToken;
+  if (!bearerToken || config.tokenExpiresAt <= Date.now()) {
+    const loginRes = await loginAbm(env, config.username, config.password);
+    if (!loginRes.ok) {
+      return { ok: false, error: "Gagal login otomatis ke server ABM: " + loginRes.error };
+    }
+    bearerToken = loginRes.token;
+  }
+
+  async function callTokenView(token) {
+    return await fetch("https://dashboard-abm.bppp.kemendikdasmen.go.id/v1/dashboard-pengawas-service/dashboard/tokenView", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${token}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({}),
+      signal: AbortSignal.timeout(15000)
+    });
+  }
+
+  try {
+    let res = await callTokenView(bearerToken);
+
+    if (res.status === 401) {
+      const relogin = await loginAbm(env, config.username, config.password);
+      if (!relogin.ok) {
+        return { ok: false, error: "Sesi login ABM kedaluwarsa dan gagal login ulang: " + relogin.error };
+      }
+      bearerToken = relogin.token;
+      res = await callTokenView(bearerToken);
+    }
+
+    const data = await res.json().catch(() => ({}));
+    if (Number(data.status_code) === 201) {
+      return {
+        ok: false,
+        noSchedule: true,
+        message: "Token belum tersedia atau tidak terdapat peserta ujian yang terjadwal untuk hari ini."
+      };
+    }
+
+    if (!res.ok || !data.data?.token) {
+      return {
+        ok: false,
+        error: data.message || "Gagal mendapatkan token ABM dari server Kemendikdasmen."
+      };
+    }
+
+    const tokenNum = String(data.data.token).padStart(6, "0");
+    const expiresIn = Number(data.data.expires_in || 0);
+    const expireUntil = Date.now() + expiresIn * 1000;
+
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES('abm_cached_token', ?), ('abm_cached_expires_until', ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(tokenNum, String(expireUntil)).run();
+
+    return {
+      ok: true,
+      token: tokenNum,
+      expiresIn,
+      schoolName: config.schoolName || "SMAS PLUS PESANTREN AMANAH MUHAMMADIYAH"
+    };
+  } catch (err) {
+    return { ok: false, error: "Gagal mengambil token ABM: " + err.message };
+  }
+}
+
+async function sendAdminAbmMenu(env, chatId) {
+  const config = await getAbmConfig(env);
+  const isConfigured = Boolean(config.username && config.password);
+  const restrictionBadge = config.restriction === "public" ? "🌐 *Semua Pengguna WhatsApp*" : "🔒 *Hanya Nomor Whitelist (Guru/Proktor)*";
+
+  let statusText =
+    "🔑 *Integrasi Token ABM (Kemendikdasmen)*\n" +
+    "Balai Pengelolaan Pengujian Pendidikan (BP3)\n\n" +
+    `🏫 *Sekolah:* ${config.schoolName}\n` +
+    `👤 *Username Operator:* ${isConfigured ? `\`${config.username.slice(0, 3)}***${config.username.slice(-2)}\`` : "⚠️ _Belum Diatur_"}\n` +
+    `🔐 *Hak Akses WhatsApp:* ${restrictionBadge}\n` +
+    `📝 *Kata Kunci Pemicu:* \`${config.keywords}\`\n\n`;
+
+  if (!isConfigured) {
+    statusText +=
+      "⚠️ *Status: Akun Operator Belum Dikonfigurasi*\n\n" +
+      "Klik tombol **⚙️ Atur Username & Password** di bawah untuk memasukkan akun operator sekolah Anda agar bot bisa mengambil token secara otomatis.";
+  } else {
+    const tokenRes = await fetchAbmToken(env, false);
+    if (tokenRes.ok) {
+      const minutes = Math.floor(tokenRes.expiresIn / 60);
+      const seconds = tokenRes.expiresIn % 60;
+      statusText +=
+        `🟢 *Status Token Terkini:*\n` +
+        `• Nomor Token: \`${tokenRes.token}\`\n` +
+        `• Sisa Waktu: *${minutes} menit ${seconds} detik*\n` +
+        `• Sumber Data: ${tokenRes.cached ? "⚡ Cache Bot" : "🌐 Live Server ABM"}\n\n` +
+        "✅ Bot WhatsApp siap melayani permintaan token secara otomatis!";
+    } else if (tokenRes.noSchedule) {
+      statusText +=
+        `🟡 *Status Token:* _Tidak ada jadwal ujian untuk hari ini_\n\n` +
+        "Akun operator sudah terhubung, namun token hanya akan muncul pada hari pelaksanaan ujian.";
+    } else {
+      statusText +=
+        `🔴 *Status Token:* Gagal mengambil token\n` +
+        `Keterangan: ${tokenRes.error}\n\n` +
+        "Gunakan tombol di bawah untuk menguji ulang atau memperbarui username dan password.";
+    }
+  }
+
+  const buttons = [
+    [{ text: "⚙️ Atur Username & Password", callback_data: "abm_set_creds" }],
+    [{ text: "🔄 Tes Ambil Token Sekarang", callback_data: "abm_test_token" }],
+    [{
+      text: config.restriction === "public" ? "🔒 Batasi: Khusus Nomor Whitelist" : "🔓 Izinkan: Semua Pengguna WA",
+      callback_data: "abm_toggle_restriction"
+    }],
+    ...(isConfigured ? [[{ text: "🗑️ Hapus Akun ABM", callback_data: "abm_clear_creds" }]] : []),
+    [
+      { text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" },
+      { text: "👑 Panel Admin", callback_data: "menu_admin" }
+    ]
+  ];
+
+  await sendText(env, chatId, statusText, {
+    parse_mode: "Markdown",
+    reply_markup: { inline_keyboard: buttons }
+  });
+}
+
 async function handleWhatsAppMessage(env, payload, origin) {
   try {
     const effectivePhone = payload.realPhone || payload.from;
@@ -1612,6 +1864,82 @@ async function handleWhatsAppMessage(env, payload, origin) {
         matchedKeyword = item;
         break;
       }
+    }
+
+    // Cek apakah pesan WhatsApp meminta Token ABM (Kemendikdasmen)
+    const abmConfig = await getAbmConfig(env);
+    let isRequestingAbmToken = false;
+    if (matchedKeyword && (matchedKeyword.reply || "").trim().toUpperCase() === "[TOKEN_ABM]") {
+      isRequestingAbmToken = true;
+    } else {
+      const cleanNorm = lowerText.replace(/[^a-z0-9]/g, "");
+      const explicitTriggers = ["token", "tokenabm", "mintatoken", "cektoken", "ambiltoken", "nomortoken", "tokenujian", "tokenasesmen", "tokenhariini"];
+      if (explicitTriggers.includes(cleanNorm)) {
+        isRequestingAbmToken = true;
+      } else {
+        const abmKws = (abmConfig.keywords || "").split(",").map(k => k.trim().toLowerCase()).filter(Boolean);
+        if (abmKws.some(k => lowerText === k || (k.length >= 4 && lowerText.includes(k)))) {
+          isRequestingAbmToken = true;
+        }
+      }
+    }
+
+    if (isRequestingAbmToken) {
+      if (abmConfig.restriction === "whitelist_only" && !isDocPermitted) {
+        let displayId = fromPhone ? (fromPhone.length <= 13 ? `+${fromPhone}` : `ID: ${fromPhone}`) : (incomingLid ? `ID Akun: ${incomingLid}` : "");
+        let msg = `⛔ *Akses Token ABM Dibatasi*\n\n` +
+          `Maaf ${pushName}, nomor WhatsApp Anda (${displayId}) belum terdaftar sebagai guru/pengawas yang diizinkan untuk melihat Token ABM.\n\n` +
+          `Silakan hubungi proktor atau administrator sekolah untuk meminta izin akses.`;
+        const disclaimer = await getWaAiDisclaimer(env);
+        if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
+          msg += `\n\n──────────────────\n${disclaimer.trim()}`;
+        }
+        return msg;
+      }
+
+      const tokenData = await fetchAbmToken(env);
+      if (!tokenData.ok) {
+        if (tokenData.noSchedule) {
+          let msg = `ℹ️ *Token ABM Belum Tersedia*\n\n` +
+            `Saat ini belum terdapat peserta ujian yang terjadwal untuk hari ini di Dashboard ABM Kemendikdasmen.\n\n` +
+            `Token akan otomatis muncul saat pelaksanaan jadwal ujian aktif.`;
+          const disclaimer = await getWaAiDisclaimer(env);
+          if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
+            msg += `\n\n──────────────────\n${disclaimer.trim()}`;
+          }
+          return msg;
+        }
+        return `⚠️ ${tokenData.error}`;
+      }
+
+      const minutes = Math.floor(tokenData.expiresIn / 60);
+      const seconds = tokenData.expiresIn % 60;
+      const timeStr = minutes > 0 ? `${minutes} menit ${seconds} detik` : `${seconds} detik`;
+
+      const nowWib = new Intl.DateTimeFormat("id-ID", {
+        timeZone: "Asia/Jakarta",
+        dateStyle: "medium",
+        timeStyle: "medium"
+      }).format(new Date());
+
+      const digits = tokenData.token.split("").join(" ");
+      let replyText =
+        `🔑 *TOKEN ASESMEN BAKAT MINAT (ABM)*\n` +
+        `🏫 *${tokenData.schoolName}*\n\n` +
+        `Token Aktif:\n` +
+        `┏━━━━━━━━━━━━┓\n` +
+        `┃   *${digits}*   ┃\n` +
+        `┗━━━━━━━━━━━━┛\n\n` +
+        `⏱️ *Masa Berlaku:* ~${timeStr} lagi\n` +
+        `📅 *Diperbarui:* ${nowWib} WIB\n\n` +
+        `──────────────────\n` +
+        `💡 _Token ini berganti secara berkala. Ketik *token* lagi jika token sudah kedaluwarsa._`;
+
+      const disclaimer = await getWaAiDisclaimer(env);
+      if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
+        replyText += `\n\n──────────────────\n${disclaimer.trim()}`;
+      }
+      return replyText;
     }
 
     // 2. Cek apakah ada permintaan eksplisit dokumen (contoh: "minta file laporan", "kirim dokumen brosur", dll)
@@ -1861,7 +2189,7 @@ async function sendAdminWhatsAppMenu(env, chatId) {
       "Server WhatsApp Gateway belum dihubungkan. Jalankan skrip instalasi di Termux HP Anda.";
 
     buttons = [
-      [{ text: "📝 Kelola Kata Kunci & Jawaban", callback_data: "wa_manage_keywords" }],
+      [{ text: "📝 Kelola Kata Kunci & Jawaban", callback_data: "wa_manage_keywords" }, { text: "🔑 Token ABM", callback_data: "wa_abm_menu" }],
       [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "⚙️ Atur URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "📖 Panduan Deploy Gateway", callback_data: "wa_guide" }],
@@ -1880,7 +2208,8 @@ async function sendAdminWhatsAppMenu(env, chatId) {
 
     buttons = [
       [{ text: "🔄 Coba Hubungkan Ulang", callback_data: "wa_refresh_status" }],
-      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
+      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔑 Token ABM", callback_data: "wa_abm_menu" }],
+      [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
     ];
@@ -1930,7 +2259,8 @@ async function sendAdminWhatsAppMenu(env, chatId) {
     buttons = [
       ...actionRows,
       [{ text: mode === "keyword_only" ? "🔓 Ubah ke Mode Semua Pesan (AI)" : "🔒 Ubah ke Mode Hanya Kata Kunci", callback_data: "wa_toggle_mode" }],
-      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
+      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔑 Token ABM", callback_data: "wa_abm_menu" }],
+      [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }, { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }],
       [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
@@ -1953,7 +2283,8 @@ async function sendAdminWhatsAppMenu(env, chatId) {
     buttons = [
       [{ text: "📷 Scan QR Bot Kedua", callback_data: "wa_scan_qr_bot2" }],
       [{ text: mode === "keyword_only" ? "🔓 Ubah ke Mode Semua Pesan (AI)" : "🔒 Ubah ke Mode Hanya Kata Kunci", callback_data: "wa_toggle_mode" }],
-      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
+      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔑 Token ABM", callback_data: "wa_abm_menu" }],
+      [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }, { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }],
       [{ text: "🔌 Logout WhatsApp Utama", callback_data: "wa_disconnect_default" }],
       [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
@@ -1971,7 +2302,8 @@ async function sendAdminWhatsAppMenu(env, chatId) {
 
     buttons = [
       [{ text: "📷 Minta QR Code WhatsApp", callback_data: "wa_scan_qr_default" }],
-      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
+      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔑 Token ABM", callback_data: "wa_abm_menu" }],
+      [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "🔄 Cek Status Koneksi", callback_data: "wa_refresh_status" }],
       [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
@@ -3451,6 +3783,108 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // Submenu: Integrasi Token ABM
+  if (data === "wa_abm_menu") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await sendAdminAbmMenu(env, chatId);
+    return;
+  }
+
+  // Prompt Atur Akun Operator ABM
+  if (data === "abm_set_creds") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_abm_creds')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_abm_creds'
+    `).bind(`admin_state_${userId}`).run();
+
+    const conf = await getAbmConfig(env);
+    await sendText(env, chatId,
+      "⚙️ *Pengaturan Akun Operator ABM (Kemendikdasmen)*\n\n" +
+      (conf.username ? `• Username saat ini: \`${conf.username}\`\n• Sekolah: *${conf.schoolName}*\n\n` : "• Status: _Belum diatur_\n\n") +
+      "Silakan balas pesan ini dengan **Username** dan **Password** akun operator sekolah Anda.\n\n" +
+      "📝 *Format:* `<username> <password>`\n" +
+      "Contoh:\n`10203040 rahasia123`\n\n" +
+      "Ketik /cancel untuk membatalkan.",
+      { parse_mode: "Markdown" }
+    );
+    return;
+  }
+
+  // Tes Ambil Token ABM Langsung
+  if (data === "abm_test_token") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id, "Mengambil token dari server ABM...");
+    const tokenRes = await fetchAbmToken(env, true);
+    if (tokenRes.ok) {
+      const minutes = Math.floor(tokenRes.expiresIn / 60);
+      const seconds = tokenRes.expiresIn % 60;
+      await sendText(env, chatId,
+        `✅ *Tes Pengambilan Token Berhasil!*\n\n` +
+        `🏫 *Sekolah:* ${tokenRes.schoolName}\n` +
+        `🔑 *Nomor Token:* \`${tokenRes.token}\`\n` +
+        `⏱️ *Masa Berlaku:* ${minutes} menit ${seconds} detik\n\n` +
+        `Token ini akan otomatis dikirimkan ke WhatsApp saat ada guru/pengawas yang meminta.`,
+        { parse_mode: "Markdown" }
+      );
+    } else if (tokenRes.noSchedule) {
+      await sendText(env, chatId,
+        `🟡 *Koneksi Berhasil, Namun Belum Ada Jadwal Ujian*\n\n` +
+        `Keterangan dari server Kemendikdasmen:\n` +
+        `_Tidak terdapat peserta ujian yang terjadwal untuk hari ini._\n\n` +
+        `Token akan otomatis aktif pada hari pelaksanaan ujian.`,
+        { parse_mode: "Markdown" }
+      );
+    } else {
+      await sendText(env, chatId, `❌ *Gagal Mengambil Token:*\n${tokenRes.error}`, { parse_mode: "Markdown" });
+    }
+    await sendAdminAbmMenu(env, chatId);
+    return;
+  }
+
+  // Toggle Batasan Akses Token ABM
+  if (data === "abm_toggle_restriction") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const conf = await getAbmConfig(env);
+    const newRestriction = conf.restriction === "whitelist_only" ? "public" : "whitelist_only";
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES('abm_restriction', ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(newRestriction).run();
+    await answerCallback(env, query.id, newRestriction === "whitelist_only" ? "Hak Akses: Khusus Whitelist" : "Hak Akses: Semua Pengguna WA", true);
+    await sendAdminAbmMenu(env, chatId);
+    return;
+  }
+
+  // Hapus Kredensial ABM
+  if (data === "abm_clear_creds") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id, "Menghapus akun ABM...");
+    await env.DB.prepare(`
+      DELETE FROM settings WHERE key IN ('abm_username', 'abm_password', 'abm_access_token', 'abm_cached_token', 'abm_cached_expires_until')
+    `).run();
+    await sendText(env, chatId, "🗑️ Akun operator ABM telah dihapus dari sistem bot.");
+    await sendAdminAbmMenu(env, chatId);
+    return;
+  }
+
   // Panduan Deploy Gateway
   if (data === "wa_guide") {
     if (!admin) {
@@ -4389,6 +4823,50 @@ async function handleMessage(env, message) {
             }
           }
         );
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_abm_creds") {
+      if (text.startsWith("/")) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      } else {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        const parts = text.trim().split(/\s+/);
+        if (parts.length < 2) {
+          await sendText(env, chatId,
+            "❌ *Format Salah!*\n\n" +
+            "Harap kirimkan dengan format: `<username> <password>` (dipisahkan spasi).\n" +
+            "Contoh:\n`10203040 rahasia123`\n\n" +
+            "Ketik /abm untuk mengulang.",
+            { parse_mode: "Markdown" }
+          );
+          return;
+        }
+
+        const inputUser = parts[0].trim();
+        const inputPass = parts.slice(1).join(" ").trim();
+
+        await sendText(env, chatId, "⏳ Menguji login ke Dashboard ABM Kemendikdasmen...");
+        const loginRes = await loginAbm(env, inputUser, inputPass);
+        if (!loginRes.ok) {
+          await sendText(env, chatId,
+            `❌ *Login Gagal!*\n\n` +
+            `Keterangan: ${loginRes.error}\n\n` +
+            "Periksa kembali username dan password Anda, lalu coba lagi di /abm.",
+            { parse_mode: "Markdown" }
+          );
+          return;
+        }
+
+        await sendText(env, chatId,
+          `🎉 *Akun Operator ABM Berhasil Terhubung!*\n\n` +
+          `🏫 *Sekolah:* ${loginRes.schoolName}\n` +
+          `👤 *Username:* \`${inputUser}\`\n\n` +
+          "✅ Bot sekarang dapat mengambil nomor token secara otomatis saat ada guru/pengawas yang meminta di WhatsApp.",
+          { parse_mode: "Markdown" }
+        );
+        await sendAdminAbmMenu(env, chatId);
         return;
       }
     }
@@ -5695,6 +6173,16 @@ async function handleMessage(env, message) {
         `Setelah itu, ketik /admin untuk membuka dashboard (${urls.baseUrl}).`
       );
     }
+    return;
+  }
+
+  // Perintah Integrasi Token ABM
+  if (text.startsWith("/abm") || text === "/tokenabm") {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
+      return;
+    }
+    await sendAdminAbmMenu(env, chatId);
     return;
   }
 
