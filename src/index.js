@@ -421,9 +421,6 @@ async function sendAdminArchivesMenu(env, chatId, page = 1) {
 
   const urls = await getAdminDashboardUrls(env);
   inlineKeyboard.push([
-    { text: "🚀 Masuk ke Arsip Web (1-Klik)", url: urls.oneClickUrl }
-  ]);
-  inlineKeyboard.push([
     { text: "🖥️ Buka Dashboard Web", url: urls.baseUrl }
   ]);
   inlineKeyboard.push([
@@ -2393,9 +2390,6 @@ async function handleCallbackQuery(env, query) {
         reply_markup: {
           inline_keyboard: [
             [
-              { text: "🚀 Masuk 1-Klik ke Dashboard Web", url: urls.oneClickUrl }
-            ],
-            [
               { text: "👥 Divisi Karyawan AI", callback_data: "menu_staff" },
               { text: "📁 Arsip Dokumen Admin", callback_data: "menu_archives" }
             ],
@@ -2436,16 +2430,13 @@ async function handleCallbackQuery(env, query) {
       "👤 *Nama Pengguna:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
       `🔑 *Sandi Aktif:* \`${urls.pass}\`\n` +
       `📌 *Sumber Sandi:* ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret/Fallback)"}\n\n` +
-      "💡 *Cara Paling Praktis:*\n" +
-      "Klik tombol *🚀 Masuk 1-Klik Otomatis* untuk langsung membuka dashboard tanpa perlu memasukkan sandi!\n\n" +
       "Perintah Pengaturan Sandi:\n" +
       "• /setpass <sandi_baru> : Ubah sandi dashboard langsung\n" +
       "• /resetpass : Reset sandi ke default Cloudflare",
       {
         reply_markup: {
           inline_keyboard: [
-            [{ text: "🚀 Masuk 1-Klik Otomatis", url: urls.oneClickUrl }],
-            [{ text: "🖥️ Buka Dashboard (Manual)", url: urls.baseUrl }],
+            [{ text: "🖥️ Buka Dashboard Web", url: urls.baseUrl }],
             [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
           ]
         }
@@ -2999,11 +2990,11 @@ async function handleMessage(env, message) {
           `🌐 *Dashboard:* ${urls.baseUrl}\n` +
           "👤 *Username:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
           `🔑 *Sandi Baru:* \`${newPass}\`\n\n` +
-          "Gunakan kredensial ini untuk login ke dashboard web atau klik tautan 1-klik di bawah:",
+          "Gunakan kredensial ini untuk login ke dashboard web:",
           {
             reply_markup: {
               inline_keyboard: [
-                [{ text: "🚀 Masuk 1-Klik ke Dashboard", url: urls.oneClickUrl }],
+                [{ text: "🖥️ Buka Dashboard Web", url: urls.baseUrl }],
                 [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
               ]
             }
@@ -3801,11 +3792,11 @@ async function handleMessage(env, message) {
         `🌐 *Dashboard:* ${urls.baseUrl}\n` +
         "👤 *Username:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
         `🔑 *Sandi Baru:* \`${newPass}\`\n\n` +
-        "Gunakan kredensial ini untuk login ke dashboard web atau langsung buka lewat tautan 1-klik di bawah:",
+        "Gunakan kredensial ini untuk login ke dashboard web:",
         {
           reply_markup: {
             inline_keyboard: [
-              [{ text: "🚀 Masuk 1-Klik ke Dashboard", url: urls.oneClickUrl }],
+              [{ text: "🖥️ Buka Dashboard Web", url: urls.baseUrl }],
               [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
             ]
           }
@@ -3854,16 +3845,13 @@ async function handleMessage(env, message) {
       "👤 *Nama Pengguna:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
       `🔑 *Sandi Aktif:* \`${urls.pass}\`\n` +
       `📌 *Sumber Sandi:* ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret/Fallback)"}\n\n` +
-      "💡 *Cara Masuk Paling Praktis:*\n" +
-      "Klik tombol *🚀 Masuk 1-Klik Otomatis* di bawah untuk langsung membuka dashboard tanpa perlu mengetik sandi!\n\n" +
       "Perintah bantuan:\n" +
       "• /setpass <sandi> : Ubah sandi dashboard web\n" +
       "• /resetpass : Reset sandi ke default Cloudflare",
       {
         reply_markup: {
           inline_keyboard: [
-            [{ text: "🚀 Masuk 1-Klik Otomatis", url: urls.oneClickUrl }],
-            [{ text: "🖥️ Buka Dashboard (Manual)", url: urls.baseUrl }],
+            [{ text: "🖥️ Buka Dashboard Web", url: urls.baseUrl }],
             [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
           ]
         }
@@ -3933,7 +3921,7 @@ async function handleMessage(env, message) {
       {
         reply_markup: {
           inline_keyboard: [
-            [{ text: "🚀 Masuk 1-Klik Otomatis", url: urls.oneClickUrl }],
+            [{ text: "🖥️ Buka Dashboard Web", url: urls.baseUrl }],
             [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
           ]
         }
@@ -4018,7 +4006,6 @@ async function handleMessage(env, message) {
         "• *Nama Pengguna:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
         `• *Sandi:* \`${urls.pass}\`\n` +
         `• *Sumber Sandi:* ${isCustomPass ? "Kustom (Database D1)" : "Default (Cloudflare/Fallback)"}\n\n` +
-        "💡 *Tips Cepat:* Klik tombol *🚀 Masuk 1-Klik Otomatis* di bawah untuk langsung membuka dashboard tanpa perlu mengetik sandi!\n\n" +
         "Perintah Pengaturan Bot:\n" +
         "• /getpass : Cek kredensial login dashboard web\n" +
         "• /setpass <SANDI> : Ubah sandi administrator\n" +
@@ -4044,7 +4031,6 @@ async function handleMessage(env, message) {
         {
           reply_markup: {
             inline_keyboard: [
-              [{ text: "🚀 Masuk 1-Klik Otomatis", url: urls.oneClickUrl }],
               [{ text: "🖥️ Buka Dashboard Web", url: urls.baseUrl }],
               [{ text: "👥 Divisi Karyawan AI", callback_data: "menu_staff" }],
               [{ text: "📁 Arsip Dokumen Admin", callback_data: "menu_archives" }],
