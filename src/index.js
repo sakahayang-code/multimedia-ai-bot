@@ -1234,12 +1234,42 @@ async function setWaKeywords(env, keywordsArray) {
   }
 }
 
+async function getWaAiDisclaimer(env) {
+  try {
+    if (env.DB) {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key='wa_ai_disclaimer'").first();
+      if (row?.value !== undefined && row?.value !== null) {
+        return row.value;
+      }
+    }
+  } catch (e) {
+    console.error("Gagal membaca wa_ai_disclaimer:", e);
+  }
+  return "_🤖 Pesan ini dibuat & dijawab secara otomatis oleh asisten AI._";
+}
+
+async function setWaAiDisclaimer(env, disclaimer) {
+  try {
+    if (env.DB) {
+      await env.DB.prepare(`
+        INSERT INTO settings(key, value) VALUES('wa_ai_disclaimer', ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+      `).bind(disclaimer).run();
+    }
+  } catch (e) {
+    console.error("Gagal menyimpan wa_ai_disclaimer:", e);
+  }
+}
+
 async function sendAdminWaKeywordsMenu(env, chatId) {
   const mode = await getWaReplyMode(env);
   const keywords = await getWaKeywords(env);
+  const disclaimer = await getWaAiDisclaimer(env);
+  const isDisclaimerActive = disclaimer && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase()) && disclaimer.trim();
 
   let text = "📝 *Kelola Kata Kunci & Jawaban WhatsApp*\n\n";
-  text += `🎯 *Mode Balasan:* ${mode === "keyword_only" ? "🔒 **Hanya Kata Kunci (Dibatasi)**" : "🤖 **Semua Pesan (AI Bebas)**"}\n\n`;
+  text += `🎯 *Mode Balasan:* ${mode === "keyword_only" ? "🔒 **Hanya Kata Kunci (Dibatasi)**" : "🤖 **Semua Pesan (AI Bebas)**"}\n`;
+  text += `📢 *Keterangan Otomatis AI:* ${isDisclaimerActive ? `\n   ${disclaimer.trim()}` : "_(Nonaktif)_"}\n\n`;
 
   if (keywords.length === 0) {
     text += "⚠️ _Belum ada kata kunci terdaftar. Bot tidak akan membalas pesan apapun di WhatsApp jika dalam mode Hanya Kata Kunci._\n\n";
@@ -1256,15 +1286,18 @@ async function sendAdminWaKeywordsMenu(env, chatId) {
   text += "💡 *Panduan Aturan:*\n" +
     "• *Jawaban Teks:* Tulis balasan langsung (contoh: `Waalaikumussalam`).\n" +
     "• *Jawaban AI:* Tulis `[AI]` pada jawaban agar dibalas dengan kecerdasan Gemini.\n" +
-    "• *Mode Hanya Kata Kunci:* Jika pesan tidak cocok dengan kata kunci di atas, bot **TIDAK AKAN MEMBALAS SAMA SEKALI**.\n\n" +
+    "• *Mode Hanya Kata Kunci:* Jika pesan tidak cocok dengan kata kunci di atas, bot **TIDAK AKAN MEMBALAS SAMA SEKALI**.\n" +
+    "• *Keterangan Otomatis AI:* `/setwadisclaimer <teks>` untuk mengubah catatan kaki balasan AI (atau `/setwadisclaimer off`).\n\n" +
     "Anda juga dapat menggunakan perintah cepat:\n" +
     "`/setwakt <kata_kunci> | <jawaban>`\n" +
     "`/delwakt <kata_kunci>`\n" +
-    "`/wamode <keyword|all>`";
+    "`/wamode <keyword|all>`\n" +
+    "`/setwadisclaimer <teks>`";
 
   const buttons = [
     [{ text: "➕ Tambah Kata Kunci", callback_data: "wa_add_keyword" }],
     keywords.length > 0 ? [{ text: "🗑️ Hapus Kata Kunci", callback_data: "wa_del_keyword_prompt" }] : [],
+    [{ text: "✏️ Ubah Keterangan Otomatis AI", callback_data: "wa_set_disclaimer_prompt" }],
     [{ text: mode === "keyword_only" ? "🔓 Ubah ke Mode Semua Pesan (AI)" : "🔒 Ubah ke Mode Hanya Kata Kunci", callback_data: "wa_toggle_mode" }],
     [{ text: "🔄 Reset Kata Kunci Bawaan", callback_data: "wa_reset_keywords" }],
     [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }, { text: "👑 Panel Admin", callback_data: "menu_admin" }]
@@ -1350,7 +1383,14 @@ async function handleWhatsAppMessage(env, payload) {
     await saveMessage(env, userId, "user", text);
     await saveMessage(env, userId, "model", answer);
 
-    return answer;
+    // Sisipkan catatan kaki otomatis AI jika aktif
+    const disclaimer = await getWaAiDisclaimer(env);
+    let finalAnswer = answer;
+    if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
+      finalAnswer = `${answer.trim()}\n\n──────────────────\n${disclaimer.trim()}`;
+    }
+
+    return finalAnswer;
   } catch (err) {
     console.error("Error handling WhatsApp message:", err);
     return null;
@@ -3046,6 +3086,31 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // Prompt Ubah Keterangan Otomatis AI WhatsApp
+  if (data === "wa_set_disclaimer_prompt") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_wa_disclaimer')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_wa_disclaimer'
+    `).bind(`admin_state_${userId}`).run();
+
+    const current = await getWaAiDisclaimer(env);
+    await sendText(env, chatId,
+      "✏️ *Ubah Keterangan Otomatis AI WhatsApp*\n\n" +
+      `Keterangan saat ini:\n${current}\n\n` +
+      "Silakan kirimkan teks keterangan baru yang Anda inginkan.\n" +
+      "(Gunakan format miring WhatsApp dengan `_teks_` agar rapi)\n\n" +
+      "💡 *Tips:* Kirim `off` untuk menonaktifkan keterangan ini.\n" +
+      "Ketik /cancel untuk membatalkan.",
+      { parse_mode: "Markdown" }
+    );
+    return;
+  }
+
   // Prompt Hapus Kata Kunci WhatsApp
   if (data === "wa_del_keyword_prompt") {
     if (!admin) {
@@ -3798,6 +3863,32 @@ async function handleMessage(env, message) {
               inline_keyboard: [
                 [{ text: "➕ Tambah Kata Kunci Lagi", callback_data: "wa_add_keyword" }],
                 [{ text: "📝 Lihat Daftar Kata Kunci", callback_data: "wa_manage_keywords" }],
+                [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+              ]
+            }
+          }
+        );
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_wa_disclaimer") {
+      if (text.startsWith("/")) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      } else {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        const trimmed = text.trim();
+        await setWaAiDisclaimer(env, trimmed);
+        const isOff = ["off", "none", "false", "0"].includes(trimmed.toLowerCase());
+        await sendText(env, chatId,
+          isOff
+            ? "✅ *Keterangan otomatis balasan AI WhatsApp dinonaktifkan.*"
+            : `✅ *Keterangan otomatis AI WhatsApp berhasil diperbarui!*\n\n${trimmed}`,
+          {
+            parse_mode: "Markdown",
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }],
                 [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
               ]
             }
@@ -5023,6 +5114,52 @@ async function handleMessage(env, message) {
       );
       return;
     }
+  }
+
+  if (text.startsWith("/setwadisclaimer")) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
+      return;
+    }
+    const val = text.slice(16).trim();
+    if (!val) {
+      const current = await getWaAiDisclaimer(env);
+      await sendText(env, chatId,
+        "⚙️ *Pengaturan Keterangan Otomatis Balasan AI WhatsApp:*\n\n" +
+        `Keterangan saat ini:\n${current}\n\n` +
+        "Cara mengubah:\n" +
+        "`/setwadisclaimer <teks baru>`\n\n" +
+        "Contoh:\n" +
+        "`/setwadisclaimer _🤖 Pesan ini dibuat & dijawab secara otomatis oleh asisten AI._`\n\n" +
+        "Untuk menonaktifkan keterangan: `/setwadisclaimer off`",
+        { parse_mode: "Markdown" }
+      );
+      return;
+    }
+    await setWaAiDisclaimer(env, val);
+    const isOff = ["off", "none", "false", "0"].includes(val.toLowerCase());
+    await sendText(env, chatId,
+      isOff
+        ? "✅ *Keterangan otomatis balasan AI WhatsApp dinonaktifkan.*"
+        : `✅ *Keterangan otomatis balasan AI WhatsApp berhasil diperbarui:*\n\n${val}`,
+      { parse_mode: "Markdown" }
+    );
+    return;
+  }
+
+  if (text.startsWith("/wadisclaimer")) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
+      return;
+    }
+    const current = await getWaAiDisclaimer(env);
+    await sendText(env, chatId,
+      "📢 *Keterangan Otomatis Balasan AI WhatsApp Saat Ini:*\n\n" +
+      `${current}\n\n` +
+      "Ubah dengan perintah:\n`/setwadisclaimer <teks baru>`",
+      { parse_mode: "Markdown" }
+    );
+    return;
   }
 
   // Permintaan Berkas / Dokumen Apapun Secara Langsung (Bahasa Alami)
@@ -6314,6 +6451,7 @@ async function adminApi(request, env, pathname, url) {
     const config = await getWaGatewayConfig(env);
     const replyMode = await getWaReplyMode(env);
     const keywords = await getWaKeywords(env);
+    const aiDisclaimer = await getWaAiDisclaimer(env);
     let gatewayStatus = null;
     if (config.url) {
       gatewayStatus = await getWaGatewayStatus(env);
@@ -6323,6 +6461,7 @@ async function adminApi(request, env, pathname, url) {
       hasSecret: Boolean(config.secret),
       replyMode,
       keywords,
+      aiDisclaimer,
       gatewayStatus
     });
   }
@@ -6340,15 +6479,20 @@ async function adminApi(request, env, pathname, url) {
     if (body.keywords !== undefined && Array.isArray(body.keywords)) {
       await setWaKeywords(env, body.keywords);
     }
+    if (body.aiDisclaimer !== undefined) {
+      await setWaAiDisclaimer(env, String(body.aiDisclaimer));
+    }
     const updated = await getWaGatewayConfig(env);
     const replyMode = await getWaReplyMode(env);
     const keywords = await getWaKeywords(env);
+    const aiDisclaimer = await getWaAiDisclaimer(env);
     return json({
       ok: true,
       url: updated.url,
       hasSecret: Boolean(updated.secret),
       replyMode,
-      keywords
+      keywords,
+      aiDisclaimer
     });
   }
 
