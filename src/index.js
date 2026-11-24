@@ -1100,6 +1100,226 @@ async function adminAuthorized(request, env, url) {
   return checkPassMatch(h, expected, env);
 }
 
+// --- WHATSAPP GATEWAY (BAILEYS) HELPERS ---
+async function getWaGatewayConfig(env) {
+  let url = env.WA_GATEWAY_URL || "";
+  let secret = env.WA_GATEWAY_SECRET || "multimedia-wa-secret-2026";
+  try {
+    if (env.DB) {
+      const uRow = await env.DB.prepare("SELECT value FROM settings WHERE key='wa_gateway_url'").first();
+      if (uRow?.value) url = uRow.value.trim();
+      const sRow = await env.DB.prepare("SELECT value FROM settings WHERE key='wa_gateway_secret'").first();
+      if (sRow?.value) secret = sRow.value.trim();
+    }
+  } catch {}
+  return { url: url.replace(/\/+$/, ""), secret };
+}
+
+async function setWaGatewayConfig(env, url, secret) {
+  if (url !== undefined) {
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES('wa_gateway_url', ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(String(url || "").trim().replace(/\/+$/, "")).run();
+  }
+  if (secret !== undefined) {
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES('wa_gateway_secret', ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(String(secret || "").trim()).run();
+  }
+}
+
+async function getWaGatewayStatus(env) {
+  const { url, secret } = await getWaGatewayConfig(env);
+  if (!url) {
+    return { ok: false, configured: false, error: "URL Gateway belum diatur." };
+  }
+  try {
+    const res = await fetch(`${url}/status`, {
+      headers: { "x-gateway-secret": secret },
+      signal: AbortSignal.timeout(6000)
+    });
+    if (!res.ok) {
+      return { ok: false, configured: true, error: `Gateway HTTP ${res.status}` };
+    }
+    const data = await res.json();
+    return { ok: true, configured: true, ...data };
+  } catch (e) {
+    return { ok: false, configured: true, error: "Tidak dapat menjangkau server gateway: " + e.message };
+  }
+}
+
+async function broadcastToAdmins(env, text, extra = {}) {
+  const adminIds = (env.ADMIN_TELEGRAM_IDS || "").split(",").map(x => x.trim()).filter(Boolean);
+  try {
+    const dbAdmins = await env.DB.prepare("SELECT value FROM settings WHERE key='admin_telegram_ids'").first();
+    if (dbAdmins?.value) {
+      for (const id of String(dbAdmins.value).split(",").map(x => x.trim()).filter(Boolean)) {
+        if (!adminIds.includes(id)) adminIds.push(id);
+      }
+    }
+  } catch {}
+
+  for (const aId of adminIds) {
+    try {
+      await sendText(env, aId, text, extra);
+    } catch (e) {
+      console.error(`Failed to broadcast to admin ${aId}:`, e);
+    }
+  }
+}
+
+async function handleWhatsAppMessage(env, payload) {
+  const fromPhone = String(payload.from || "").replace(/\D/g, "");
+  const text = (payload.text || "").trim();
+  const pushName = payload.name || "Pengguna WhatsApp";
+  if (!fromPhone || !text) return null;
+
+  const userId = "wa:" + fromPhone;
+  const user = await ensureUser(env, {
+    id: userId,
+    username: fromPhone,
+    first_name: pushName
+  });
+
+  const isUserAllowed = await allowed(env, userId, false, "Asia/Jakarta");
+  if (!isUserAllowed) {
+    const effective = await getEffectiveUserLimit(env, userId);
+    return `Maaf ${pushName}, batas kuota pesan harian Anda (${effective.limit} pesan/hari) telah tercapai. Silakan coba lagi besok.`;
+  }
+
+  const history = await getHistory(env, userId);
+  const userRole = await getUserRole(env, userId);
+
+  const answer = await askGemini(env, {
+    prompt: text,
+    history,
+    memory: user?.long_memory || "",
+    role: userRole,
+    timezone: "Asia/Jakarta"
+  });
+
+  await incrementUsage(env, userId, "Asia/Jakarta");
+  await saveMessage(env, userId, "user", text);
+  await saveMessage(env, userId, "model", answer);
+
+  return answer;
+}
+
+async function handleWhatsAppWebhook(env, payload) {
+  if (!payload || !payload.event) {
+    return json({ ok: false, error: "Missing event in payload" }, 400);
+  }
+
+  if (payload.event === "connected") {
+    const phone = payload.phone || payload.id;
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES('wa_connected_phone', ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(String(phone)).run();
+
+    await broadcastToAdmins(env,
+      "🎉 *WhatsApp Berhasil Terhubung!*\n\n" +
+      `📱 Nomor HP: \`+${phone}\`\n` +
+      `👤 Nama Akun: *${payload.name || "WhatsApp"}*\n\n` +
+      "✅ Bot AI Multimediatama sekarang aktif melayani pesan dari WhatsApp secara otomatis!",
+      { parse_mode: "Markdown" }
+    );
+    return json({ ok: true });
+  }
+
+  if (payload.event === "disconnected") {
+    await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_phone'").run();
+    await broadcastToAdmins(env,
+      "⚠️ *Koneksi WhatsApp Terputus!*\n\n" +
+      `Keterangan: ${payload.reason || "Koneksi tertutup"}\n\n` +
+      "Ketik /whatsapp di Telegram untuk melihat status atau scan QR ulang.",
+      { parse_mode: "Markdown" }
+    );
+    return json({ ok: true });
+  }
+
+  if (payload.event === "message") {
+    const reply = await handleWhatsAppMessage(env, payload);
+    return json({ ok: true, reply });
+  }
+
+  return json({ ok: true, status: "event received" });
+}
+
+async function sendAdminWhatsAppMenu(env, chatId) {
+  const { url } = await getWaGatewayConfig(env);
+  const status = await getWaGatewayStatus(env);
+
+  let statusText = "";
+  let buttons = [];
+
+  if (!url) {
+    statusText =
+      "📱 *Integrasi WhatsApp Multi-Device (Baileys)*\n\n" +
+      "⚠️ *Status Gateway: Belum Dikonfigurasi*\n\n" +
+      "Server WhatsApp Gateway belum dihubungkan. Ikuti langkah berikut:\n" +
+      "1. Deploy microservice di folder `whatsapp-gateway/` (bisa di Railway / Render / VPS).\n" +
+      "2. Dapatkan URL server gateway Anda (misal: `https://my-wa.up.railway.app`).\n" +
+      "3. Klik tombol *⚙️ Atur URL Gateway* di bawah atau ketik:\n" +
+      "`/setwaurl <URL> [SECRET]`";
+
+    buttons = [
+      [{ text: "⚙️ Atur URL Gateway", callback_data: "wa_set_url_prompt" }],
+      [{ text: "📖 Panduan Deploy Gateway", callback_data: "wa_guide" }],
+      [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
+    ];
+  } else if (!status.ok) {
+    statusText =
+      "📱 *Integrasi WhatsApp Multi-Device (Baileys)*\n\n" +
+      `🌐 *URL Gateway:* \`${url}\`\n` +
+      `⚠️ *Status:* 🔴 Offline / Tidak Dapat Dihubungi\n` +
+      `Keterangan: ${status.error || "Gagal terkoneksi"}\n\n` +
+      "Pastikan server gateway Anda di Railway/Render/VPS sedang aktif.";
+
+    buttons = [
+      [{ text: "🔄 Coba Hubungkan Ulang", callback_data: "wa_refresh_status" }],
+      [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
+      [{ text: "📖 Panduan Deploy Gateway", callback_data: "wa_guide" }],
+      [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
+    ];
+  } else if (status.connected) {
+    const phone = status.user?.phone || "Aktif";
+    statusText =
+      "📱 *Integrasi WhatsApp Multi-Device (Baileys)*\n\n" +
+      `🌐 *URL Gateway:* \`${url}\`\n` +
+      `🟢 *Status Koneksi:* **TERHUBUNG**\n` +
+      `📱 *Nomor WhatsApp:* \`+${phone}\`\n` +
+      `👤 *Nama:* ${status.user?.name || "-"}\n\n` +
+      "✅ Bot AI otomatis membalas setiap pesan WhatsApp yang masuk ke nomor ini menggunakan kecerdasan Gemini.";
+
+    buttons = [
+      [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }],
+      [{ text: "🔌 Putuskan WhatsApp (Logout)", callback_data: "wa_disconnect" }],
+      [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
+      [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
+    ];
+  } else {
+    statusText =
+      "📱 *Integrasi WhatsApp Multi-Device (Baileys)*\n\n" +
+      `🌐 *URL Gateway:* \`${url}\`\n` +
+      `🟡 *Status Koneksi:* **MENUNGGU SCAN QR CODE**\n\n` +
+      "Klik tombol **📷 Minta QR Code WhatsApp** di bawah untuk menampilkan QR Code langsung di chat ini, lalu scan dari aplikasi WhatsApp di HP Anda.";
+
+    buttons = [
+      [{ text: "📷 Minta QR Code WhatsApp", callback_data: "wa_scan_qr" }],
+      [{ text: "🔄 Cek Status Koneksi", callback_data: "wa_refresh_status" }],
+      [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
+      [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
+    ];
+  }
+
+  await sendText(env, chatId, statusText, {
+    reply_markup: { inline_keyboard: buttons }
+  });
+}
+
 async function getDailyLimit(env) {
   try {
     if (env.DB) {
@@ -2398,16 +2618,189 @@ async function handleCallbackQuery(env, query) {
               { text: "🖥️ Buka Dashboard Web", url: urls.baseUrl }
             ],
             [
-              { text: "🔑 Ganti API Key Gemini", callback_data: "edit_key" },
+              { text: "📱 Kelola WhatsApp", callback_data: "menu_whatsapp" },
               { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" }
             ],
             [
-              { text: "🌐 Kelola Daftar Website", callback_data: "admin_manage_websites" },
+              { text: "🔑 Ganti API Key Gemini", callback_data: "edit_key" },
               { text: "🔐 Sandi Dashboard", callback_data: "info_password" }
             ],
             [
+              { text: "🌐 Kelola Daftar Website", callback_data: "admin_manage_websites" },
               { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
             ]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  // Submenu: Kelola WhatsApp Multi-Device
+  if (data === "menu_whatsapp" || data === "wa_refresh_status") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id, data === "wa_refresh_status" ? "Memeriksa status gateway..." : "");
+    await sendAdminWhatsAppMenu(env, chatId);
+    return;
+  }
+
+  // Scan QR Code WhatsApp
+  if (data === "wa_scan_qr") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const { url, secret } = await getWaGatewayConfig(env);
+    if (!url) {
+      await answerCallback(env, query.id, "URL Gateway belum diatur!", true);
+      await sendAdminWhatsAppMenu(env, chatId);
+      return;
+    }
+    await answerCallback(env, query.id, "Mengambil QR Code WhatsApp...");
+
+    try {
+      const res = await fetch(`${url}/qr.png`, {
+        headers: { "x-gateway-secret": secret },
+        signal: AbortSignal.timeout(10000)
+      });
+
+      if (res.ok && (res.headers.get("content-type") || "").includes("image")) {
+        const qrBytes = await res.arrayBuffer();
+        await sendPhoto(env, chatId, qrBytes,
+          "📷 *Scan QR Code WhatsApp*\n\n" +
+          "1. Buka aplikasi WhatsApp di HP Anda.\n" +
+          "2. Masuk ke **Menu (Titik 3) > Perangkat Tertaut > Tautkan Perangkat**.\n" +
+          "3. Arahkan kamera HP ke gambar QR Code di atas.\n\n" +
+          "⏱️ *QR Code berlaku selama ~30-60 detik.* Jika habis waktu, klik tombol **🔄 Minta QR Baru** di bawah.",
+          {
+            parse_mode: "Markdown",
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "🔄 Minta QR Baru", callback_data: "wa_scan_qr" }],
+                [{ text: "🔄 Cek Status Terhubung", callback_data: "wa_refresh_status" }],
+                [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+              ]
+            }
+          }
+        );
+        return;
+      }
+
+      const errText = await res.text();
+      await sendText(env, chatId,
+        `⚠️ *QR Code Belum Tersedia*\n\n${errText || "Sedang menginisialisasi sesi WhatsApp. Silakan klik tombol di bawah untuk mencoba lagi dalam 5-10 detik."}`,
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "🔄 Coba Lagi", callback_data: "wa_scan_qr" }],
+              [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+            ]
+          }
+        }
+      );
+    } catch (err) {
+      await sendText(env, chatId, `⚠️ Gagal menghubungi gateway WhatsApp: ${err.message}`, {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🔄 Coba Lagi", callback_data: "wa_scan_qr" }],
+            [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+          ]
+        }
+      });
+    }
+    return;
+  }
+
+  // Putuskan Koneksi WhatsApp (Logout)
+  if (data === "wa_disconnect") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const { url, secret } = await getWaGatewayConfig(env);
+    if (!url) {
+      await answerCallback(env, query.id, "URL Gateway belum diatur!", true);
+      return;
+    }
+    await answerCallback(env, query.id, "Memutuskan sesi WhatsApp...");
+    try {
+      const res = await fetch(`${url}/logout`, {
+        method: "POST",
+        headers: { "x-gateway-secret": secret },
+        signal: AbortSignal.timeout(8000)
+      });
+      const d = await res.json().catch(() => ({}));
+      await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_phone'").run();
+      await sendText(env, chatId,
+        "🔌 *Koneksi WhatsApp Berhasil Diputuskan*\n\n" +
+        (d.message || "Sesi autentikasi telah dihapus. Anda dapat scan QR baru kapan saja untuk menghubungkan kembali."),
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "📷 Scan QR Baru", callback_data: "wa_scan_qr" }],
+              [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+            ]
+          }
+        }
+      );
+    } catch (e) {
+      await sendText(env, chatId, "⚠️ Gagal memutuskan koneksi: " + e.message);
+    }
+    return;
+  }
+
+  // Prompt Atur URL Gateway
+  if (data === "wa_set_url_prompt") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_wa_url')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_wa_url'
+    `).bind(`admin_state_${userId}`).run();
+
+    const { url, secret } = await getWaGatewayConfig(env);
+    await sendText(env, chatId,
+      "⚙️ *Pengaturan URL WhatsApp Gateway*\n\n" +
+      (url ? `• URL saat ini: \`${url}\`\n• Secret saat ini: \`${secret ? maskKey(secret) : "(default)"}\`\n\n` : "• URL saat ini: _Belum diatur_\n\n") +
+      "Silakan kirimkan URL server WhatsApp Gateway Anda (dan secret token jika berbeda).\n\n" +
+      "• Format: `<URL_GATEWAY>` atau `<URL_GATEWAY> <SECRET>`\n" +
+      "• Contoh: `https://my-wa.up.railway.app multimedia-wa-secret-2026`\n\n" +
+      "Ketik /cancel untuk membatalkan."
+    );
+    return;
+  }
+
+  // Panduan Deploy Gateway
+  if (data === "wa_guide") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await sendText(env, chatId,
+      "📖 *Panduan Deploy WhatsApp Gateway (Baileys)*\n\n" +
+      "Gateway telah disiapkan di dalam folder `whatsapp-gateway/` pada repository ini.\n\n" +
+      "🚀 *Pilihan 1: Railway.app (Rekomendasi)*\n" +
+      "1. Login ke [railway.app](https://railway.app/) dengan akun GitHub.\n" +
+      "2. Buat proyek baru dari repo `sakahayang-code/multimedia-ai-bot`.\n" +
+      "3. Set Root Directory ke `/whatsapp-gateway`.\n" +
+      "4. Tambahkan Variable: `GATEWAY_SECRET` dan `WORKER_WEBHOOK_URL` (`https://multimedia-ai-bot.info-sakahayang.workers.dev/whatsapp/webhook`).\n" +
+      "5. Klik Generate Domain lalu salin URL-nya.\n\n" +
+      "🐳 *Pilihan 2: VPS (Docker Compose)*\n" +
+      "Jalankan di server Anda:\n" +
+      "`cd whatsapp-gateway && docker compose up -d`\n\n" +
+      "Setelah aktif, gunakan tombol *⚙️ Atur URL Gateway* untuk menghubungkannya.",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "⚙️ Atur URL Gateway", callback_data: "wa_set_url_prompt" }],
+            [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
           ]
         }
       }
@@ -2996,6 +3389,49 @@ async function handleMessage(env, message) {
               inline_keyboard: [
                 [{ text: "🖥️ Buka Dashboard Web", url: urls.baseUrl }],
                 [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
+              ]
+            }
+          }
+        );
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_wa_url") {
+      if (text.startsWith("/")) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      } else {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        const parts = text.split(/\s+/);
+        const inputUrl = parts[0].trim();
+        const inputSecret = parts[1] ? parts.slice(1).join(" ").trim() : undefined;
+
+        if (!/^https?:\/\//i.test(inputUrl)) {
+          await sendText(env, chatId,
+            "⚠️ URL tidak valid. Pastikan dimulai dengan http:// atau https://\n\nContoh: `https://my-wa.up.railway.app`",
+            {
+              reply_markup: {
+                inline_keyboard: [
+                  [{ text: "🔄 Coba Lagi", callback_data: "wa_set_url_prompt" }],
+                  [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+                ]
+              }
+            }
+          );
+          return;
+        }
+
+        await setWaGatewayConfig(env, inputUrl, inputSecret);
+        await sendText(env, chatId,
+          "✅ *URL WhatsApp Gateway Berhasil Disimpan!*\n\n" +
+          `🌐 URL: \`${inputUrl}\`\n` +
+          `🔐 Secret: \`${inputSecret ? maskKey(inputSecret) : "(tetap / default)"}\`\n\n` +
+          "Memeriksa status gateway sekarang...",
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "📷 Scan QR Code", callback_data: "wa_scan_qr" }],
+                [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
               ]
             }
           }
@@ -4027,6 +4463,7 @@ async function handleMessage(env, message) {
         "• /getkey : Cek API Key yang aktif\n" +
         "• /resetkey : Hapus key kustom (kembali ke default)\n" +
         "• /usage : Cek penggunaan & kuota\n" +
+        "• /whatsapp : Buka menu integrasi WhatsApp Multi-Device\n" +
         "• /dashboard : Tampilkan tautan dashboard web",
         {
           reply_markup: {
@@ -4050,6 +4487,61 @@ async function handleMessage(env, message) {
         `Setelah itu, ketik /admin untuk membuka dashboard (${urls.baseUrl}).`
       );
     }
+    return;
+  }
+
+  // Perintah WhatsApp Gateway
+  if (text.startsWith("/whatsapp") || text === "/wa") {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
+      return;
+    }
+    await sendAdminWhatsAppMenu(env, chatId);
+    return;
+  }
+
+  if (text.startsWith("/setwaurl")) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
+      return;
+    }
+    const parts = text.split(/\s+/).slice(1);
+    const inputUrl = (parts[0] || "").trim();
+    const inputSecret = parts[1] ? parts.slice(1).join(" ").trim() : undefined;
+
+    if (!inputUrl || !/^https?:\/\//i.test(inputUrl)) {
+      await sendText(env, chatId,
+        "⚙️ *Format Pengaturan URL WhatsApp Gateway:*\n" +
+        "`/setwaurl <URL_GATEWAY> [SECRET]`\n\n" +
+        "Contoh:\n`/setwaurl https://my-wa.up.railway.app multimedia-wa-secret-2026`"
+      );
+      return;
+    }
+
+    await setWaGatewayConfig(env, inputUrl, inputSecret);
+    await sendText(env, chatId,
+      "✅ *URL WhatsApp Gateway Berhasil Disimpan!*\n\n" +
+      `🌐 URL: \`${inputUrl}\`\n` +
+      `🔐 Secret: \`${inputSecret ? maskKey(inputSecret) : "(tetap / default)"}\`\n\n` +
+      "Silakan buka menu WhatsApp untuk scan QR code.",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "📷 Scan QR Code", callback_data: "wa_scan_qr" }],
+            [{ text: "📱 Kelola WhatsApp", callback_data: "menu_whatsapp" }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  if (text.startsWith("/getwa") || text.startsWith("/cekwa")) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
+      return;
+    }
+    await sendAdminWhatsAppMenu(env, chatId);
     return;
   }
 
@@ -4435,6 +4927,26 @@ small{color:#94a3b8}
   </div>
 
   <div class="panel">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
+      <div>
+        <h3 style="margin:0 0 4px">📱 Integrasi WhatsApp Multi-Device (Baileys)</h3>
+        <p class="muted" style="margin:0;font-size:13px">Hubungkan nomor WhatsApp dengan scan QR code dari bot Telegram atau atur URL WhatsApp Gateway.</p>
+      </div>
+      <div id="waStatusBadge" class="badge">Memuat status...</div>
+    </div>
+    <div id="waDetails" class="muted" style="font-size:13px;margin-bottom:12px;line-height:1.6"></div>
+    <label style="display:block;margin-bottom:6px;font-size:13px;font-weight:600">URL WhatsApp Gateway (Railway / Render / VPS):</label>
+    <input id="waGatewayUrl" type="text" placeholder="https://my-wa-gateway.up.railway.app" style="margin-bottom:8px" />
+    <label style="display:block;margin-bottom:6px;font-size:13px;font-weight:600">Secret Token Gateway (Opsional jika default):</label>
+    <input id="waGatewaySecret" type="password" placeholder="multimedia-wa-secret-2026" style="margin-bottom:8px" />
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button onclick="saveWaConfig()" style="flex:1">Simpan Pengaturan Gateway</button>
+      <button onclick="checkWaStatus()" style="flex:1;background:#334155">Cek Status Gateway</button>
+    </div>
+    <p id="waMsg" class="muted" style="margin-top:8px"></p>
+  </div>
+
+  <div class="panel">
     <h3>Broadcast Telegram</h3>
     <textarea id="broadcast" rows="3" placeholder="Tulis pengumuman untuk seluruh pengguna..."></textarea>
     <button onclick="broadcast()">Kirim broadcast</button>
@@ -4565,6 +5077,7 @@ function showDashboard(stats) {
   loadPassword();
   loadArchives();
   loadGhToken();
+  loadWaConfig();
 }
 
 async function handleLogin() {
@@ -5199,6 +5712,99 @@ async function resetGhToken() {
   }
 }
 
+async function loadWaConfig() {
+  const badge = document.getElementById("waStatusBadge");
+  const details = document.getElementById("waDetails");
+  const urlInput = document.getElementById("waGatewayUrl");
+  const secretInput = document.getElementById("waGatewaySecret");
+  try {
+    const res = await api("/admin/api/whatsapp");
+    if (urlInput && !urlInput.value) urlInput.value = res.url || "";
+    if (secretInput && !secretInput.value && res.hasSecret) secretInput.placeholder = "●●●●●●●● (Tersimpan)";
+
+    if (!res.url) {
+      if (badge) {
+        badge.className = "badge";
+        badge.style.background = "#450a0a";
+        badge.style.color = "#fca5a5";
+        badge.textContent = "Belum Dikonfigurasi";
+      }
+      if (details) details.innerHTML = "Gateway WhatsApp belum diatur. Masukkan URL layanan WhatsApp Gateway Anda di bawah ini, atau gunakan bot Telegram menu <b>/whatsapp</b>.";
+      return;
+    }
+
+    if (res.gatewayStatus && res.gatewayStatus.ok) {
+      const gs = res.gatewayStatus;
+      if (gs.connected) {
+        if (badge) {
+          badge.className = "badge badge-green";
+          badge.textContent = "🟢 Terhubung: " + (gs.user?.phone || gs.user?.id || "WhatsApp");
+        }
+        if (details) details.innerHTML = "WhatsApp aktif dan terhubung sebagai <b>+" + (gs.user?.phone || gs.user?.id || "") + "</b> (" + esc(gs.user?.name || "WhatsApp Bot") + "). Gateway: <code>" + esc(res.url) + "</code>";
+      } else if (gs.qr) {
+        if (badge) {
+          badge.className = "badge";
+          badge.style.background = "#854d0e";
+          badge.style.color = "#fef08a";
+          badge.textContent = "🟡 Siap Scan QR";
+        }
+        if (details) details.innerHTML = "Gateway online, QR Code tersedia! Buka bot Telegram dan ketik <code>/whatsapp</code> lalu klik <b>📷 Scan QR Code</b> untuk menghubungkan perangkat.";
+      } else {
+        if (badge) {
+          badge.className = "badge";
+          badge.style.background = "#1e293b";
+          badge.style.color = "#94a3b8";
+          badge.textContent = "⚪ " + (gs.status || "Disconnected");
+        }
+        if (details) details.innerHTML = "Gateway online di <code>" + esc(res.url) + "</code>, status: <b>" + esc(gs.status || "disconnected") + "</b>. Buka bot Telegram untuk scan QR.";
+      }
+    } else {
+      if (badge) {
+        badge.className = "badge";
+        badge.style.background = "#450a0a";
+        badge.style.color = "#fca5a5";
+        badge.textContent = "🔴 Gateway Offline / Error";
+      }
+      if (details) details.innerHTML = "Tidak dapat menghubungi gateway di <code>" + esc(res.url) + "</code> (" + esc(res.gatewayStatus?.error || "Gagal fetch") + "). Pastikan service gateway berjalan.";
+    }
+  } catch (e) {
+    if (badge) {
+      badge.className = "badge";
+      badge.textContent = "Error";
+    }
+    if (details) details.textContent = e.message;
+  }
+}
+
+async function saveWaConfig() {
+  const url = (document.getElementById("waGatewayUrl").value || "").trim();
+  const secret = (document.getElementById("waGatewaySecret").value || "").trim();
+  const msg = document.getElementById("waMsg");
+  msg.style.color = "#94a3b8";
+  msg.textContent = "Menyimpan pengaturan gateway...";
+  try {
+    const res = await api("/admin/api/whatsapp", {
+      method: "POST",
+      body: JSON.stringify({ url, secret })
+    });
+    msg.style.color = "#34d399";
+    msg.textContent = "✅ Konfigurasi WhatsApp Gateway berhasil disimpan!";
+    await loadWaConfig();
+  } catch (e) {
+    msg.style.color = "#f87171";
+    msg.textContent = e.message;
+  }
+}
+
+async function checkWaStatus() {
+  const msg = document.getElementById("waMsg");
+  msg.style.color = "#94a3b8";
+  msg.textContent = "Memeriksa status gateway...";
+  await loadWaConfig();
+  msg.style.color = "#38bdf8";
+  msg.textContent = "Status diperbarui pada " + new Date().toLocaleTimeString();
+}
+
 function startApp() {
   const p = document.getElementById("loginPassword");
   if (p) {
@@ -5221,6 +5827,29 @@ if (document.readyState === "loading") {
 async function adminApi(request, env, pathname, url) {
   if (!(await adminAuthorized(request, env, url))) {
     return json({ error: "Sandi administrator tidak valid atau sesi telah berakhir." }, 401);
+  }
+
+  // --- API WHATSAPP GATEWAY ---
+  if (pathname === "/admin/api/whatsapp" && request.method === "GET") {
+    const config = await getWaGatewayConfig(env);
+    let gatewayStatus = null;
+    if (config.url) {
+      gatewayStatus = await getWaGatewayStatus(env);
+    }
+    return json({
+      url: config.url,
+      hasSecret: Boolean(config.secret),
+      gatewayStatus
+    });
+  }
+
+  if (pathname === "/admin/api/whatsapp" && request.method === "POST") {
+    const body = await request.json();
+    const urlVal = body.url !== undefined ? String(body.url).trim() : undefined;
+    const secretVal = body.secret !== undefined ? String(body.secret).trim() : undefined;
+    await setWaGatewayConfig(env, urlVal, secretVal);
+    const updated = await getWaGatewayConfig(env);
+    return json({ ok: true, url: updated.url, hasSecret: Boolean(updated.secret) });
   }
 
   // --- API GITHUB TOKEN ---
@@ -5681,6 +6310,21 @@ export default {
       } catch (e) {
         console.error("Webhook error", e);
         return json({ ok: false }, 200);
+      }
+    }
+    if (url.pathname === "/whatsapp/webhook" && request.method === "POST") {
+      const waConfig = await getWaGatewayConfig(env);
+      const incomingSecret = request.headers.get("x-gateway-secret") || "";
+      if (waConfig.secret && incomingSecret !== waConfig.secret) {
+        return json({ ok: false, error: "Unauthorized" }, 401);
+      }
+      try {
+        const payload = await request.json();
+        const res = await handleWhatsAppWebhook(env, payload);
+        return json(res || { ok: true });
+      } catch (e) {
+        console.error("WhatsApp webhook error:", e);
+        return json({ ok: false, error: e.message }, 500);
       }
     }
     return new Response("Multimediatama Ai Bot is running. See /health.", { status: 200 });

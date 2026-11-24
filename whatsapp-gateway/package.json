@@ -1,0 +1,28 @@
+{
+  "name": "multimedia-ai-whatsapp-gateway",
+  "version": "1.0.0",
+  "description": "WhatsApp Multi-Device Gateway microservice for Multimediatama Ai Bot using Baileys",
+  "main": "index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  },
+  "keywords": [
+    "whatsapp",
+    "baileys",
+    "telegram-bot",
+    "ai-gateway"
+  ],
+  "author": "Multimediatama Ai Bot",
+  "license": "MIT",
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.13",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "pino": "^9.6.0",
+    "pino-pretty": "^13.0.0",
+    "qrcode": "^1.5.4"
+  }
+}

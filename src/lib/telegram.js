@@ -22,15 +22,35 @@ export async function sendText(env, chatId, text, extra = {}) {
   }
 }
 
-export async function sendPhoto(env, chatId, photo, caption, extra = {}) {
+export async function sendPhoto(env, chatId, photo, caption = "", extra = {}) {
   try {
-    const res = await telegram(env, "sendPhoto", {
-      chat_id: chatId,
-      photo,
-      caption,
-      ...extra
+    if (typeof photo === "string") {
+      return await telegram(env, "sendPhoto", {
+        chat_id: chatId,
+        photo,
+        caption,
+        ...extra
+      });
+    }
+
+    const form = new FormData();
+    form.append("chat_id", String(chatId));
+    if (caption) form.append("caption", caption);
+    for (const [k, v] of Object.entries(extra)) {
+      if (typeof v === "object") form.append(k, JSON.stringify(v));
+      else form.append(k, String(v));
+    }
+    const blob = photo instanceof Blob ? photo : (photo.blob || new Blob([photo.bytes || photo], { type: "image/png" }));
+    const filename = photo.filename || "qrcode.png";
+    form.append("photo", blob, filename);
+
+    const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendPhoto`, {
+      method: "POST",
+      body: form
     });
-    return res;
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.description || "Gagal mengirim foto");
+    return data.result;
   } catch (e) {
     console.error("sendPhoto error, falling back to sendText:", e);
     return await sendText(env, chatId, caption, extra);

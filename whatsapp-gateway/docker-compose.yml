@@ -1,0 +1,19 @@
+version: "3.8"
+
+services:
+  whatsapp-gateway:
+    build: .
+    container_name: multimedia-wa-gateway
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - GATEWAY_SECRET=multimedia-wa-secret-2026
+      - WORKER_WEBHOOK_URL=https://multimedia-ai-bot.info-sakahayang.workers.dev/whatsapp/webhook
+      - SESSION_DIR=/app/auth_info_baileys
+    volumes:
+      - wa_session_data:/app/auth_info_baileys
+
+volumes:
+  wa_session_data:
