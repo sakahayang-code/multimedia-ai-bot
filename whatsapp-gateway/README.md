@@ -1,3 +1,13 @@
+---
+title: WhatsApp Gateway
+emoji: 📱
+colorFrom: green
+colorTo: blue
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # WhatsApp Multi-Device Gateway (Baileys)
 
 Microservice Node.js untuk menghubungkan nomor WhatsApp pribadi/bisnis Anda ke **Multimediatama Ai Bot** melalui webhook Cloudflare Worker.

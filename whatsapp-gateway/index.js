@@ -20,7 +20,7 @@ const {
   fetchLatestBaileysVersion
 } = require("@whiskeysockets/baileys");
 
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 7860;
 const GATEWAY_SECRET = process.env.GATEWAY_SECRET || "multimedia-wa-secret-2026";
 const WORKER_WEBHOOK_URL = process.env.WORKER_WEBHOOK_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/whatsapp/webhook";
 const SESSION_DIR = process.env.SESSION_DIR || path.join(__dirname, "auth_info_baileys");
