@@ -943,6 +943,56 @@ async function handleAdminFileRequest(env, chatId, userId, query) {
   });
 }
 
+async function findArchiveDocument(env, q) {
+  if (!q || !String(q).trim()) return null;
+  const cleanQ = String(q).trim();
+  let d1Matches = [];
+  try {
+    const likeQ = `%${cleanQ}%`;
+    const rows = await env.DB.prepare(`
+      SELECT id, file_name, file_size, mime_type, file_id, (file_data IS NOT NULL) AS has_file, github_url, notes, created_at
+      FROM admin_archives
+      WHERE id = ? OR file_name LIKE ? OR notes LIKE ?
+      LIMIT 15
+    `).bind(cleanQ, likeQ, likeQ).all();
+    if (rows?.results) d1Matches = rows.results;
+  } catch (e) {
+    console.error("Search D1 archives error:", e);
+  }
+
+  let ghMatches = [];
+  try {
+    ghMatches = await searchGitHubRepoFiles(env, cleanQ);
+  } catch (e) {
+    console.error("Search GitHub error:", e);
+  }
+
+  const scoredCandidates = [];
+  const seenPaths = new Set();
+
+  for (const item of d1Matches) {
+    const score = Math.max(matchCandidateScore(item.file_name, cleanQ), matchCandidateScore(item.notes, cleanQ));
+    const pathKey = `d1_${item.id}`;
+    if (!seenPaths.has(pathKey)) {
+      seenPaths.add(pathKey);
+      scoredCandidates.push({ source: "d1", score: Math.max(score, 50), ...item });
+    }
+  }
+
+  for (const item of ghMatches) {
+    const score = Math.max(matchCandidateScore(item.name, cleanQ), matchCandidateScore(item.path, cleanQ));
+    const pathKey = `gh_${item.path}`;
+    const isDup = scoredCandidates.some(c => (c.file_name || c.name || "").toLowerCase() === item.name.toLowerCase());
+    if (!seenPaths.has(pathKey) && !isDup) {
+      seenPaths.add(pathKey);
+      scoredCandidates.push({ source: "github", score: Math.max(score, 50), ...item });
+    }
+  }
+
+  scoredCandidates.sort((a, b) => b.score - a.score);
+  return scoredCandidates.length > 0 ? scoredCandidates[0] : null;
+}
+
 async function sendTimezoneMenu(env, chatId, userId) {
   const userTz = await getUserTimezone(env, userId);
   const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz, flag: "🌐", coverage: "" };
@@ -1286,7 +1336,8 @@ async function sendAdminWaKeywordsMenu(env, chatId) {
   text += "💡 *Panduan Aturan:*\n" +
     "• *Jawaban Teks:* Tulis balasan langsung (contoh: `Waalaikumussalam`).\n" +
     "• *Jawaban AI:* Tulis `[AI]` pada jawaban agar dibalas dengan kecerdasan Gemini.\n" +
-    "• *Mode Hanya Kata Kunci:* Jika pesan tidak cocok dengan kata kunci di atas, bot **TIDAK AKAN MEMBALAS SAMA SEKALI**.\n" +
+    "• *Kirim Berkas Arsip:* Tulis `[FILE:nama_berkas]` (contoh: `[FILE:brosur.pdf]`) agar bot langsung mengirim berkas fisik dokumen.\n" +
+    "• *Mode Hanya Kata Kunci:* Jika pesan tidak cocok dengan kata kunci di atas, bot **TIDAK AKAN MEMBALAS SAMA SEKALI** (kecuali permintaan berkas dokumen).\n" +
     "• *Keterangan Otomatis AI:* `/setwadisclaimer <teks>` untuk mengubah catatan kaki balasan AI (atau `/setwadisclaimer off`).\n\n" +
     "Anda juga dapat menggunakan perintah cepat:\n" +
     "`/setwakt <kata_kunci> | <jawaban>`\n" +
@@ -1313,7 +1364,7 @@ async function sendAdminWaKeywordsMenu(env, chatId) {
   });
 }
 
-async function handleWhatsAppMessage(env, payload) {
+async function handleWhatsAppMessage(env, payload, origin) {
   try {
     const fromPhone = String(payload.from || "").replace(/\D/g, "");
     const text = (payload.text || "").trim();
@@ -1322,11 +1373,40 @@ async function handleWhatsAppMessage(env, payload) {
 
     const replyMode = await getWaReplyMode(env);
     const keywords = await getWaKeywords(env);
+    const waConfig = await getWaGatewayConfig(env);
+    const workerOrigin = origin || "https://multimedia-ai-bot.info-sakahayang.workers.dev";
+    const secretKey = waConfig.secret || "multimedia-wa-secret-2026";
+
+    // Helper untuk membuat respon berkas dokumen fisik
+    const makeDocResponse = async (targetDoc, customCaption = "") => {
+      const docId = targetDoc.id || ("gh:" + targetDoc.path);
+      const downloadUrl = `${workerOrigin}/whatsapp/download?id=${encodeURIComponent(docId)}&secret=${encodeURIComponent(secretKey)}`;
+      const fileName = targetDoc.file_name || targetDoc.name || "dokumen";
+      const mimeType = targetDoc.mime_type || "application/octet-stream";
+
+      let caption = customCaption || `📁 *Berkas Dokumen Ditemukan*\n\n📄 Nama: \`${fileName}\`\n` +
+        (targetDoc.notes ? `📝 Catatan: ${targetDoc.notes}\n` : "");
+
+      const disclaimer = await getWaAiDisclaimer(env);
+      if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
+        caption = `${caption.trim()}\n\n──────────────────\n${disclaimer.trim()}`;
+      }
+
+      return {
+        reply: caption,
+        file: {
+          url: downloadUrl,
+          fileName,
+          mimeType,
+          caption
+        }
+      };
+    };
 
     let matchedKeyword = null;
     const lowerText = text.toLowerCase();
 
-    // Cek kecocokan kata kunci (sama persis ATAU mengandung kata kunci)
+    // 1. Cek kecocokan kata kunci
     for (const item of keywords) {
       const kw = (item.keyword || "").trim().toLowerCase();
       if (!kw) continue;
@@ -1336,13 +1416,54 @@ async function handleWhatsAppMessage(env, payload) {
       }
     }
 
-    // Jika mode "Hanya Kata Kunci" (keyword_only) DAN tidak ada kata kunci yang cocok:
-    // JANGAN DIBALAS SAMA SEKALI!
+    // 2. Cek apakah ada permintaan eksplisit dokumen (contoh: "minta file laporan", "kirim dokumen brosur", dll)
+    const fileReqMatch = text.match(/^(?:tolong\s+)?(?:bisa\s+)?(?:minta|kirimkan|kirim|ambilkan|ambil|unduh|download|carikan|cari|get)\s+(?:file|dokumen|berkas|arsip)\s+(.+)$/i) ||
+      text.match(/^(?:file|dokumen|berkas|arsip)\s+(.+)$/i);
+
+    if (fileReqMatch) {
+      const candidateQ = fileReqMatch[1].replace(/[?!.]+$/, "").trim();
+      const targetDoc = await findArchiveDocument(env, candidateQ);
+      if (targetDoc) {
+        return await makeDocResponse(targetDoc);
+      }
+      if (replyMode !== "keyword_only" || matchedKeyword) {
+        const disclaimer = await getWaAiDisclaimer(env);
+        let notFoundMsg = `❌ Berkas "${candidateQ}" tidak ditemukan di arsip dokumen bot.`;
+        if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
+          notFoundMsg += `\n\n──────────────────\n${disclaimer.trim()}`;
+        }
+        return notFoundMsg;
+      }
+    }
+
+    // 3. Jika kata kunci meminta berkas fisik arsip: [FILE:<query>] atau [DOKUMEN:<query>] atau [ARSIP:<query>]
+    if (matchedKeyword) {
+      const replyRaw = (matchedKeyword.reply || "").trim();
+      const fileTagMatch = replyRaw.match(/^\[(?:FILE|DOKUMEN|ARSIP):([^\]]+)\](.*)$/i);
+      if (fileTagMatch) {
+        const docQuery = fileTagMatch[1].trim();
+        const extraNote = (fileTagMatch[2] || "").trim();
+        const targetDoc = await findArchiveDocument(env, docQuery);
+        if (targetDoc) {
+          return await makeDocResponse(targetDoc, extraNote);
+        } else {
+          return `⚠️ Berkas arsip untuk kata kunci "${matchedKeyword.keyword}" (${docQuery}) tidak ditemukan.`;
+        }
+      }
+    }
+
+    // 4. Jika mode "Hanya Kata Kunci" (keyword_only) DAN tidak ada kata kunci yang cocok:
     if (replyMode === "keyword_only" && !matchedKeyword) {
+      // Cek apakah pesan tepat sama dengan nama file arsip (misal: "laporan.pdf")
+      const directDoc = await findArchiveDocument(env, text);
+      if (directDoc && (matchCandidateScore(directDoc.file_name, text) >= 90 || matchCandidateScore(directDoc.name, text) >= 90)) {
+        return await makeDocResponse(directDoc);
+      }
+      // Jangan dibalas sama sekali
       return null;
     }
 
-    // Jika kata kunci cocok dan BUKAN memanggil AI ([AI]):
+    // 5. Jika kata kunci cocok dan BUKAN memanggil AI ([AI]):
     if (matchedKeyword && (matchedKeyword.reply || "").trim().toUpperCase() !== "[AI]") {
       const customReply = matchedKeyword.reply.replace(/{nama}/gi, pushName);
       const disclaimer = await getWaAiDisclaimer(env);
@@ -1352,7 +1473,7 @@ async function handleWhatsAppMessage(env, payload) {
       return customReply;
     }
 
-    // Jika mode "all" ATAU kata kunci meminta respon AI ([AI]):
+    // 6. Jika memanggil AI Gemini:
     let promptText = text;
     if (matchedKeyword && (matchedKeyword.reply || "").trim().toUpperCase() === "[AI]") {
       const kw = (matchedKeyword.keyword || "").trim().toLowerCase();
@@ -1405,7 +1526,7 @@ async function handleWhatsAppMessage(env, payload) {
   }
 }
 
-async function handleWhatsAppWebhook(env, payload) {
+async function handleWhatsAppWebhook(env, payload, origin) {
   if (!payload || !payload.event) {
     return json({ ok: false, error: "Missing event in payload" }, 400);
   }
@@ -1463,8 +1584,12 @@ async function handleWhatsAppWebhook(env, payload) {
   }
 
   if (payload.event === "message") {
-    const reply = await handleWhatsAppMessage(env, payload);
-    return json({ ok: true, reply });
+    const res = await handleWhatsAppMessage(env, payload, origin);
+    if (!res) return json({ ok: true, reply: null });
+    if (typeof res === "object" && res.file) {
+      return json({ ok: true, reply: res.reply, file: res.file });
+    }
+    return json({ ok: true, reply: res });
   }
 
   return json({ ok: true, status: "event received" });
@@ -1527,7 +1652,8 @@ async function sendAdminWhatsAppMenu(env, chatId) {
     buttons = [
       [{ text: mode === "keyword_only" ? "🔓 Ubah ke Mode Semua Pesan (AI)" : "🔒 Ubah ke Mode Hanya Kata Kunci", callback_data: "wa_toggle_mode" }],
       [{ text: "📝 Kelola Kata Kunci & Jawaban", callback_data: "wa_manage_keywords" }],
-      [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }, { text: "🔌 Logout WhatsApp", callback_data: "wa_disconnect" }],
+      [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }, { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }],
+      [{ text: "🔌 Logout WhatsApp", callback_data: "wa_disconnect" }],
       [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
     ];
@@ -3245,6 +3371,39 @@ async function handleCallbackQuery(env, query) {
       }
     ]);
     await sendAdminWaKeywordsMenu(env, chatId);
+    return;
+  }
+
+  // Update Gateway WhatsApp dari Telegram
+  if (data === "wa_update_gateway") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id, "Mengirim perintah perbaruan...");
+    const config = await getWaGatewayConfig(env);
+    if (!config.url) {
+      await sendText(env, chatId, "URL gateway belum dikonfigurasi.");
+      return;
+    }
+    try {
+      const resp = await fetch(`${config.url.replace(/\/$/, "")}/update`, {
+        method: "POST",
+        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" }
+      });
+      const resJson = await resp.json();
+      if (resJson.ok) {
+        await sendText(env, chatId, "✅ *Gateway WhatsApp Berhasil Diperbarui!*\n\nGateway di Termux telah mengunduh kode terbaru dan sedang memulai ulang proses.");
+      } else {
+        await sendText(env, chatId, `⚠️ Gateway merespons: ${resJson.error || "Gagal memperbarui"}`);
+      }
+    } catch (e) {
+      await sendText(env, chatId,
+        `⚠️ Belum dapat memperbarui otomatis via remote: ${e.message}\n\n` +
+        "Silakan jalankan perintah ini di Termux HP Anda untuk memperbarui:\n" +
+        "`cd ~/wa-gateway && curl -sL https://multimedia-ai-bot.info-sakahayang.workers.dev/wa/files/index.js -o index.js && bash start.sh`"
+      );
+    }
     return;
   }
 
@@ -5356,6 +5515,38 @@ async function handleMessage(env, message) {
     }
   }
 
+  if (text.startsWith("/waupdate")) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
+      return;
+    }
+    const config = await getWaGatewayConfig(env);
+    if (!config.url) {
+      await sendText(env, chatId, "URL gateway belum dikonfigurasi.");
+      return;
+    }
+    await sendText(env, chatId, "⏳ Mengirim perintah perbaruan kode ke WhatsApp Gateway di Termux...");
+    try {
+      const resp = await fetch(`${config.url.replace(/\/$/, "")}/update`, {
+        method: "POST",
+        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" }
+      });
+      const resJson = await resp.json();
+      if (resJson.ok) {
+        await sendText(env, chatId, "✅ *Gateway WhatsApp Berhasil Diperbarui!*\n\nGateway di Termux telah mengunduh kode terbaru dan sedang memulai ulang proses.");
+      } else {
+        await sendText(env, chatId, `⚠️ Gateway merespons: ${resJson.error || "Gagal memperbarui"}`);
+      }
+    } catch (e) {
+      await sendText(env, chatId,
+        `⚠️ Belum dapat memperbarui via remote: ${e.message}\n\n` +
+        "Jalankan 1 perintah ini di Termux HP Anda:\n" +
+        "`cd ~/wa-gateway && curl -sL https://multimedia-ai-bot.info-sakahayang.workers.dev/wa/files/index.js -o index.js && bash start.sh`"
+      );
+    }
+    return;
+  }
+
   if (text.startsWith("/setwadisclaimer")) {
     if (!admin) {
       await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
@@ -7204,13 +7395,99 @@ export default {
       }
       try {
         const payload = await request.json();
-        const res = await handleWhatsAppWebhook(env, payload);
+        const res = await handleWhatsAppWebhook(env, payload, url.origin);
         if (res instanceof Response) return res;
         return json(res || { ok: true });
       } catch (e) {
         console.error("WhatsApp webhook error:", e);
         return json({ ok: false, error: e.message }, 500);
       }
+    }
+    if (url.pathname === "/whatsapp/download" && request.method === "GET") {
+      const waConfig = await getWaGatewayConfig(env);
+      const incomingSecret = request.headers.get("x-gateway-secret") || url.searchParams.get("secret") || "";
+      if (waConfig.secret && incomingSecret !== waConfig.secret) {
+        return json({ ok: false, error: "Unauthorized" }, 401);
+      }
+
+      const id = url.searchParams.get("id");
+      if (!id) return json({ ok: false, error: "Missing id" }, 400);
+
+      // Jika dari GitHub repo
+      if (id.startsWith("gh:")) {
+        const path = id.slice(3);
+        const ghFile = await getGitHubFile(env, path);
+        if (ghFile?.bytes) {
+          return new Response(ghFile.bytes, {
+            headers: {
+              "Content-Type": ghFile.mimeType || "application/octet-stream",
+              "Content-Disposition": buildContentDisposition(ghFile.name)
+            }
+          });
+        }
+        return json({ ok: false, error: "File not found on GitHub" }, 404);
+      }
+
+      // Jika dari D1 admin_archives
+      const arc = await getAdminArchiveById(env, id);
+      if (!arc) return json({ ok: false, error: "Archive not found" }, 404);
+
+      let fileName = arc.file_name;
+      let mimeType = arc.mime_type || "application/octet-stream";
+      if (!getFileExtension(fileName)) {
+        const norm = normalizeFileMeta({ fileName, mimeType });
+        fileName = norm.fileName;
+        mimeType = norm.mimeType;
+      }
+
+      if (arc.file_data) {
+        return new Response(arc.file_data, {
+          headers: {
+            "Content-Type": mimeType,
+            "Content-Disposition": buildContentDisposition(fileName)
+          }
+        });
+      }
+
+      if (arc.file_id) {
+        try {
+          const file = await getTelegramFile(env, arc.file_id);
+          if (file?.bytes) {
+            return new Response(file.bytes, {
+              headers: {
+                "Content-Type": mimeType,
+                "Content-Disposition": buildContentDisposition(fileName)
+              }
+            });
+          }
+        } catch (e) {
+          console.error("Gagal unduh dari Telegram file_id:", e);
+        }
+      }
+
+      if (arc.github_url) {
+        try {
+          const token = await getActiveGitHubToken(env);
+          const safeName = fileName.replace(/[/\\:*?"<>|\0]/g, "_").trim();
+          const path = `archives/${encodeURIComponent(safeName)}`;
+          let rawRes = await fetch(`https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/${path}`, {
+            headers: token ? { Authorization: `Bearer ${token}` } : {}
+          });
+          if (rawRes.ok) {
+            const bytes = await rawRes.arrayBuffer();
+            return new Response(bytes, {
+              headers: {
+                "Content-Type": mimeType,
+                "Content-Disposition": buildContentDisposition(fileName)
+              }
+            });
+          }
+        } catch (e) {
+          console.error("Gagal unduh dari GitHub URL:", e);
+        }
+      }
+
+      return json({ ok: false, error: "File content unavailable" }, 404);
     }
     if (url.pathname === "/wa/files/package.json" && request.method === "GET") {
       return new Response(atob(WA_PACKAGE_BASE64), {

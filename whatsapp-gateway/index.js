@@ -216,8 +216,47 @@ async function connectToWhatsApp() {
           await sock.sendPresenceUpdate("paused", jid);
         } catch {}
 
-        // Jika worker mengembalikan jawaban AI, kirim balik ke WhatsApp
-        if (workerRes?.reply) {
+        // Jika worker mengembalikan berkas dokumen fisik:
+        if (workerRes?.file) {
+          try {
+            const fileInfo = workerRes.file;
+            let fileBuffer = null;
+            if (fileInfo.url) {
+              logger.info({ url: fileInfo.url }, "Mengunduh berkas fisik untuk dikirim ke WhatsApp...");
+              const fileResp = await fetch(fileInfo.url);
+              if (fileResp.ok) {
+                fileBuffer = Buffer.from(await fileResp.arrayBuffer());
+              } else {
+                logger.error({ status: fileResp.status }, "Gagal mengunduh berkas dari Worker");
+              }
+            } else if (fileInfo.base64) {
+              fileBuffer = Buffer.from(fileInfo.base64, "base64");
+            }
+
+            if (fileBuffer && fileBuffer.length > 0) {
+              const mime = fileInfo.mimeType || fileInfo.mimetype || "application/octet-stream";
+              const name = fileInfo.fileName || fileInfo.filename || "dokumen";
+              const caption = fileInfo.caption || workerRes.reply || "";
+
+              await sock.sendMessage(jid, {
+                document: fileBuffer,
+                mimetype: mime,
+                fileName: name,
+                caption: caption
+              }, { quoted: m });
+              logger.info({ to: phone, file: name, bytes: fileBuffer.length }, "🎉 Berkas fisik dokumen berhasil dikirim ke WhatsApp!");
+            } else if (workerRes.reply) {
+              await sock.sendMessage(jid, { text: workerRes.reply }, { quoted: m });
+            }
+          } catch (fileErr) {
+            logger.error({ err: fileErr.message, to: phone }, "Gagal mengirim berkas fisik ke WhatsApp");
+            if (workerRes.reply) {
+              try {
+                await sock.sendMessage(jid, { text: workerRes.reply }, { quoted: m });
+              } catch {}
+            }
+          }
+        } else if (workerRes?.reply) {
           try {
             await sock.sendMessage(jid, { text: workerRes.reply }, { quoted: m });
             logger.info({ to: phone }, "Jawaban AI berhasil dikirim ke WhatsApp");
@@ -352,6 +391,69 @@ app.post("/send", requireSecret, async (req, res) => {
     res.json({ ok: true, messageId: result.key.id, to: cleanTo });
   } catch (err) {
     logger.error({ err: err.message, to }, "Gagal mengirim pesan via API /send");
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+/**
+ * Kirim file dokumen ke nomor WhatsApp tertentu via REST API
+ */
+app.post("/send-file", requireSecret, async (req, res) => {
+  if (!isConnected || !sock) {
+    return res.status(503).json({ ok: false, error: "WhatsApp belum terhubung" });
+  }
+
+  const { to, url, base64, fileName, mimeType, caption } = req.body;
+  if (!to || (!url && !base64)) {
+    return res.status(400).json({ ok: false, error: "Parameter 'to' dan salah satu dari 'url' atau 'base64' wajib diisi" });
+  }
+
+  let cleanTo = String(to).replace(/\D/g, "");
+  if (cleanTo.startsWith("0")) cleanTo = "62" + cleanTo.slice(1);
+  const jid = cleanTo + "@s.whatsapp.net";
+
+  try {
+    let buf = null;
+    if (url) {
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error("Gagal mengunduh file dari URL: " + resp.statusText);
+      buf = Buffer.from(await resp.arrayBuffer());
+    } else {
+      buf = Buffer.from(base64, "base64");
+    }
+
+    const result = await sock.sendMessage(jid, {
+      document: buf,
+      mimetype: mimeType || "application/octet-stream",
+      fileName: fileName || "dokumen",
+      caption: caption || ""
+    });
+    res.json({ ok: true, messageId: result.key.id, to: cleanTo });
+  } catch (err) {
+    logger.error({ err: err.message, to }, "Gagal mengirim file via API /send-file");
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+/**
+ * Pembaruan otomatis script gateway dari Worker
+ */
+app.post("/update", requireSecret, async (req, res) => {
+  try {
+    const workerBase = WORKER_WEBHOOK_URL.replace(/\/whatsapp\/webhook.*$/, "");
+    const resp = await fetch(`${workerBase}/wa/files/index.js`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status} saat mengunduh update`);
+    const newCode = await resp.text();
+    if (newCode && newCode.includes("@whiskeysockets/baileys")) {
+      fs.writeFileSync(__filename, newCode, "utf8");
+      res.json({ ok: true, message: "Gateway berhasil diperbarui! Memulai ulang proses..." });
+      logger.info("Gateway index.js diperbarui dari worker. Memulai ulang...");
+      setTimeout(() => process.exit(0), 1000);
+      return;
+    }
+    res.status(500).json({ ok: false, error: "Isi file update tidak valid" });
+  } catch (err) {
+    logger.error({ err: err.message }, "Gagal memperbarui gateway");
     res.status(500).json({ ok: false, error: err.message });
   }
 });
