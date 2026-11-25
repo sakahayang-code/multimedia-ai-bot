@@ -2038,10 +2038,14 @@ function parseHtmlForm(html, baseUrl) {
 function formatApiResponseToText(apiJson, callUrl) {
   if (!apiJson) return "";
   let lines = [];
+  const isSiswa = callUrl.toLowerCase().includes("siswa");
+  const entityTitle = isSiswa ? "Siswa" : "Guru / Staff";
   if (Array.isArray(apiJson.data_detail)) {
-    lines.push(`Daftar Rekap Kehadiran Guru (${apiJson.data_detail.length} guru):`);
+    lines.push(`Daftar Rekap Kehadiran ${entityTitle} (${apiJson.data_detail.length} orang):`);
     for (const t of apiJson.data_detail) {
-      lines.push(`• Nama: ${t.name} (${t.email || "-"})`);
+      const name = t.siswa_name || t.name || t.fullname || t.nama || "Tanpa Nama";
+      const info = t.nis || t.nisn || t.email || t.nama_kelas || "-";
+      lines.push(`• Nama: ${name} (${info})`);
       lines.push(`  Kehadiran: Hadir ${t.jml_hadir ?? 0}, Tidak Hadir ${t.jml_tidak_hadir ?? 0} | Total: ${t.total_absensi ?? 0} | Hadir: ${t.persentasi_kehadiran ?? 0}% | Tidak Hadir: ${t.persentasi_ketidakkehadiran ?? 0}%`);
       if (Array.isArray(t.absensi) && t.absensi.length > 0) {
         const recent = t.absensi.slice(0, 5);
