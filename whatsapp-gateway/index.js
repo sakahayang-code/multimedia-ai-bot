@@ -357,14 +357,32 @@ class WhatsAppSession {
           const jid = m.key.remoteJid;
           if (!jid || jid.endsWith("@g.us") || jid.endsWith("@broadcast")) continue;
 
+          // Deteksi Pesanan Katalog WhatsApp (Cart Order)
+          let orderData = null;
+          if (m.message?.orderMessage) {
+            const o = m.message.orderMessage;
+            const rawTotal = Number(o.totalAmount1000 || 0);
+            const amount = rawTotal > 0 ? Math.round(rawTotal / 1000) : 0;
+            orderData = {
+              orderId: o.orderId || "",
+              orderTitle: o.orderTitle || "Pesanan Katalog",
+              itemCount: o.itemCount || 1,
+              amount: amount,
+              currency: o.totalCurrencyCode || "IDR",
+              note: o.message || "",
+              token: o.token || ""
+            };
+          }
+
           const messageText =
             m.message?.conversation ||
             m.message?.extendedTextMessage?.text ||
             m.message?.imageMessage?.caption ||
             m.message?.videoMessage?.caption ||
+            (orderData ? `[PESANAN_KATALOG] ${orderData.orderTitle} (Total: Rp ${orderData.amount.toLocaleString("id-ID")}) ${orderData.note}`.trim() : "") ||
             "";
 
-          if (!messageText.trim()) continue;
+          if (!messageText.trim() && !orderData) continue;
 
           // Resolusi nomor telepon asli vs LID
           let realPhone = "";
@@ -401,7 +419,7 @@ class WhatsAppSession {
 
           const phone = realPhone || senderLid || jid.split("@")[0].split(":")[0];
           const pushName = m.pushName || "Pengguna WhatsApp";
-          logger.info({ session: this.id, from: phone, realPhone, lid: senderLid, text: messageText }, `[${this.name}] Pesan WhatsApp masuk`);
+          logger.info({ session: this.id, from: phone, realPhone, lid: senderLid, text: messageText, isOrder: !!orderData }, `[${this.name}] Pesan WhatsApp masuk`);
 
           // Kirim indikator sedang mengetik
           try {
@@ -420,6 +438,7 @@ class WhatsAppSession {
             jid,
             name: pushName,
             text: messageText,
+            order: orderData || undefined,
             timestamp: m.messageTimestamp
           });
 

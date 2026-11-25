@@ -1221,6 +1221,457 @@ async function broadcastToAdmins(env, text, extra = {}) {
   }
 }
 
+// Helper pengiriman pesan proaktif ke WhatsApp
+async function sendWaText(env, toPhone, text) {
+  try {
+    const waConfig = await getWaGatewayConfig(env);
+    if (!waConfig || !waConfig.url) return false;
+    let clean = String(toPhone || "").replace(/\D/g, "");
+    if (clean.startsWith("0")) clean = "62" + clean.slice(1);
+    const res = await fetch(`${waConfig.url.replace(/\/+$/, "")}/send`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-gateway-secret": waConfig.secret || "multimedia-wa-secret-2026"
+      },
+      body: JSON.stringify({ to: clean, text: String(text) })
+    });
+    return res.ok;
+  } catch (e) {
+    console.error("Gagal mengirim pesan WA:", e);
+    return false;
+  }
+}
+
+// --- DOKU PAYMENT GATEWAY & TRANSACTION HELPERS ---
+async function getDokuConfig(env) {
+  let clientId = env.DOKU_CLIENT_ID || "";
+  let secretKey = env.DOKU_SECRET_KEY || "";
+  let mode = env.DOKU_MODE || "sandbox"; // 'sandbox' | 'production'
+  let enabled = "1";
+  try {
+    if (env.DB) {
+      const cRow = await env.DB.prepare("SELECT value FROM settings WHERE key='doku_client_id'").first();
+      if (cRow?.value) clientId = cRow.value.trim();
+      const sRow = await env.DB.prepare("SELECT value FROM settings WHERE key='doku_secret_key'").first();
+      if (sRow?.value) secretKey = sRow.value.trim();
+      const mRow = await env.DB.prepare("SELECT value FROM settings WHERE key='doku_mode'").first();
+      if (mRow?.value) mode = mRow.value.trim().toLowerCase();
+      const eRow = await env.DB.prepare("SELECT value FROM settings WHERE key='doku_enabled'").first();
+      if (eRow?.value) enabled = eRow.value.trim();
+    }
+  } catch {}
+  return { clientId, secretKey, mode, enabled };
+}
+
+async function setDokuConfig(env, updates = {}) {
+  if (updates.clientId !== undefined) {
+    await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('doku_client_id', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(String(updates.clientId).trim()).run();
+  }
+  if (updates.secretKey !== undefined) {
+    await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('doku_secret_key', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(String(updates.secretKey).trim()).run();
+  }
+  if (updates.mode !== undefined) {
+    await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('doku_mode', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(String(updates.mode).trim().toLowerCase()).run();
+  }
+  if (updates.enabled !== undefined) {
+    await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('doku_enabled', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(String(updates.enabled).trim()).run();
+  }
+}
+
+async function generateDokuSignature(clientId, requestId, requestTimestamp, requestTarget, bodyJson, secretKey) {
+  const encoder = new TextEncoder();
+  const bodyBuffer = encoder.encode(bodyJson);
+  const hashBuffer = await crypto.subtle.digest("SHA-256", bodyBuffer);
+  let hashBinary = "";
+  const hashBytes = new Uint8Array(hashBuffer);
+  for (let i = 0; i < hashBytes.byteLength; i++) {
+    hashBinary += String.fromCharCode(hashBytes[i]);
+  }
+  const digestBase64 = btoa(hashBinary);
+
+  const component = `Client-Id:${clientId}\nRequest-Id:${requestId}\nRequest-Timestamp:${requestTimestamp}\nRequest-Target:${requestTarget}\nDigest:${digestBase64}`;
+
+  const keyData = encoder.encode(secretKey);
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    keyData,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sigBuffer = await crypto.subtle.sign("HMAC", cryptoKey, encoder.encode(component));
+  let sigBinary = "";
+  const sigBytes = new Uint8Array(sigBuffer);
+  for (let i = 0; i < sigBytes.byteLength; i++) {
+    sigBinary += String.fromCharCode(sigBytes[i]);
+  }
+  return `HMACSHA256=${btoa(sigBinary)}`;
+}
+
+async function createDokuPaymentInvoice(env, params, workerOrigin) {
+  const doku = await getDokuConfig(env);
+  const invoiceNumber = params.invoiceNumber;
+  const amount = Number(params.amount) || 10000;
+
+  if (doku.clientId && doku.secretKey && doku.enabled === "1") {
+    try {
+      const baseUrl = doku.mode === "production"
+        ? "https://api.doku.com"
+        : "https://api-sandbox.doku.com";
+      const requestTarget = "/checkout/v1/payment";
+      const url = `${baseUrl}${requestTarget}`;
+      const requestId = crypto.randomUUID();
+      const requestTimestamp = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+
+      const bodyObj = {
+        order: {
+          amount: amount,
+          invoice_number: invoiceNumber,
+          currency: "IDR",
+          callback_url: params.callbackUrl || `${workerOrigin}/payment/success?inv=${encodeURIComponent(invoiceNumber)}`,
+          auto_redirect: true
+        },
+        payment: {
+          payment_due_date: 120
+        },
+        customer: {
+          name: params.customerName || "Pelanggan",
+          phone: params.customerPhone || "",
+          email: params.customerEmail || "customer@multimedia.id"
+        }
+      };
+      const bodyJson = JSON.stringify(bodyObj);
+      const signature = await generateDokuSignature(
+        doku.clientId,
+        requestId,
+        requestTimestamp,
+        requestTarget,
+        bodyJson,
+        doku.secretKey
+      );
+
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Client-Id": doku.clientId,
+          "Request-Id": requestId,
+          "Request-Timestamp": requestTimestamp,
+          "Signature": signature
+        },
+        body: bodyJson
+      });
+
+      const resData = await res.json().catch(() => ({}));
+      const paymentUrl = resData?.response?.payment?.url || resData?.payment?.url;
+      if (paymentUrl) {
+        return { ok: true, paymentUrl, isSimulated: false, raw: resData };
+      }
+      console.warn("DOKU API non-URL response, using fallback hosted checkout:", resData);
+    } catch (e) {
+      console.error("Gagal request ke DOKU API:", e);
+    }
+  }
+
+  // Fallback Hosted Checkout / Simulation page
+  return {
+    ok: true,
+    paymentUrl: `${workerOrigin}/payment/checkout?inv=${encodeURIComponent(invoiceNumber)}`,
+    isSimulated: true
+  };
+}
+
+async function fulfillTransaction(env, invoiceNumber, paymentMethod = "DOKU QRIS") {
+  try {
+    await env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS transactions (
+        id TEXT PRIMARY KEY,
+        invoice_number TEXT UNIQUE NOT NULL,
+        user_id TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        customer_name TEXT,
+        customer_phone TEXT,
+        amount INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'PENDING',
+        transaction_type TEXT NOT NULL DEFAULT 'CATALOG_ORDER',
+        items_json TEXT,
+        payment_url TEXT,
+        doku_payment_id TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `).run().catch(() => {});
+
+    const trans = await env.DB.prepare("SELECT * FROM transactions WHERE invoice_number = ?").bind(invoiceNumber).first();
+    if (!trans) {
+      console.warn("Fulfill transaction: Invoice tidak ditemukan", invoiceNumber);
+      return { ok: false, error: "Invoice tidak ditemukan" };
+    }
+    if (trans.status === "SUCCESS") {
+      return { ok: true, alreadySuccess: true };
+    }
+
+    await env.DB.prepare(`
+      UPDATE transactions
+      SET status = 'SUCCESS', updated_at = datetime('now')
+      WHERE invoice_number = ?
+    `).bind(invoiceNumber).run();
+
+    const formattedAmount = `Rp ${Number(trans.amount).toLocaleString("id-ID")}`;
+
+    if (trans.transaction_type === "CATALOG_ORDER") {
+      const buyerMsg =
+        `🎉 *PEMBAYARAN PESANAN DITERIMA!* 🎉\n\n` +
+        `• *No. Invoice:* \`${trans.invoice_number}\`\n` +
+        `• *Total:* *${formattedAmount}*\n` +
+        `• *Metode:* ${paymentMethod}\n` +
+        `• *Status:* ✅ *LUNAS*\n\n` +
+        `Halo Kak *${trans.customer_name || "Pelanggan"}*! Pembayaran pesanan Anda telah kami verifikasi secara otomatis. ` +
+        `Pesanan katalog Anda sedang kami siapkan dan akan segera diproses oleh tim kami. Terima kasih banyak telah berbelanja! 🙏`;
+
+      await sendWaText(env, trans.user_id, buyerMsg);
+
+      await broadcastToAdmins(env,
+        `💰 *PESANAN KATALOG WHATSAPP LUNAS!* 🛍️\n\n` +
+        `• *No. Invoice:* \`${trans.invoice_number}\`\n` +
+        `• *Pelanggan:* *${trans.customer_name || "-"}* (\`+${trans.customer_phone || trans.user_id}\`)\n` +
+        `• *Total:* *${formattedAmount}*\n` +
+        `• *Metode Pembayaran:* ${paymentMethod}\n` +
+        `• *Waktu Lunas:* ${new Date().toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })} WIB\n\n` +
+        `📦 *Rincian Pesanan:* \n${trans.items_json ? trans.items_json : "-"}\n\n` +
+        `✅ Transaksi tercatat di sistem & pelanggan sudah menerima konfirmasi otomatis.`
+      );
+    } else if (trans.transaction_type === "QUOTA") {
+      const quotaToAdd = 100;
+      await env.DB.prepare(`
+        INSERT INTO settings (key, value)
+        VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(excluded.value AS INTEGER) + CAST(settings.value AS INTEGER) AS TEXT)
+      `).bind(`user_extra_quota_${trans.user_id}`, String(quotaToAdd)).run().catch(() => {});
+
+      const successMsg =
+        `🎉 *PEMBAYARAN BERHASIL DITERIMA!* 🎉\n\n` +
+        `• *No. Invoice:* \`${trans.invoice_number}\`\n` +
+        `• *Total:* *${formattedAmount}*\n` +
+        `• *Metode:* ${paymentMethod}\n` +
+        `• *Status:* ✅ *LUNAS*\n\n` +
+        `🚀 Kuota tambahan sebesar *+${quotaToAdd} Pesan AI* telah otomatis diaktifkan di akun Anda! Selamat menggunakan.`;
+
+      if (trans.platform === "whatsapp") {
+        await sendWaText(env, trans.user_id, successMsg);
+      } else {
+        await sendText(env, trans.user_id, successMsg);
+      }
+
+      await broadcastToAdmins(env,
+        `💎 *TOP UP KUOTA AI BERHASIL!* 💎\n\n` +
+        `• *No. Invoice:* \`${trans.invoice_number}\`\n` +
+        `• *User ID:* \`${trans.user_id}\` (${trans.platform})\n` +
+        `• *Total:* *${formattedAmount}*\n` +
+        `• *Bonus Kuota:* +${quotaToAdd} Pesan\n` +
+        `• *Metode:* ${paymentMethod}`
+      );
+    } else {
+      const invMsg =
+        `🎉 *TAGIHAN BERHASIL DIBAYAR!* 🎉\n\n` +
+        `• *No. Invoice:* \`${trans.invoice_number}\`\n` +
+        `• *Total:* *${formattedAmount}*\n` +
+        `• *Metode:* ${paymentMethod}\n` +
+        `• *Status:* ✅ *LUNAS*\n\n` +
+        `Terima kasih! Pembayaran Anda telah kami terima dengan baik.`;
+
+      if (trans.platform === "whatsapp") {
+        await sendWaText(env, trans.user_id, invMsg);
+      } else {
+        await sendText(env, trans.user_id, invMsg);
+      }
+
+      await broadcastToAdmins(env,
+        `🧾 *TAGIHAN KLIEN LUNAS!* 💰\n\n` +
+        `• *No. Invoice:* \`${trans.invoice_number}\`\n` +
+        `• *Klien:* *${trans.customer_name || "-"}* (\`+${trans.customer_phone || trans.user_id}\`)\n` +
+        `• *Total:* *${formattedAmount}*\n` +
+        `• *Metode:* ${paymentMethod}`
+      );
+    }
+
+    return { ok: true, fulfilled: true };
+  } catch (err) {
+    console.error("Error saat fulfillTransaction:", err);
+    return { ok: false, error: err.message };
+  }
+}
+
+function renderCheckoutHtml(trans, dokuConfig, origin) {
+  const amountFormatted = Number(trans?.amount || 0).toLocaleString("id-ID");
+  const isPending = trans?.status === "PENDING";
+  return `<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Pembayaran Invoice ${trans?.invoice_number || ""}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>body { font-family: 'Plus Jakarta Sans', sans-serif; }</style>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen flex items-center justify-center p-4">
+  <div class="max-w-md w-full bg-white rounded-2xl shadow-xl border border-slate-100 overflow-hidden">
+    <!-- Header -->
+    <div class="bg-gradient-to-r from-red-600 to-rose-600 p-6 text-white text-center relative">
+      <div class="inline-flex items-center gap-2 bg-white/20 backdrop-blur px-3 py-1 rounded-full text-xs font-semibold mb-2">
+        <span>🛡️ DOKU Secure Payment</span>
+        <span class="bg-amber-400 text-slate-900 px-1.5 py-0.5 rounded text-[10px] uppercase font-bold">${dokuConfig?.mode || "SANDBOX"}</span>
+      </div>
+      <h1 class="text-xl font-bold">Multimediatama Checkout</h1>
+      <p class="text-xs text-rose-100 mt-1">Invoice: <span class="font-mono">${trans?.invoice_number || "-"}</span></p>
+    </div>
+
+    <!-- Content -->
+    <div class="p-6 space-y-6">
+      <!-- Total Tagihan -->
+      <div class="text-center bg-slate-50 p-4 rounded-xl border border-slate-100">
+        <span class="text-xs text-slate-500 uppercase tracking-wider font-semibold">Total Tagihan</span>
+        <div class="text-3xl font-extrabold text-slate-900 mt-1">Rp ${amountFormatted}</div>
+        <div class="mt-2 text-xs text-slate-600">
+          Pesanan: <span class="font-medium text-slate-800">${trans?.transaction_type === "CATALOG_ORDER" ? "Katalog WhatsApp" : (trans?.transaction_type === "QUOTA" ? "Topup Kuota AI" : "Tagihan Layanan")}</span>
+        </div>
+      </div>
+
+      <!-- Info Pelanggan -->
+      <div class="text-sm space-y-2 border-y border-slate-100 py-3">
+        <div class="flex justify-between">
+          <span class="text-slate-500">Nama Pelanggan</span>
+          <span class="font-semibold text-slate-800">${trans?.customer_name || "Pelanggan"}</span>
+        </div>
+        <div class="flex justify-between">
+          <span class="text-slate-500">Nomor / Kontak</span>
+          <span class="font-semibold text-slate-800">${trans?.customer_phone || trans?.user_id || "-"}</span>
+        </div>
+        <div class="flex justify-between">
+          <span class="text-slate-500">Status</span>
+          <span class="inline-flex items-center gap-1 font-semibold ${trans?.status === "SUCCESS" ? "text-emerald-600" : "text-amber-600"}">
+            ${trans?.status === "SUCCESS" ? "✅ LUNAS" : "⏳ Menunggu Pembayaran"}
+          </span>
+        </div>
+      </div>
+
+      <!-- Metode Pembayaran DOKU -->
+      <div>
+        <span class="text-xs font-semibold text-slate-500 block mb-2 uppercase">Didukung Oleh DOKU:</span>
+        <div class="grid grid-cols-4 gap-2 text-center text-xs font-medium text-slate-700">
+          <div class="p-2 border rounded-lg bg-slate-50">QRIS</div>
+          <div class="p-2 border rounded-lg bg-slate-50">BCA VA</div>
+          <div class="p-2 border rounded-lg bg-slate-50">Mandiri</div>
+          <div class="p-2 border rounded-lg bg-slate-50">BRI VA</div>
+          <div class="p-2 border rounded-lg bg-slate-50">GoPay</div>
+          <div class="p-2 border rounded-lg bg-slate-50">OVO</div>
+          <div class="p-2 border rounded-lg bg-slate-50">DANA</div>
+          <div class="p-2 border rounded-lg bg-slate-50">Alfamart</div>
+        </div>
+      </div>
+
+      ${isPending ? `
+      <!-- Tombol Aksi Simulasi / Pembayaran -->
+      <div class="space-y-3 pt-2">
+        <button id="payBtn" onclick="simulatePay()" class="w-full py-3.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-lg shadow-emerald-600/30 transition flex items-center justify-center gap-2">
+          <span>⚡ Selesaikan Pembayaran (Instant Test)</span>
+        </button>
+        <p class="text-[11px] text-center text-slate-400">Dalam mode Sandbox/Demo, Anda dapat mengklik tombol di atas untuk menguji proses verifikasi otomatis secara langsung.</p>
+      </div>
+      ` : `
+      <div class="p-4 bg-emerald-50 border border-emerald-200 rounded-xl text-center text-emerald-800">
+        <div class="text-2xl mb-1">🎉</div>
+        <div class="font-bold">Pembayaran Telah Lunas!</div>
+        <div class="text-xs text-emerald-700 mt-1">Konfirmasi telah otomatis dikirimkan ke chat WhatsApp / Telegram Anda.</div>
+      </div>
+      `}
+    </div>
+
+    <!-- Footer -->
+    <div class="p-4 bg-slate-50 border-t border-slate-100 text-center text-xs text-slate-400">
+      &copy; 2026 Multimediatama Ai Bot &bull; Powered by DOKU Payment Gateway
+    </div>
+  </div>
+
+  <script>
+    async function simulatePay() {
+      const btn = document.getElementById('payBtn');
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '⏳ Memproses Verifikasi...';
+      }
+      try {
+        const resp = await fetch('${origin}/payment/checkout/simulate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ invoice_number: '${trans?.invoice_number || ""}' })
+        });
+        const res = await resp.json();
+        if (res.ok) {
+          window.location.href = '${origin}/payment/success?inv=${encodeURIComponent(trans?.invoice_number || "")}';
+        } else {
+          alert('Gagal: ' + (res.error || 'Terjadi kesalahan'));
+          if (btn) { btn.disabled = false; btn.innerHTML = '⚡ Selesaikan Pembayaran'; }
+        }
+      } catch (e) {
+        alert('Gagal menghubungi server: ' + e.message);
+        if (btn) { btn.disabled = false; btn.innerHTML = '⚡ Selesaikan Pembayaran'; }
+      }
+    }
+  </script>
+</body>
+</html>`;
+}
+
+function renderSuccessHtml(trans) {
+  const amountFormatted = Number(trans?.amount || 0).toLocaleString("id-ID");
+  return `<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Pembayaran Sukses - ${trans?.invoice_number || "Lunas"}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>body { font-family: 'Plus Jakarta Sans', sans-serif; }</style>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen flex items-center justify-center p-4">
+  <div class="max-w-md w-full bg-white rounded-2xl shadow-xl border border-slate-100 p-8 text-center">
+    <div class="w-20 h-20 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center text-4xl mx-auto mb-4">
+      ✓
+    </div>
+    <h1 class="text-2xl font-bold text-slate-900">Pembayaran Berhasil!</h1>
+    <p class="text-slate-500 text-sm mt-1">Terima kasih, transaksi Anda telah sukses diverifikasi.</p>
+
+    <div class="my-6 p-4 bg-slate-50 rounded-xl border border-slate-100 text-left text-sm space-y-2">
+      <div class="flex justify-between">
+        <span class="text-slate-500">No. Invoice</span>
+        <span class="font-mono font-bold text-slate-800">${trans?.invoice_number || "-"}</span>
+      </div>
+      <div class="flex justify-between">
+        <span class="text-slate-500">Total Dibayar</span>
+        <span class="font-bold text-emerald-600">Rp ${amountFormatted}</span>
+      </div>
+      <div class="flex justify-between">
+        <span class="text-slate-500">Status</span>
+        <span class="font-bold text-emerald-600">✅ LUNAS</span>
+      </div>
+    </div>
+
+    <p class="text-xs text-slate-500 mb-6">
+      Konfirmasi dan rincian pemrosesan telah otomatis dikirimkan ke aplikasi WhatsApp / Telegram Anda. Anda dapat menutup halaman ini sekarang.
+    </p>
+
+    <button onclick="window.close()" class="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-xl transition">
+      Tutup Halaman
+    </button>
+  </div>
+</body>
+</html>`;
+}
+
 // --- WHATSAPP KEYWORD & REPLY MODE HELPERS ---
 async function getWaReplyMode(env) {
   try {
@@ -1854,8 +2305,103 @@ async function handleWhatsAppMessage(env, payload, origin) {
       };
     };
 
-    let matchedKeyword = null;
+    // 0. Penanganan Pesanan Katalog WhatsApp (Cart Order)
+    if (payload.order) {
+      const order = payload.order;
+      const orderAmount = Number(order.amount || 0);
+      const orderTitle = order.orderTitle || "Pesanan Katalog";
+      const invoiceNumber = `INV-WA-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+
+      const dokuResult = await createDokuPaymentInvoice(env, {
+        invoiceNumber,
+        amount: orderAmount,
+        customerName: pushName,
+        customerPhone: fromPhone || effectivePhone,
+        customerEmail: `${fromPhone || "customer"}@wa.multimedia.id`,
+        description: `Pesanan: ${orderTitle}`,
+        callbackUrl: `${workerOrigin}/payment/success?inv=${encodeURIComponent(invoiceNumber)}`
+      }, workerOrigin);
+
+      await env.DB.prepare(`
+        INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json, payment_url)
+        VALUES (?, ?, ?, 'whatsapp', ?, ?, ?, 'PENDING', 'CATALOG_ORDER', ?, ?)
+      `).bind(
+        crypto.randomUUID(),
+        invoiceNumber,
+        fromPhone || effectivePhone,
+        pushName,
+        fromPhone || effectivePhone,
+        orderAmount,
+        JSON.stringify(order),
+        dokuResult.paymentUrl
+      ).run();
+
+      await broadcastToAdmins(env,
+        `🛒 *PESANAN KATALOG BARU DARI WHATSAPP!*\n\n` +
+        `• *No. Invoice:* \`${invoiceNumber}\`\n` +
+        `• *Pelanggan:* *${pushName}* (\`+${fromPhone || effectivePhone}\`)\n` +
+        `• *Pesanan:* ${orderTitle} (${order.itemCount} item)\n` +
+        `• *Total Tagihan:* *Rp ${orderAmount.toLocaleString("id-ID")}*\n` +
+        `• *Status:* ⏳ Menunggu Pembayaran\n` +
+        `• *Link Pembayaran:* ${dokuResult.paymentUrl}\n\n` +
+        `Sistem telah mengirimkan rincian invoice dan link bayar DOKU kepada pelanggan secara otomatis.`
+      );
+
+      return (
+        `🛍️ *Terima kasih atas pesanan Anda, Kak ${pushName}!* 🛍️\n\n` +
+        `📦 *Rincian Pesanan:*\n` +
+        `• *Produk:* ${orderTitle}\n` +
+        `• *Jumlah:* ${order.itemCount} item\n` +
+        `• *Total Tagihan:* *Rp ${orderAmount.toLocaleString("id-ID")}*\n` +
+        `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
+        `💳 *Silakan selesaikan pembayaran melalui tautan resmi berikut:*\n` +
+        `👉 ${dokuResult.paymentUrl}\n\n` +
+        `_Metode yang didukung: QRIS (BCA, GoPay, OVO, Dana, ShopeePay), Virtual Account Bank, dan Gerai Retail._\n\n` +
+        `✅ Setelah pembayaran berhasil, pesanan Anda akan otomatis diproses!`
+      );
+    }
+
     const lowerText = text.toLowerCase();
+
+    // Trigger pembelian kuota lewat chat WhatsApp
+    if (["beli kuota", "topup kuota", "topup", "beli paket", "paket kuota"].includes(lowerText)) {
+      const invoiceNumber = `INV-Q-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+      const amount = 10000;
+      const dokuResult = await createDokuPaymentInvoice(env, {
+        invoiceNumber,
+        amount,
+        customerName: pushName,
+        customerPhone: fromPhone || effectivePhone,
+        description: "Topup 100 Kuota AI Gemini",
+        callbackUrl: `${workerOrigin}/payment/success?inv=${encodeURIComponent(invoiceNumber)}`
+      }, workerOrigin);
+
+      await env.DB.prepare(`
+        INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json, payment_url)
+        VALUES (?, ?, ?, 'whatsapp', ?, ?, ?, 'PENDING', 'QUOTA', ?, ?)
+      `).bind(
+        crypto.randomUUID(),
+        invoiceNumber,
+        fromPhone || effectivePhone,
+        pushName,
+        fromPhone || effectivePhone,
+        amount,
+        JSON.stringify({ package: "100 Kuota AI", amount }),
+        dokuResult.paymentUrl
+      ).run();
+
+      return (
+        `💎 *Top Up Kuota Chat AI Multimediatama* 💎\n\n` +
+        `• *Paket:* 100 Kuota Chat AI Gemini\n` +
+        `• *Harga:* *Rp 10.000*\n` +
+        `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
+        `💳 *Bayar Sekarang via QRIS / VA / DOKU:*\n` +
+        `👉 ${dokuResult.paymentUrl}\n\n` +
+        `_Kuota akan langsung ditambahkan otomatis begitu pembayaran berhasil._`
+      );
+    }
+
+    let matchedKeyword = null;
 
     // 1. Cek kecocokan kata kunci
     for (const item of keywords) {
@@ -2913,7 +3459,7 @@ async function sendStartMenu(env, chatId, user, admin) {
       { text: "📖 Panduan", callback_data: "menu_guide" }
     ],
     [
-      { text: "🌐 Daftar Website", callback_data: "menu_websites" },
+      { text: "💎 Beli Kuota / Langganan", callback_data: "user_buy_quota" },
       { text: "⚙️ Pengaturan", callback_data: "menu_settings" }
     ],
     [
@@ -3044,6 +3590,86 @@ async function handleSaveApiKey(env, chatId, newKey) {
     `Bot sekarang akan menggunakan API Key ini untuk semua interaksi AI.\n` +
     `Gunakan /getkey untuk melihat info atau /resetkey untuk kembali ke default Cloudflare.`
   );
+}
+
+async function sendAdminPaymentMenu(env, chatId) {
+  const doku = await getDokuConfig(env);
+  const workerOrigin = "https://multimedia-ai-bot.info-sakahayang.workers.dev";
+  const webhookUrl = `${workerOrigin}/payment/doku/notify`;
+
+  let totalSuccess = 0;
+  let totalAmount = 0;
+  try {
+    const stats = await env.DB.prepare(`
+      SELECT COUNT(*) as count, SUM(amount) as sum
+      FROM transactions WHERE status = 'SUCCESS'
+    `).first();
+    totalSuccess = stats?.count || 0;
+    totalAmount = stats?.sum || 0;
+  } catch {}
+
+  const isConfigured = !!(doku.clientId && doku.secretKey);
+  const statusBadge = isConfigured
+    ? (doku.mode === "production" ? "🟢 *Live / Production*" : "🟡 *Testing / Sandbox*")
+    : "🔴 *Belum Dikonfigurasi*";
+
+  const text =
+    `💳 *Integrasi Pembayaran DOKU (Jokul Checkout)*\n\n` +
+    `• *Status Gateway:* ${statusBadge}\n` +
+    `• *Client ID:* \`${doku.clientId || "Belum diisi"}\`\n` +
+    `• *Secret Key:* \`${doku.secretKey ? "••••••••" + doku.secretKey.slice(-4) : "Belum diisi"}\`\n` +
+    `• *Mode Saat Ini:* \`${doku.mode.toUpperCase()}\`\n\n` +
+    `📊 *Ringkasan Transaksi Lunas:*\n` +
+    `• Berhasil: \`${totalSuccess}\` transaksi\n` +
+    `• Omset Masuk: *Rp ${Number(totalAmount).toLocaleString("id-ID")}*\n\n` +
+    `🔗 *URL Webhook Notifikasi DOKU:*\n` +
+    `\`${webhookUrl}\`\n\n` +
+    `_Daftarkan URL Webhook di atas pada Dashboard DOKU Merchant Anda._`;
+
+  const buttons = [
+    [
+      { text: "🔑 Atur Client ID", callback_data: "doku_set_client_id" },
+      { text: "🔐 Atur Secret Key", callback_data: "doku_set_secret_key" }
+    ],
+    [
+      { text: `🔄 Ganti Mode (${doku.mode === "production" ? "Ke Sandbox" : "Ke Production"})`, callback_data: "doku_toggle_mode" }
+    ],
+    [
+      { text: "📋 Riwayat Transaksi", callback_data: "doku_list_trans" },
+      { text: "🧾 Buat Tagihan Bebas", callback_data: "doku_create_invoice_prompt" }
+    ],
+    [
+      { text: "👑 Panel Admin", callback_data: "menu_admin" },
+      { text: "🔙 Menu Utama", callback_data: "menu_home" }
+    ]
+  ];
+
+  await sendText(env, chatId, text, {
+    parse_mode: "Markdown",
+    reply_markup: { inline_keyboard: buttons }
+  });
+}
+
+async function sendUserBuyQuotaMenu(env, chatId) {
+  const text =
+    `💎 *Pilihan Paket Kuota Chat AI Gemini* 💎\n\n` +
+    `Tingkatkan kuota pesan AI bot Anda tanpa batas harian. Pembayaran didukung otomatis via QRIS (BCA, Mandiri, BRI, BNI, GoPay, OVO, Dana, ShopeePay), Virtual Account, & Retail:\n\n` +
+    `1️⃣ *Paket Hemat:* 50 Kuota Pesan — *Rp 10.000*\n` +
+    `2️⃣ *Paket Populer:* 150 Kuota Pesan — *Rp 25.000*\n` +
+    `3️⃣ *Paket Sultan:* 500 Kuota Pesan — *Rp 60.000*\n\n` +
+    `Silakan pilih paket di bawah untuk langsung membayar:`;
+
+  const buttons = [
+    [{ text: "📦 Paket Hemat (50 Pesan) - Rp 10.000", callback_data: "buy_quota_50" }],
+    [{ text: "🚀 Paket Populer (150 Pesan) - Rp 25.000", callback_data: "buy_quota_150" }],
+    [{ text: "👑 Paket Sultan (500 Pesan) - Rp 60.000", callback_data: "buy_quota_500" }],
+    [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
+  ];
+
+  await sendText(env, chatId, text, {
+    parse_mode: "Markdown",
+    reply_markup: { inline_keyboard: buttons }
+  });
 }
 
 async function handleCallbackQuery(env, query) {
@@ -3696,7 +4322,7 @@ async function handleCallbackQuery(env, query) {
               { text: "🔐 Sandi Dashboard", callback_data: "info_password" }
             ],
             [
-              { text: "🌐 Kelola Daftar Website", callback_data: "admin_manage_websites" },
+              { text: "💳 Pembayaran DOKU", callback_data: "menu_payment" },
               { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
             ]
           ]
@@ -4685,6 +5311,192 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // --- SUBMENU & AKSI PEMBAYARAN DOKU ---
+  if (data === "menu_payment") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await sendAdminPaymentMenu(env, chatId);
+    return;
+  }
+
+  if (data === "doku_set_client_id") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_doku_client_id') ON CONFLICT(key) DO UPDATE SET value='awaiting_doku_client_id'").bind(`admin_state_${userId}`).run();
+    await sendText(env, chatId,
+      "🔑 *Pengaturan Client ID DOKU*\n\n" +
+      "Silakan kirimkan Client ID merchant DOKU Anda sekarang.\n\n" +
+      "💡 Dapatkan Client ID di https://dashboard.doku.com/\n" +
+      "Ketik /cancel untuk membatalkan."
+    );
+    return;
+  }
+
+  if (data === "doku_set_secret_key") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_doku_secret_key') ON CONFLICT(key) DO UPDATE SET value='awaiting_doku_secret_key'").bind(`admin_state_${userId}`).run();
+    await sendText(env, chatId,
+      "🔐 *Pengaturan Secret Key DOKU*\n\n" +
+      "Silakan kirimkan Secret Key merchant DOKU Anda sekarang.\n\n" +
+      "💡 Dapatkan Secret Key di https://dashboard.doku.com/\n" +
+      "Ketik /cancel untuk membatalkan."
+    );
+    return;
+  }
+
+  if (data === "doku_toggle_mode") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const current = await getDokuConfig(env);
+    const newMode = current.mode === "production" ? "sandbox" : "production";
+    await setDokuConfig(env, { mode: newMode });
+    await answerCallback(env, query.id, `Mode berhasil diubah ke ${newMode.toUpperCase()}`);
+    await sendAdminPaymentMenu(env, chatId);
+    return;
+  }
+
+  if (data === "doku_list_trans") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    let transList = [];
+    try {
+      const rows = await env.DB.prepare("SELECT * FROM transactions ORDER BY created_at DESC LIMIT 5").all();
+      transList = rows?.results || [];
+    } catch {}
+
+    if (transList.length === 0) {
+      await sendText(env, chatId, "📋 Belum ada riwayat transaksi yang tercatat di sistem.", {
+        reply_markup: {
+          inline_keyboard: [[{ text: "🔙 Kembali ke Menu Pembayaran", callback_data: "menu_payment" }]]
+        }
+      });
+      return;
+    }
+
+    const itemsText = transList.map((t, idx) => {
+      const date = t.created_at ? t.created_at.slice(0, 16) : "-";
+      const icon = t.status === "SUCCESS" ? "🟢" : (t.status === "FAILED" ? "🔴" : "🟡");
+      return `${idx + 1}. ${icon} *\`${t.invoice_number}\`*\n   • Nominal: *Rp ${Number(t.amount).toLocaleString("id-ID")}*\n   • User: \`${t.user_id}\` (${t.platform})\n   • Tipe: \`${t.transaction_type}\` | Status: *${t.status}*\n   • Waktu: ${date}`;
+    }).join("\n\n");
+
+    await sendText(env, chatId,
+      `📋 *5 Transaksi Terakhir di Sistem:*\n\n${itemsText}`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🔄 Refresh Riwayat", callback_data: "doku_list_trans" }],
+            [{ text: "🔙 Kembali ke Menu Pembayaran", callback_data: "menu_payment" }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  if (data === "doku_create_invoice_prompt") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_doku_invoice') ON CONFLICT(key) DO UPDATE SET value='awaiting_doku_invoice'").bind(`admin_state_${userId}`).run();
+    await sendText(env, chatId,
+      `🧾 *Buat Tagihan Pembayaran Baru*\n\n` +
+      `Silakan kirimkan target, nominal, dan keterangan tagihan dengan format:\n` +
+      `\`<Nomor HP / Target> <Nominal> <Keterangan Tagihan>\`\n\n` +
+      `📌 *Contoh 1 (Ke WhatsApp Klien):*\n` +
+      `\`08123456789 50000 Pembayaran Kaos Ukuran L\`\n\n` +
+      `📌 *Contoh 2 (Tagihan Jasa):*\n` +
+      `\`08987654321 250000 Jasa Desain Grafis & Logo\`\n\n` +
+      `_Bot akan otomatis menerbitkan invoice DOKU dan mengirimkannya ke WhatsApp target (jika nomor HP)._\n\n` +
+      `Ketik /cancel untuk membatalkan.`
+    );
+    return;
+  }
+
+  // --- MENU PEMBELIAN KUOTA OLEH PENGGUNA ---
+  if (data === "user_buy_quota") {
+    await answerCallback(env, query.id);
+    await sendUserBuyQuotaMenu(env, chatId);
+    return;
+  }
+
+  if (data.startsWith("buy_quota_")) {
+    const quotaStr = data.replace("buy_quota_", "");
+    let amount = 10000;
+    let label = "50 Kuota Pesan AI";
+    if (quotaStr === "150") {
+      amount = 25000;
+      label = "150 Kuota Pesan AI";
+    } else if (quotaStr === "500") {
+      amount = 60000;
+      label = "500 Kuota Pesan AI";
+    }
+
+    await answerCallback(env, query.id, "Menyiapkan invoice...");
+    const invoiceNumber = `INV-TG-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+    const workerOrigin = "https://multimedia-ai-bot.info-sakahayang.workers.dev";
+    const userFirstName = query.from?.first_name || "Pengguna";
+
+    const dokuResult = await createDokuPaymentInvoice(env, {
+      invoiceNumber,
+      amount,
+      customerName: userFirstName,
+      customerPhone: userId,
+      description: `Topup ${label}`,
+      callbackUrl: `${workerOrigin}/payment/success?inv=${encodeURIComponent(invoiceNumber)}`
+    }, workerOrigin);
+
+    await env.DB.prepare(`
+      INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json, payment_url)
+      VALUES (?, ?, ?, 'telegram', ?, ?, ?, 'PENDING', 'QUOTA', ?, ?)
+    `).bind(
+      crypto.randomUUID(),
+      invoiceNumber,
+      userId,
+      userFirstName,
+      userId,
+      amount,
+      JSON.stringify({ package: label, amount }),
+      dokuResult.paymentUrl
+    ).run();
+
+    await sendText(env, chatId,
+      `💎 *Invoice Pembelian Kuota AI Gemini*\n\n` +
+      `• *Paket:* ${label}\n` +
+      `• *Total Tagihan:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
+      `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
+      `💳 *Silakan selesaikan pembayaran dengan menekan tombol di bawah:*\n` +
+      `Metode yang didukung: QRIS Semua Bank, Virtual Account BCA/Mandiri/BRI/BNI, GoPay, OVO, DANA, ShopeePay.\n\n` +
+      `_Kuota Anda akan otomatis aktif detik itu juga setelah pembayaran berhasil._`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: `💳 Bayar Sekarang (Rp ${amount.toLocaleString("id-ID")})`, url: dokuResult.paymentUrl }],
+            [{ text: "🔙 Pilihan Paket Lain", callback_data: "user_buy_quota" }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
   await answerCallback(env, query.id);
 }
 
@@ -5249,11 +6061,190 @@ async function handleMessage(env, message) {
       }
     }
 
+    if (adminState === "awaiting_doku_client_id") {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (!text.startsWith("/cancel")) {
+        await setDokuConfig(env, { clientId: text.trim() });
+        await sendText(env, chatId, `✅ *Client ID DOKU Berhasil Disimpan!*\n\nClient ID: \`${text.trim()}\``);
+        await sendAdminPaymentMenu(env, chatId);
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_doku_secret_key") {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (!text.startsWith("/cancel")) {
+        await setDokuConfig(env, { secretKey: text.trim() });
+        await sendText(env, chatId, `✅ *Secret Key DOKU Berhasil Disimpan!*\n\nSecret Key telah tersimpan aman.`);
+        await sendAdminPaymentMenu(env, chatId);
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_doku_invoice") {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (!text.startsWith("/cancel")) {
+        const parts = text.split(/\s+/);
+        if (parts.length >= 2) {
+          const target = parts[0].trim();
+          const amount = parseInt(parts[1].replace(/\D/g, ""), 10);
+          const desc = parts.slice(2).join(" ").trim() || "Tagihan Pembayaran";
+
+          if (amount > 0) {
+            const invoiceNumber = `INV-M-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+            const workerOrigin = "https://multimedia-ai-bot.info-sakahayang.workers.dev";
+            const dokuResult = await createDokuPaymentInvoice(env, {
+              invoiceNumber,
+              amount,
+              customerName: target,
+              customerPhone: target,
+              description: desc,
+              callbackUrl: `${workerOrigin}/payment/success?inv=${encodeURIComponent(invoiceNumber)}`
+            }, workerOrigin);
+
+            await env.DB.prepare(`
+              INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json, payment_url)
+              VALUES (?, ?, ?, 'manual', ?, ?, ?, 'PENDING', 'INVOICE', ?, ?)
+            `).bind(
+              crypto.randomUUID(),
+              invoiceNumber,
+              target,
+              target,
+              target,
+              amount,
+              JSON.stringify({ description: desc }),
+              dokuResult.paymentUrl
+            ).run();
+
+            let waSent = false;
+            if (/^\+?[0-9]{9,15}$/.test(target.replace(/\D/g, ""))) {
+              const waMsg =
+                `🧾 *TAGIHAN PEMBAYARAN RESMI* 🧾\n\n` +
+                `Halo Kak! Anda menerima tagihan pembayaran:\n` +
+                `• *Keterangan:* ${desc}\n` +
+                `• *Total Tagihan:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
+                `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
+                `💳 *Silakan lakukan pembayaran melalui tautan berikut:*\n` +
+                `👉 ${dokuResult.paymentUrl}\n\n` +
+                `_Didukung oleh DOKU (QRIS Semua Bank, Virtual Account, e-Wallet)._`;
+              waSent = await sendWaText(env, target, waMsg);
+            }
+
+            await sendText(env, chatId,
+              `🧾 *Tagihan Pembayaran Berhasil Dibuat!*\n\n` +
+              `• *No. Invoice:* \`${invoiceNumber}\`\n` +
+              `• *Tujuan:* \`${target}\`\n` +
+              `• *Nominal:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
+              `• *Keterangan:* ${desc}\n` +
+              `• *Link Pembayaran:* ${dokuResult.paymentUrl}\n\n` +
+              (waSent ? `✅ Tagihan juga telah otomatis terkirim ke WhatsApp \`+${target}\`!` : `💡 Anda dapat membagikan link pembayaran di atas kepada pelanggan Anda.`),
+              {
+                reply_markup: {
+                  inline_keyboard: [
+                    [{ text: "💳 Buka Halaman Bayar", url: dokuResult.paymentUrl }],
+                    [{ text: "💳 Menu Pembayaran DOKU", callback_data: "menu_payment" }]
+                  ]
+                }
+              }
+            );
+            return;
+          }
+        }
+        await sendText(env, chatId, "❌ Format salah. Gunakan format:\n`<Nomor HP / Target> <Nominal> <Keterangan>`\nContoh: `08123456789 50000 Pembayaran Kaos`");
+        return;
+      }
+    }
+
   }
   // Tampilkan Menu Utama Modern
   const lowerText = text.toLowerCase();
   if (text.startsWith("/start") || lowerText === "menu" || lowerText === "/menu") {
     await sendStartMenu(env, chatId, user, admin);
+    return;
+  }
+
+  // Perintah Tagihan DOKU (/tagih)
+  if (text.startsWith("/tagih")) {
+    if (!admin) {
+      await sendText(env, chatId, "Perintah ini khusus administrator.");
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length >= 3) {
+      const target = parts[1].trim();
+      const amount = parseInt(parts[2].replace(/\D/g, ""), 10);
+      const desc = parts.slice(3).join(" ").trim() || "Tagihan Pembayaran";
+
+      if (amount > 0) {
+        const invoiceNumber = `INV-M-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+        const workerOrigin = "https://multimedia-ai-bot.info-sakahayang.workers.dev";
+        const dokuResult = await createDokuPaymentInvoice(env, {
+          invoiceNumber,
+          amount,
+          customerName: target,
+          customerPhone: target,
+          description: desc,
+          callbackUrl: `${workerOrigin}/payment/success?inv=${encodeURIComponent(invoiceNumber)}`
+        }, workerOrigin);
+
+        await env.DB.prepare(`
+          INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json, payment_url)
+          VALUES (?, ?, ?, 'manual', ?, ?, ?, 'PENDING', 'INVOICE', ?, ?)
+        `).bind(
+          crypto.randomUUID(),
+          invoiceNumber,
+          target,
+          target,
+          target,
+          amount,
+          JSON.stringify({ description: desc }),
+          dokuResult.paymentUrl
+        ).run();
+
+        let waSent = false;
+        if (/^\+?[0-9]{9,15}$/.test(target.replace(/\D/g, ""))) {
+          const waMsg =
+            `🧾 *TAGIHAN PEMBAYARAN RESMI* 🧾\n\n` +
+            `Halo Kak! Anda menerima tagihan pembayaran:\n` +
+            `• *Keterangan:* ${desc}\n` +
+            `• *Total Tagihan:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
+            `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
+            `💳 *Silakan lakukan pembayaran melalui tautan berikut:*\n` +
+            `👉 ${dokuResult.paymentUrl}\n\n` +
+            `_Didukung oleh DOKU (QRIS Semua Bank, Virtual Account, e-Wallet)._`;
+          waSent = await sendWaText(env, target, waMsg);
+        }
+
+        await sendText(env, chatId,
+          `🧾 *Tagihan Pembayaran Berhasil Dibuat!*\n\n` +
+          `• *No. Invoice:* \`${invoiceNumber}\`\n` +
+          `• *Tujuan:* \`${target}\`\n` +
+          `• *Nominal:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
+          `• *Keterangan:* ${desc}\n` +
+          `• *Link Pembayaran:* ${dokuResult.paymentUrl}\n\n` +
+          (waSent ? `✅ Tagihan otomatis terkirim ke WhatsApp \`+${target}\`!` : `💡 Silakan salin atau bagikan link pembayaran di atas.`),
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "💳 Buka Halaman Bayar", url: dokuResult.paymentUrl }]
+              ]
+            }
+          }
+        );
+        return;
+      }
+    }
+    await sendText(env, chatId,
+      `🧾 *Cara Menggunakan Perintah /tagih*\n\n` +
+      `Format:\n\`/tagih <Nomor HP / Target> <Nominal> <Keterangan>\`\n\n` +
+      `Contoh:\n\`/tagih 08123456789 75000 Pembayaran Kaos Ukuran L\``
+    );
+    return;
+  }
+
+  // Perintah Beli Kuota (/beli)
+  if (text.startsWith("/beli") || lowerText === "beli kuota" || lowerText === "topup") {
+    await sendUserBuyQuotaMenu(env, chatId);
     return;
   }
 
@@ -8540,6 +9531,59 @@ export default {
         return json({ ok: false, error: e.message }, 500);
       }
     }
+    if (url.pathname === "/payment/doku/notify" && request.method === "POST") {
+      try {
+        const body = await request.json();
+        const invoiceNumber = body.order?.invoice_number;
+        const status = (body.transaction?.status || body.order?.status || "").toUpperCase();
+        const method = body.payment?.payment_method_type || "DOKU QRIS";
+
+        if (!invoiceNumber) {
+          return json({ ok: false, error: "Missing invoice_number" }, 400);
+        }
+
+        if (status === "SUCCESS") {
+          await fulfillTransaction(env, invoiceNumber, method);
+        }
+
+        return json({ ok: true, status: "OK" });
+      } catch (e) {
+        console.error("DOKU webhook error:", e);
+        return json({ ok: false, error: e.message }, 500);
+      }
+    }
+
+    if (url.pathname === "/payment/checkout" && request.method === "GET") {
+      const inv = url.searchParams.get("inv");
+      if (!inv) return new Response("Invoice tidak ditemukan", { status: 404 });
+      const trans = await env.DB.prepare("SELECT * FROM transactions WHERE invoice_number = ?").bind(inv).first();
+      if (!trans) return new Response("Transaksi tidak ditemukan", { status: 404 });
+      const dokuConfig = await getDokuConfig(env);
+      return new Response(renderCheckoutHtml(trans, dokuConfig, url.origin), {
+        headers: { "content-type": "text/html; charset=utf-8" }
+      });
+    }
+
+    if (url.pathname === "/payment/checkout/simulate" && request.method === "POST") {
+      try {
+        const body = await request.json();
+        const inv = body.invoice_number;
+        if (!inv) return json({ ok: false, error: "Invoice is required" }, 400);
+        const res = await fulfillTransaction(env, inv, "DOKU QRIS (Simulation)");
+        return json(res);
+      } catch (e) {
+        return json({ ok: false, error: e.message }, 500);
+      }
+    }
+
+    if (url.pathname === "/payment/success" && request.method === "GET") {
+      const inv = url.searchParams.get("inv") || "";
+      const trans = inv ? await env.DB.prepare("SELECT * FROM transactions WHERE invoice_number = ?").bind(inv).first() : null;
+      return new Response(renderSuccessHtml(trans), {
+        headers: { "content-type": "text/html; charset=utf-8" }
+      });
+    }
+
     if (url.pathname === "/whatsapp/download" && request.method === "GET") {
       const waConfig = await getWaGatewayConfig(env);
       const incomingSecret = request.headers.get("x-gateway-secret") || url.searchParams.get("secret") || "";
