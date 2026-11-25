@@ -1644,6 +1644,7 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "DOKU QRIS
     `).bind(invoiceNumber).run();
 
     const formattedAmount = `Rp ${Number(trans.amount).toLocaleString("id-ID")}`;
+    const appName = env.APP_NAME || "Multimediatama Ai Bot";
 
     await ensureDigitalProductsTable(env);
 
