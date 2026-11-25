@@ -3174,8 +3174,11 @@ async function sendAdminWhatsAppMenu(env, chatId) {
       `🔐 *Izin Akses Dokumen:* \`${allowedDocs.length}\` nomor diizinkan\n\n` +
       "Pastikan Termux di HP Anda sedang aktif.";
 
+    const workerOrigin = "https://multimedia-ai-bot.info-sakahayang.workers.dev";
     buttons = [
+      [{ text: "🚀 Buka Termux di HP", url: `${workerOrigin}/wa/open` }],
       [{ text: "🔄 Coba Hubungkan Ulang", callback_data: "wa_refresh_status" }],
+      [{ text: "⚡ Panduan Auto-Start 24/7", callback_data: "wa_autostart_guide" }],
       [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔑 Token ABM", callback_data: "wa_abm_menu" }],
       [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
@@ -5019,6 +5022,46 @@ async function handleCallbackQuery(env, query) {
           inline_keyboard: [
             [{ text: "⚙️ Atur URL Gateway", callback_data: "wa_set_url_prompt" }],
             [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  // Panduan Auto-Start 24/7 & MacroDroid
+  if (data === "wa_autostart_guide") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const workerOrigin = "https://multimedia-ai-bot.info-sakahayang.workers.dev";
+    await sendText(env, chatId,
+      "⚡ *Panduan Auto-Start Termux 24/7 & Buka Otomatis*\n\n" +
+      "Agar Termux berjalan otomatis tanpa perlu Anda ketik manual setiap saat, ada 3 pilihan praktis:\n\n" +
+      "🥇 *Pilihan 1: Aktif 24/7 Otomatis (Paling Rekomendasi)*\n" +
+      "Buka Termux di HP Anda dan jalankan perintah 1-baris ini:\n" +
+      "`curl -sL https://multimedia-ai-bot.info-sakahayang.workers.dev/wa/autostart | bash`\n\n" +
+      "• Perintah ini otomatis memasang auto-start di `~/.bashrc` & Termux:Boot.\n" +
+      "• Setiap kali Termux terbuka atau HP baru menyala (restart), gateway langsung aktif di latar belakang!\n" +
+      "• Kunci aplikasi Termux di *Recent Apps* (ikon gembok) & atur Baterai Termux ke *'Tidak Dibatasi / Unrestricted'* agar tidak dimatikan Android.\n\n" +
+      "🥈 *Pilihan 2: Otomatis saat Buka Aplikasi Telegram (via MacroDroid)*\n" +
+      "Jika Anda ingin Termux menyala persis saat membuka Telegram:\n" +
+      "1. Pasang aplikasi gratis **MacroDroid** dari Play Store.\n" +
+      "2. Tambahkan Makro baru:\n" +
+      "   • **Pemicu (Trigger):** Aplikasi -> Aplikasi Dibuka -> Pilih **Telegram**\n" +
+      "   • **Tindakan (Action):** Aplikasi -> Luncurkan Aplikasi -> Pilih **Termux**\n" +
+      "3. Simpan. Setiap kali Anda membuka Telegram, Termux seketika menyala otomatis!\n\n" +
+      "🥉 *Pilihan 3: Tombol 1-Klik dari Bot Telegram*\n" +
+      "Klik tombol *'🚀 Buka Termux di HP'* di menu ini. HP Anda akan langsung membuka Termux dan gateway langsung berjalan otomatis.",
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🚀 Buka Termux di HP", url: `${workerOrigin}/wa/open` }],
+            [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }],
+            [{ text: "👑 Panel Admin", callback_data: "menu_admin" }]
           ]
         }
       }
@@ -10536,6 +10579,81 @@ export default {
     if (url.pathname === "/wa/files/index.js" && request.method === "GET") {
       return new Response(atob(WA_INDEX_BASE64), {
         headers: { "content-type": "application/javascript; charset=utf-8" }
+      });
+    }
+    if (url.pathname === "/wa/open" && request.method === "GET") {
+      const html = `<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Membuka Termux...</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700&display=swap" rel="stylesheet">
+  <style>body { font-family: 'Plus Jakarta Sans', sans-serif; }</style>
+  <script>
+    function launch() {
+      window.location.href = "intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=com.termux;end";
+    }
+    window.addEventListener('load', () => {
+      launch();
+      setTimeout(launch, 1500);
+    });
+  </script>
+</head>
+<body class="bg-slate-900 text-white min-h-screen flex items-center justify-center p-6 text-center">
+  <div class="max-w-sm w-full bg-slate-800 rounded-2xl p-6 border border-slate-700 shadow-2xl">
+    <div class="w-16 h-16 bg-emerald-500/20 text-emerald-400 rounded-full flex items-center justify-center text-3xl mx-auto mb-4 animate-pulse">
+      🚀
+    </div>
+    <h2 class="text-xl font-bold mb-2">Membuka Termux...</h2>
+    <p class="text-sm text-slate-400 mb-6">
+      Sistem sedang meluncurkan aplikasi Termux di ponsel Anda untuk menjalankan WhatsApp Gateway.
+    </p>
+    <a href="intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=com.termux;end" class="block w-full py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-xl transition shadow-lg shadow-emerald-600/30">
+      Buka Termux Sekarang
+    </a>
+    <button onclick="window.close()" class="mt-4 text-xs text-slate-500 hover:text-slate-400">
+      Tutup Halaman
+    </button>
+  </div>
+</body>
+</html>`;
+      return new Response(html, {
+        headers: { "content-type": "text/html; charset=utf-8" }
+      });
+    }
+    if (url.pathname === "/wa/autostart" && request.method === "GET") {
+      const autoScript = `#!/data/data/com.termux/files/usr/bin/bash
+set -e
+echo "⚡ Memasang Auto-Start WhatsApp Gateway di Termux..."
+termux-wake-lock || true
+
+mkdir -p ~/wa-gateway
+
+grep -q "wa-gateway/start.sh" ~/.bashrc 2>/dev/null || cat <<'BASHRC' >> ~/.bashrc
+# Auto-start WhatsApp Gateway saat Termux dibuka
+if [ -f ~/wa-gateway/start.sh ] && ! pgrep -f "node index.js" > /dev/null; then
+    bash ~/wa-gateway/start.sh
+fi
+BASHRC
+
+mkdir -p ~/.termux/boot
+cat <<'BOOT' > ~/.termux/boot/wa-gateway.sh
+#!/data/data/com.termux/files/usr/bin/bash
+termux-wake-lock || true
+bash ~/wa-gateway/start.sh
+BOOT
+chmod +x ~/.termux/boot/wa-gateway.sh
+
+echo "✅ Auto-start berhasil dipasang!"
+echo "Termux sekarang akan otomatis menjalankan gateway saat aplikasi dibuka atau saat HP restart."
+if [ -f ~/wa-gateway/start.sh ]; then
+  bash ~/wa-gateway/start.sh
+fi
+`;
+      return new Response(autoScript, {
+        headers: { "content-type": "text/plain; charset=utf-8" }
       });
     }
     if (url.pathname === "/wa/setup" && request.method === "GET") {
