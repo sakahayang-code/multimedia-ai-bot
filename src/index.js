@@ -2124,16 +2124,37 @@ function formatApiResponseToText(apiJson, callUrl) {
 
     lines.push(`Daftar Data (${arrayCandidate.length} item):`);
     const maxItems = Math.min(arrayCandidate.length, 120);
+
+    function extractItemFields(it, maxFields = 15) {
+      const fields = [];
+      function recurse(obj, prefix = "") {
+        if (!obj || typeof obj !== "object") return;
+        for (const [k, v] of Object.entries(obj)) {
+          if (fields.length >= maxFields) break;
+          if (["created_at", "updated_at", "deleted_at", "created_by", "updated_by", "deleted_by", "action", "DT_RowIndex", "id"].includes(k)) continue;
+          if (v === null || v === undefined) continue;
+          if (typeof v === "object") {
+            if (!Array.isArray(v)) {
+              recurse(v, prefix ? `${prefix}_${k}` : k);
+            }
+          } else {
+            const valStr = String(v).trim();
+            if (valStr && valStr !== "-") {
+              const keyLabel = prefix ? `${prefix}_${k}` : k;
+              fields.push(`${keyLabel}: ${valStr}`);
+            }
+          }
+        }
+      }
+      recurse(it);
+      return fields.join(" | ");
+    }
+
     for (let i = 0; i < maxItems; i++) {
       const it = arrayCandidate[i];
       if (typeof it === "object" && it !== null) {
-        const fields = [];
-        for (const [k, v] of Object.entries(it)) {
-          if (v !== null && v !== undefined && typeof v !== "object" && !["created_at", "updated_at", "deleted_at"].includes(k)) {
-            fields.push(`${k}: ${v}`);
-          }
-        }
-        lines.push(`• [#${i + 1}] ${fields.slice(0, 10).join(" | ")}`);
+        const fieldStr = extractItemFields(it);
+        lines.push(`• [#${i + 1}] ${fieldStr}`);
       } else {
         lines.push(`• [#${i + 1}] ${String(it)}`);
       }
@@ -2553,6 +2574,383 @@ async function scrapeManagedWebsite(site, env = null) {
   }
 }
 
+// Helper untuk memastikan sesi cookie aktif, atau login otomatis jika kosong/kedaluwarsa
+async function ensureAuthenticatedSessionCookie(site, env = null, forceRefresh = false) {
+  const cookieJar = new Map();
+  if (site.auth_cookie && !forceRefresh) {
+    parseCookieStringToJar(cookieJar, site.auth_cookie);
+  }
+
+  if (cookieJar.size > 0 && !forceRefresh) {
+    return getCookieString(cookieJar);
+  }
+
+  if (site.login_url && (site.username || site.password)) {
+    try {
+      const defaultHeaders = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+        "Accept-Language": "id,en-US;q=0.9,en;q=0.8"
+      };
+
+      if (site.auth_type === "json") {
+        const loginPayload = {
+          username: site.username,
+          password: site.password,
+          user: site.username,
+          pass: site.password,
+          email: site.username,
+          nip: site.username
+        };
+        const loginRes = await fetch(site.login_url, {
+          method: "POST",
+          headers: { ...defaultHeaders, "Content-Type": "application/json" },
+          body: JSON.stringify(loginPayload),
+          signal: AbortSignal.timeout(12000)
+        });
+        const setCookies = loginRes.headers.getSetCookie ? loginRes.headers.getSetCookie() : [loginRes.headers.get("set-cookie")].filter(Boolean);
+        updateCookieJar(cookieJar, setCookies);
+      } else {
+        const preRes = await fetch(site.login_url, {
+          headers: defaultHeaders,
+          redirect: "follow",
+          signal: AbortSignal.timeout(10000)
+        });
+        const canonicalLoginUrl = preRes.url || site.login_url;
+        const preCookies = preRes.headers.getSetCookie ? preRes.headers.getSetCookie() : [preRes.headers.get("set-cookie")].filter(Boolean);
+        updateCookieJar(cookieJar, preCookies);
+
+        const preHtml = await preRes.text();
+        const parsedForm = parseHtmlForm(preHtml, canonicalLoginUrl);
+        const actionUrl = parsedForm?.actionUrl || canonicalLoginUrl;
+        const userField = parsedForm?.userField || "username";
+        const passField = parsedForm?.passField || "password";
+        const hiddenInputs = parsedForm?.hiddenInputs || {};
+
+        const metaCsrf = preHtml.match(/<meta[^>]*name=["'](?:csrf-token|_token)["'][^>]*content=["']([^"']+)["']/i);
+        if (metaCsrf) {
+          hiddenInputs["_token"] = metaCsrf[1];
+        }
+
+        const formParams = new URLSearchParams();
+        for (const [k, v] of Object.entries(hiddenInputs)) {
+          formParams.set(k, v);
+        }
+        formParams.set(userField, site.username);
+        formParams.set(passField, site.password);
+        if (!formParams.has("user")) formParams.set("user", site.username);
+        if (!formParams.has("username")) formParams.set("username", site.username);
+        if (!formParams.has("email") && site.username.includes("@")) formParams.set("email", site.username);
+        if (!formParams.has("nip") && /^\d+$/.test(site.username)) formParams.set("nip", site.username);
+        if (!formParams.has("password")) formParams.set("password", site.password);
+        if (!formParams.has("pass")) formParams.set("pass", site.password);
+
+        const formRes = await fetch(actionUrl, {
+          method: "POST",
+          headers: {
+            ...defaultHeaders,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": canonicalLoginUrl,
+            ...(cookieJar.size > 0 ? { "Cookie": getCookieString(cookieJar) } : {})
+          },
+          body: formParams.toString(),
+          redirect: "manual",
+          signal: AbortSignal.timeout(12000)
+        });
+
+        const formCookies = formRes.headers.getSetCookie ? formRes.headers.getSetCookie() : [formRes.headers.get("set-cookie")].filter(Boolean);
+        updateCookieJar(cookieJar, formCookies);
+      }
+
+      const freshCookieStr = getCookieString(cookieJar);
+      if (freshCookieStr) {
+        site.auth_cookie = freshCookieStr;
+        if (env?.DB && site.id) {
+          await env.DB.prepare("UPDATE managed_websites SET auth_cookie=?, updated_at=datetime('now') WHERE id=?")
+            .bind(freshCookieStr, site.id).run().catch(() => {});
+        }
+      }
+      return freshCookieStr;
+    } catch (err) {
+      console.warn("Auto-login error in ensureAuthenticatedSessionCookie:", err);
+    }
+  }
+
+  return getCookieString(cookieJar);
+}
+
+// Mengambil data halaman atau API internal secara langsung (real-time live fetch) on-demand
+async function performRealtimeLiveFetch(site, queryText, env = null) {
+  if (!site || !queryText) return null;
+  const q = queryText.toLowerCase().trim();
+  let origin = "";
+  try {
+    origin = new URL(site.url).origin;
+  } catch {
+    return null;
+  }
+
+  let cookieString = await ensureAuthenticatedSessionCookie(site, env, false);
+
+  const targetEndpoints = [];
+
+  // 1. Siswa / Murid / Santri
+  if (/(?:siswa|murid|santri|nis|nisn|wali)/i.test(q)) {
+    targetEndpoints.push({
+      url: `${origin}/api/get-siswa`,
+      name: "Data Siswa Lengkap & Profil Wali",
+      type: "json"
+    });
+  }
+
+  // 2. Guru / Staff / Ustadz / Pengajar
+  if (/(?:guru|staff|staf|ustadz|ustad|pengajar|karyawan|pegawai|nip|tenaga\s+pendidik)/i.test(q)) {
+    targetEndpoints.push({
+      url: `${origin}/api/get-staff`,
+      name: "Data Guru & Tenaga Kependidikan",
+      type: "json"
+    });
+  }
+
+  // 3. Tagihan / Keuangan / SPP / SPS / Pembayaran
+  if (/(?:tagihan|bayar|pembayaran|biaya|spp|sps|keuangan|kas|uang|lunas|tunggakan)/i.test(q)) {
+    targetEndpoints.push({
+      url: `${origin}/api/get-tagihan`,
+      name: "Data Tagihan Pembayaran Siswa",
+      type: "json"
+    });
+    targetEndpoints.push({
+      url: `${origin}/api/dashboard-grafik-tagihan`,
+      name: "Ringkasan Rekap Keuangan Tagihan per Kelas",
+      type: "json"
+    });
+  }
+
+  // 4. Piket / Guru Piket / Tugas Piket
+  if (/(?:piket|tugas piket|petugas piket)/i.test(q)) {
+    targetEndpoints.push({
+      url: `${origin}/api/get-tugas-piket?ds=&de=&s=`,
+      name: "Jadwal & Tugas Piket Guru",
+      type: "json"
+    });
+  }
+
+  // 5. Kelas / Rombel / Tingkat
+  if (/(?:kelas|rombel|tingkat)/i.test(q)) {
+    targetEndpoints.push({
+      url: `${origin}/api/get-kelas`,
+      name: "Daftar Kelas & Rombel",
+      type: "json"
+    });
+  }
+
+  // 6. Mapel / Mata Pelajaran
+  if (/(?:mapel|mata\s+pelajaran|kurikulum)/i.test(q)) {
+    targetEndpoints.push({
+      url: `${origin}/api/get-mapel`,
+      name: "Daftar Mata Pelajaran",
+      type: "json"
+    });
+  }
+
+  // 7. Jabatan Struktural
+  if (/(?:jabatan|posisi|struktur)/i.test(q)) {
+    targetEndpoints.push({
+      url: `${origin}/api/get-jabatan`,
+      name: "Daftar Jabatan Struktural",
+      type: "json"
+    });
+  }
+
+  // 8. Jenis Pembayaran
+  if (/(?:jenis\s+pembayaran|tipe\s+bayar)/i.test(q)) {
+    targetEndpoints.push({
+      url: `${origin}/api/get-jenis-pembayaran`,
+      name: "Daftar Jenis Pembayaran",
+      type: "json"
+    });
+  }
+
+  // 9. Jam Pelajaran
+  if (/(?:jam\s+pelajaran|jadwal\s+jam)/i.test(q)) {
+    targetEndpoints.push({
+      url: `${origin}/api/get-jam-pelajaran`,
+      name: "Jam Pelajaran Sekolah",
+      type: "json"
+    });
+  }
+
+  // 10. Tahun Pelajaran / Semester
+  if (/(?:tahun\s+ajaran|tahun\s+pelajaran|semester)/i.test(q)) {
+    targetEndpoints.push({
+      url: `${origin}/api/get-tahun-ajaran`,
+      name: "Tahun Ajaran & Status",
+      type: "json"
+    });
+  }
+
+  // 11. Ketidakhadiran / Absensi
+  if (/(?:ketidakhadiran|absen|kehadiran|presensi|bolos|alpha|izin|sakit)/i.test(q)) {
+    if (/(?:guru|staff|staf|pengajar)/i.test(q)) {
+      targetEndpoints.push({
+        url: `${origin}/api/laporan-ketidakhadiran-guru?date_from=2024-01-01&date_to=2026-12-31&status_absensi=&kelas=&mapel=&tahun=`,
+        name: "Laporan Ketidakhadiran Guru",
+        type: "json"
+      });
+    }
+  }
+
+  // Dynamic matching untuk website umum apa saja dari cache sub-halaman
+  if (targetEndpoints.length === 0 && site.cached_content) {
+    const linkMatches = site.cached_content.matchAll(/(?:href=["']([^"'#]+)["']|\[SUB-HALAMAN:\s*([^\s(]+)\s*\((https?:\/\/[^\s)]+)\)\])/gi);
+    for (const lm of linkMatches) {
+      const candidateUrl = lm[3] || lm[1];
+      const candidateLabel = lm[2] || "";
+      if (candidateUrl && candidateUrl.startsWith("http")) {
+        const u = candidateUrl.toLowerCase();
+        const lbl = candidateLabel.toLowerCase();
+        const queryTokens = q.split(/\s+/).filter(w => w.length >= 3);
+        if (queryTokens.some(tok => u.includes(tok) || lbl.includes(tok))) {
+          targetEndpoints.push({
+            url: candidateUrl,
+            name: candidateLabel || new URL(candidateUrl).pathname,
+            type: "html"
+          });
+          if (targetEndpoints.length >= 2) break;
+        }
+      }
+    }
+  }
+
+  if (targetEndpoints.length === 0) {
+    return null;
+  }
+
+  function extractItemFieldsClean(it, maxFields = 15) {
+    const fields = [];
+    const skipKeys = new Set([
+      "created_at", "updated_at", "deleted_at", "created_by", "updated_by", "deleted_by",
+      "action", "DT_RowIndex", "id", "download_photo", "avatar", "file_tugas", "file_penunjang",
+      "wali_wa", "text", "siswa_photo"
+    ]);
+
+    function recurse(obj, prefix = "") {
+      if (!obj || typeof obj !== "object") return;
+      for (const [k, v] of Object.entries(obj)) {
+        if (fields.length >= maxFields) break;
+        if (skipKeys.has(k)) continue;
+        if (v === null || v === undefined) continue;
+        if (typeof v === "object") {
+          if (!Array.isArray(v)) {
+            recurse(v, prefix ? `${prefix}_${k}` : k);
+          }
+        } else {
+          let valStr = String(v).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+          if (valStr && valStr !== "-") {
+            const keyLabel = prefix ? `${prefix}_${k}` : k;
+            fields.push(`${keyLabel}: ${valStr}`);
+          }
+        }
+      }
+    }
+    recurse(it);
+    return fields.join(" | ");
+  }
+
+  const liveResults = [];
+
+  for (const ep of targetEndpoints) {
+    let attempts = 0;
+    while (attempts < 2) {
+      attempts++;
+      try {
+        const fetchHeaders = {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+          ...(cookieString ? { "Cookie": cookieString } : {}),
+          "Referer": `${origin}/dashboard`,
+          "X-Requested-With": "XMLHttpRequest",
+          "Accept": ep.type === "json" ? "application/json, text/javascript, */*" : "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        };
+
+        const res = await fetch(ep.url, {
+          headers: fetchHeaders,
+          signal: AbortSignal.timeout(10000)
+        });
+
+        if ((res.status === 401 || res.status === 403 || res.url.includes("/login")) && attempts === 1) {
+          cookieString = await ensureAuthenticatedSessionCookie(site, env, true);
+          continue;
+        }
+
+        if (!res.ok) {
+          liveResults.push(`⚠️ Endpoint [${ep.name}] mengembalikan status ${res.status}`);
+          break;
+        }
+
+        if (ep.type === "json") {
+          const json = await res.json().catch(() => null);
+          if (!json) break;
+
+          const rawItems = Array.isArray(json) ? json : (json.data || json.items || []);
+
+          if (Array.isArray(rawItems)) {
+            const stopWords = new Set(["data", "tampilkan", "lihat", "berapa", "siapa", "mana", "yang", "dan", "dari", "pada", "tolong", "bisa", "mohon"]);
+            const filterTokens = q.split(/\s+/).filter(w => w.length >= 3 && !stopWords.has(w));
+
+            let matchingItems = rawItems;
+            if (filterTokens.length > 0 && rawItems.length > 10) {
+              const filtered = rawItems.filter(item => {
+                const itemStr = JSON.stringify(item).toLowerCase();
+                return filterTokens.some(tok => itemStr.includes(tok));
+              });
+              if (filtered.length > 0) {
+                matchingItems = filtered;
+              }
+            }
+
+            const lines = [`### 📊 ${ep.name} (${rawItems.length} total data live di database${matchingItems.length !== rawItems.length ? `, menampilkan ${matchingItems.length} data yang cocok dengan query` : ""}):`];
+            const displayLimit = Math.min(matchingItems.length, 75);
+
+            for (let i = 0; i < displayLimit; i++) {
+              const item = matchingItems[i];
+              const fieldStr = extractItemFieldsClean(item);
+              lines.push(`• [#${i + 1}] ${fieldStr}`);
+            }
+            if (matchingItems.length > displayLimit) {
+              lines.push(`... (menampilkan ${displayLimit} dari ${matchingItems.length} data live)`);
+            }
+            liveResults.push(lines.join("\n"));
+          } else if (typeof rawItems === "object" && rawItems !== null) {
+            const lines = [`### 📊 ${ep.name}:`];
+            for (const [k, v] of Object.entries(rawItems)) {
+              lines.push(`• ${k}: ${JSON.stringify(v)}`);
+            }
+            liveResults.push(lines.join("\n"));
+          }
+        } else {
+          const html = await res.text();
+          const cleanText = cleanHtmlToText(html);
+          if (cleanText && cleanText.length > 20) {
+            liveResults.push(`### 📄 Halaman Live: ${ep.name}\n${cleanText.slice(0, 15000)}`);
+          }
+        }
+        break;
+      } catch (err) {
+        liveResults.push(`⚠️ Gagal mengambil ${ep.name}: ${err.message}`);
+        break;
+      }
+    }
+  }
+
+  if (liveResults.length === 0) return null;
+
+  return (
+    `🚨 [DATA REAL-TIME LANGSUNG (LIVE FETCH TERBARU - PRIORITAS UTAMA)]\n` +
+    `Waktu Pengambilan Data: ${new Date().toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })} WIB\n\n` +
+    liveResults.join("\n\n")
+  );
+}
+
 async function askAiAboutWebsite(env, site, queryText, askerName = "Admin") {
   const isFailedCache = site.cached_content && (
     site.cached_content.includes("Sesi Login Belum Terbuka") || 
@@ -2575,25 +2973,39 @@ async function askAiAboutWebsite(env, site, queryText, askerName = "Admin") {
     }
   }
 
+  // Real-time live fetch on-demand sesuai spesifik pertanyaan pengguna
+  let liveFetchBlock = "";
+  try {
+    const liveRes = await performRealtimeLiveFetch(site, queryText, env);
+    if (liveRes) {
+      liveFetchBlock = liveRes;
+    }
+  } catch (liveErr) {
+    console.warn("Live fetch warning:", liveErr);
+  }
+
   const prompt =
     `Anda adalah Analis Data Spesialis untuk website: "${site.name}".\n` +
     `Anda memiliki akses langsung ke seluruh data teks yang berhasil dibaca dan disinkronkan dari website tersebut.\n\n` +
     `• Nama Website: ${site.name}\n` +
     `• URL Target: ${site.url}\n` +
     `• Deskripsi: ${site.description || "-"}\n` +
-    `• Waktu Sinkronisasi Terakhir: ${site.cached_at || "Baru saja"}\n\n` +
-    `=== DOKUMEN & ISI DATA WEBSITE LENGKAP ===\n` +
+    `• Waktu Pertanyaan: ${new Date().toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })} WIB\n` +
+    `• Waktu Sinkronisasi Cache: ${site.cached_at || "Baru saja"}\n\n` +
+    (liveFetchBlock ? `${liveFetchBlock}\n\n` : "") +
+    `=== DOKUMEN & ISI DATA WEBSITE (SINKRONISASI CACHE) ===\n` +
     `${site.cached_content}\n` +
     `=== AKHIR DATA WEBSITE ===\n\n` +
     `Pengguna (${askerName}) menanyakan / meminta informasi berikut:\n` +
     `"${queryText}"\n\n` +
     `PANDUAN & ATURAN MENJAWAB:\n` +
-    `1. Analisis isi data website di atas dan jawab pertanyaan pengguna secara teliti, faktual, dan jelas.\n` +
-    `2. Jika data yang diminta (nama guru/karyawan, siswa, kehadiran, angka, tabel, pengumuman, nilai, status, token) ada di dalam teks di atas, sajikan dalam bentuk daftar poin atau tabel yang rapi dan mudah dibaca.\n` +
-    `3. JIKA data spesifik yang diminta TIDAK ADA di dalam teks di atas:\n` +
+    `1. PRIORITASKAN DATA REAL-TIME LANGSUNG (LIVE FETCH) jika tersedia di atas karena data tersebut diambil langsung dari database server website saat ini secara live.\n` +
+    `2. Analisis isi data dan jawab pertanyaan pengguna secara teliti, faktual, dan jelas.\n` +
+    `3. Sajikan data yang diminta (nama guru/karyawan, siswa, kehadiran, nominal tagihan, tugas piket, kelas, mapel) dalam bentuk daftar poin atau tabel yang rapi dan mudah dibaca.\n` +
+    `4. JIKA data spesifik yang diminta TIDAK ADA di dalam teks di atas:\n` +
     `   - Jelaskan secara spesifik apa saja data atau halaman yang saat ini terbaca.\n` +
     `   - Berikan panduan solutif jika diperlukan pengaturan URL target yang lebih spesifik.\n` +
-    `4. Gunakan bahasa Indonesia yang ramah, sopan, dan lugas.`;
+    `5. Gunakan bahasa Indonesia yang ramah, sopan, dan lugas.`;
 
   try {
     const aiAnswer = await askGemini(env, {
@@ -2638,7 +3050,15 @@ async function askAiAboutAllWebsites(env, sites, queryText, askerName = "Admin")
       }
     }
 
-    if (site.cached_content) {
+    let liveSection = "";
+    try {
+      const liveRes = await performRealtimeLiveFetch(site, queryText, env);
+      if (liveRes) {
+        liveSection = `\n${liveRes}\n`;
+      }
+    } catch {}
+
+    if (site.cached_content || liveSection) {
       siteContents.push(
         `=================================================================\n` +
         `🌐 NAMA WEBSITE: ${site.name}\n` +
@@ -2646,7 +3066,8 @@ async function askAiAboutAllWebsites(env, sites, queryText, askerName = "Admin")
         `📝 DESKRIPSI: ${site.description || "-"}\n` +
         `🕒 WAKTU SINKRONISASI: ${site.cached_at || "-"}\n` +
         `-----------------------------------------------------------------\n` +
-        `${site.cached_content}\n` +
+        (liveSection ? `${liveSection}\n-----------------------------------------------------------------\n` : "") +
+        `${site.cached_content || ""}\n` +
         `=================================================================`
       );
     }
@@ -3051,6 +3472,25 @@ async function handleWhatsAppMessage(env, payload, origin) {
           } else {
             matchedManagedSite = allManagedSites.find(s => s.name.toLowerCase() === targetWebName.toLowerCase() || s.id === targetWebName);
             webQueryPrompt = (webTagMatch[2] || "").trim() || text;
+          }
+        }
+      } else if (!matchedManagedSite && !isAskAllWebsites && !webReqMatch && !matchedKeyword) {
+        const promptLower = text.toLowerCase();
+        for (const s of allManagedSites) {
+          if (s.name && promptLower.includes(s.name.toLowerCase())) {
+            matchedManagedSite = s;
+            webQueryPrompt = text;
+            break;
+          }
+        }
+        const domainKeywordRegex = /\b(?:guru|staff|staf|siswa|murid|santri|tagihan|piket|absen|kehadiran|ketidakhadiran|mapel|mata\s+pelajaran|rombel|wali\s+kelas|nip|nis|nisn|spp|sps|biaya\s+sekolah|tahun\s+ajaran|jadwal\s+piket)\b/i;
+        if (!matchedManagedSite && domainKeywordRegex.test(promptLower)) {
+          if (allManagedSites.length === 1) {
+            matchedManagedSite = allManagedSites[0];
+            webQueryPrompt = text;
+          } else if (allManagedSites.length > 1) {
+            isAskAllWebsites = true;
+            webQueryPrompt = text;
           }
         }
       }
@@ -8770,6 +9210,56 @@ async function handleMessage(env, message) {
     if (incoming.media && incoming.media.bytes.byteLength > maxBytes) {
       await sendText(env, chatId, `Ukuran file melebihi batas ${env.MAX_FILE_MB || 15} MB.`);
       return;
+    }
+
+    // Deteksi pertanyaan website secara alami (tanpa harus mengetik /tanyaweb)
+    if (incoming.prompt && !incoming.media && !text.startsWith("/")) {
+      const allManagedSites = await getAllManagedWebsites(env);
+      if (allManagedSites && allManagedSites.length > 0) {
+        const promptLower = incoming.prompt.toLowerCase();
+        let matchedSiteForPrompt = null;
+        for (const s of allManagedSites) {
+          if (s.name && promptLower.includes(s.name.toLowerCase())) {
+            matchedSiteForPrompt = s;
+            break;
+          }
+        }
+        const domainKeywordRegex = /\b(?:guru|staff|staf|siswa|murid|santri|tagihan|piket|absen|kehadiran|ketidakhadiran|mapel|mata\s+pelajaran|rombel|wali\s+kelas|nip|nis|nisn|spp|sps|biaya\s+sekolah|tahun\s+ajaran|jadwal\s+piket)\b/i;
+        if (!matchedSiteForPrompt && domainKeywordRegex.test(promptLower)) {
+          if (allManagedSites.length === 1) {
+            matchedSiteForPrompt = allManagedSites[0];
+          }
+        }
+
+        if (matchedSiteForPrompt) {
+          const isAllowed = admin || isUserAllowedForWebsite(matchedSiteForPrompt, userId, null);
+          if (isAllowed) {
+            await telegram(env, "sendChatAction", { chat_id: chatId, action: "typing" });
+            const askerName = message.from?.first_name || "Pengguna";
+            const aiAnswer = await askAiAboutWebsite(env, matchedSiteForPrompt, incoming.prompt, askerName);
+
+            await incrementUsage(env, userId, userTz);
+            await saveMessage(env, userId, "user", incoming.prompt);
+            await saveMessage(env, userId, "model", aiAnswer);
+
+            await sendText(env, chatId,
+              `🌐 *Data Website: ${matchedSiteForPrompt.name} (Live Sync)*\n` +
+              `❓ *Pertanyaan:* "${incoming.prompt}"\n\n` +
+              `🤖 *Jawaban AI Gemini:*\n\n` +
+              `${aiAnswer}`,
+              {
+                parse_mode: "Markdown",
+                reply_markup: {
+                  inline_keyboard: [
+                    [{ text: "💬 Tanya Lagi", callback_data: `mweb_ask_${matchedSiteForPrompt.id}` }]
+                  ]
+                }
+              }
+            );
+            return;
+          }
+        }
+      }
     }
 
     await telegram(env, "sendChatAction", { chat_id: chatId, action: "typing" });
