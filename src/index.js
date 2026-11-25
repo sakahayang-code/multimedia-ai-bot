@@ -2376,11 +2376,7 @@ async function scrapeManagedWebsite(site, env = null) {
               if (apiUrl.includes("laporan-ketidakhadiran-guru") || apiUrl.includes("laporan-absensi-guru") || apiUrl.includes("laporan-ketidakhadiran-siswa") || apiUrl.includes("laporan-absensi-siswa")) {
                 const u = new URL(apiUrl);
                 if (!u.search) {
-                  const now = new Date();
-                  const to = now.toISOString().slice(0, 10);
-                  const fromDate = new Date(now.getTime() - 14 * 86400000);
-                  const from = fromDate.toISOString().slice(0, 10);
-                  u.search = `?date_from=${from}&date_to=${to}&status_absensi=&kelas=&mapel=&tahun=`;
+                  u.search = "?date_from=&date_to=&status_absensi=&kelas=&mapel=&tahun=";
                 }
                 callUrl = u.href;
               }
