@@ -3203,13 +3203,14 @@ async function sendManagedWebsiteDetail(env, chatId, siteId) {
   const allowedList = typeof site.allowed_users === "string" ? JSON.parse(site.allowed_users || "[]") : (site.allowed_users || []);
   const contentLength = site.cached_content ? site.cached_content.length : 0;
   const isLoginDetected = site.cached_content && site.cached_content.includes("Sesi Login Belum Terbuka");
+  const isSchoolApp = /(?:sekolah|absen|smaamanah|santri|madrasah|pesantren|murid|siswa)/i.test(site.name + " " + site.url);
 
   let statusBadge = "🟡 Belum Disinkronkan";
   if (isSynced) {
     if (isLoginDetected) {
       statusBadge = "⚠️ *Terbaca (Halaman Login Terdeteksi)*";
     } else {
-      statusBadge = `🟢 *Tersinkronisasi* (\`${contentLength}\` karakter)`;
+      statusBadge = `🟢 *Tersinkronisasi* (\`${contentLength.toLocaleString("id-ID")}\` karakter)`;
     }
   }
 
@@ -3219,41 +3220,55 @@ async function sendManagedWebsiteDetail(env, chatId, siteId) {
     (site.login_url ? `• *URL Login:* \`${site.login_url}\`\n` : "") +
     `• *Tipe Autentikasi:* \`${site.auth_type}\`\n` +
     (site.username ? `• *Username/Email:* \`${site.username.slice(0, 3)}***\`\n` : "") +
-    (site.auth_cookie ? `• *Cookie Sesi:* \`Tersimpan\`\n` : "") +
+    `• *Status Sesi (Cookie):* ${site.auth_cookie ? "🟢 \`Aktif & Tersimpan Otomatis\`" : "⚪ \`Kosong (Otomatis Saat Diminta)\`"}\n` +
     (site.description ? `• *Deskripsi:* ${site.description}\n` : "") +
-    `\n📊 *Status Data & AI:*\n` +
-    `• Status Konten: ${statusBadge}\n` +
+    `\n📊 *Status Data & AI Engine:*\n` +
+    `• Status Data: ${statusBadge}\n` +
+    `• Real-Time Live Fetch: ⚡ *Aktif (On-Demand)*\n` +
     `• Terakhir Sinkronisasi: ${site.cached_at ? site.cached_at : "_Belum pernah_"}\n` +
     `• Pengguna Berizin: ${allowedList.length > 0 ? allowedList.map(u => `\`${u}\``).join(", ") : "_Hanya Admin_"}\n\n`;
 
   if (isLoginDetected) {
     text +=
-      "⚠️ *Perhatian:* Halaman yang terbaca saat ini masih berupa Halaman Login (akun belum berhasil masuk atau memerlukan cookie sesi).\n" +
-      "👉 Gunakan tombol **🍪 Atur Cookie / Sesi** di bawah untuk memasukkan cookie login dari browser, atau tombol **🔗 Ubah URL Target** untuk mengarahkan ke halaman laporan/data yang tepat.\n\n";
+      "⚠️ *Perhatian:* Halaman awal mengarah ke formulir login. Bot secara otomatis melakukan live login di latar belakang saat Anda bertanya.\n\n";
   } else {
-    text += "💡 *Tips:* Gunakan tombol **💬 Tanya Data Website (AI)** untuk meminta rangkuman, mencari data kehadiran, atau mengajukan pertanyaan apapun berbasis data website ini!\n\n";
+    text += "💡 *Pintasan Cepat:* Gunakan tombol topik di bawah untuk mengambil live data instan, atau ketik pertanyaan langsung di obrolan.\n\n";
   }
 
   const buttons = [
     [
-      { text: "🔄 Sinkronisasi Ulang Data", callback_data: `mweb_sync_${site.id}` },
+      { text: "🔄 Sinkronkan Data", callback_data: `mweb_sync_${site.id}` },
       { text: "👁️ Lihat Data Terbaca", callback_data: `mweb_preview_${site.id}` }
     ],
     [
-      { text: "💬 Tanya Data Website (AI)", callback_data: `mweb_ask_${site.id}` }
-    ],
-    [
-      { text: "🍪 Atur Cookie / Sesi", callback_data: `mweb_setauth_${site.id}` },
-      { text: "🔗 Ubah URL Target", callback_data: `mweb_seturl_${site.id}` }
-    ],
-    [
-      { text: "🔐 Kelola Izin Pengguna", callback_data: `mweb_users_${site.id}` }
-    ],
-    [
-      { text: "🗑️ Hapus Website", callback_data: `mweb_del_${site.id}` },
-      { text: "🔙 Kembali ke Daftar", callback_data: "menu_managed_web" }
+      { text: "💬 Tanya AI (Bebas)", callback_data: `mweb_ask_${site.id}` },
+      { text: "⚡ Uji Live Fetch", callback_data: `mweb_testlive_${site.id}` }
     ]
   ];
+
+  if (isSchoolApp) {
+    buttons.push([
+      { text: "👨‍🏫 Guru & Staff", callback_data: `mweb_quick_${site.id}_guru` },
+      { text: "👨‍🎓 Data Siswa", callback_data: `mweb_quick_${site.id}_siswa` }
+    ]);
+    buttons.push([
+      { text: "💰 Rekap Tagihan", callback_data: `mweb_quick_${site.id}_tagihan` },
+      { text: "📅 Guru Piket", callback_data: `mweb_quick_${site.id}_piket` }
+    ]);
+  }
+
+  buttons.push([
+    { text: "✏️ Edit Akun / Sandi", callback_data: `mweb_edit_${site.id}` },
+    { text: "🔗 Ubah URL Target", callback_data: `mweb_seturl_${site.id}` }
+  ]);
+  buttons.push([
+    { text: "🍪 Atur Cookie Manual", callback_data: `mweb_setauth_${site.id}` },
+    { text: `🔐 Izin (${allowedList.length} Pengguna)`, callback_data: `mweb_users_${site.id}` }
+  ]);
+  buttons.push([
+    { text: "🗑️ Hapus Website", callback_data: `mweb_del_${site.id}` },
+    { text: "🔙 Kembali ke Daftar", callback_data: "menu_managed_web" }
+  ]);
 
   await sendText(env, chatId, text, {
     parse_mode: "Markdown",
@@ -6429,6 +6444,126 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // Uji Cepat Live Fetch Real-Time
+  if (data.startsWith("mweb_testlive_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "⚠️ Khusus administrator!", true);
+      return;
+    }
+    const siteId = data.replace("mweb_testlive_", "");
+    const site = await getManagedWebsiteById(env, siteId);
+    if (!site) return;
+
+    await answerCallback(env, query.id, "Sedang menguji Live Fetch...", false);
+    await sendText(env, chatId, `⚡ *Menguji Live Fetch Real-Time:* \`${site.name}\`...\nBot sedang mengambil data langsung dari API dan database website saat ini.`);
+
+    const liveRes = await performRealtimeLiveFetch(site, "siswa guru tagihan piket kelas mapel", env);
+    if (liveRes) {
+      await sendText(env, chatId,
+        `✅ *Uji Live Fetch Berhasil!*\n\n` +
+        `Data live langsung diambil dari database server website:\n\n` +
+        `${liveRes.slice(0, 3000)}\n\n` +
+        `_... Sistem Live Fetch bekerja optimal dan siap menjawab pertanyaan Anda secara langsung._`,
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "💬 Tanya AI Sekarang", callback_data: `mweb_ask_${site.id}` }],
+              [{ text: "🔙 Kembali ke Detail", callback_data: `mweb_view_${site.id}` }]
+            ]
+          }
+        }
+      );
+    } else {
+      await sendText(env, chatId,
+        `⚠️ *Uji Live Fetch:* Belum ada endpoint API yang cocok langsung dengan kata kunci uji coba, atau website merespons konten statis. AI tetap dapat membaca konten dari sinkronisasi utama.`,
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "🔙 Kembali ke Detail", callback_data: `mweb_view_${site.id}` }]
+            ]
+          }
+        }
+      );
+    }
+    return;
+  }
+
+  // Pintasan Pertanyaan Cepat (Quick Query)
+  if (data.startsWith("mweb_quick_")) {
+    const parts = data.replace("mweb_quick_", "").split("_");
+    const siteId = parts[0];
+    const topic = parts[1];
+    const site = await getManagedWebsiteById(env, siteId);
+    if (!site) return;
+
+    const isAllowed = admin || isUserAllowedForWebsite(site, userId, null);
+    if (!isAllowed) {
+      await answerCallback(env, query.id, "⛔ Akses Ditolak!", true);
+      return;
+    }
+
+    let promptQuery = "";
+    if (topic === "guru") promptQuery = "Tampilkan ringkasan lengkap data guru, staff, dan jabatan struktural yang terdaftar";
+    else if (topic === "siswa") promptQuery = "Tampilkan ringkasan data siswa, jumlah per kelas, dan status keaktifan murid";
+    else if (topic === "tagihan") promptQuery = "Tampilkan ringkasan tagihan pembayaran siswa, nominal, dan status pembayaran";
+    else if (topic === "piket") promptQuery = "Siapa saja guru yang bertugas piket hari ini dan apa saja rincian tugasnya?";
+    else promptQuery = "Rangkum data penting terbaru dari website ini";
+
+    await answerCallback(env, query.id, `Memproses ${topic}...`);
+    await sendText(env, chatId, `⏳ *Mengambil live data & menganalisis dengan AI Gemini...*\nTopik: *${promptQuery}*`, { parse_mode: "Markdown" });
+
+    const askerName = query.from?.first_name || "Admin";
+    const aiAnswer = await askAiAboutWebsite(env, site, promptQuery, askerName);
+
+    await sendText(env, chatId,
+      `🌐 *Data Website: ${site.name} (Live Sync)*\n` +
+      `📌 *Topik:* "${promptQuery}"\n\n` +
+      `🤖 *Jawaban AI Gemini:*\n\n` +
+      `${aiAnswer}`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "💬 Tanya Pertanyaan Lain", callback_data: `mweb_ask_${site.id}` }],
+            [{ text: "🔙 Kembali ke Detail Web", callback_data: `mweb_view_${site.id}` }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  // Edit Akun / Sandi Login Website
+  if (data.startsWith("mweb_edit_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "⚠️ Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const siteId = data.replace("mweb_edit_", "");
+    const site = await getManagedWebsiteById(env, siteId);
+    if (!site) return;
+
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(`admin_state_${userId}`, `awaiting_mweb_edit_${siteId}`).run();
+
+    await sendText(env, chatId,
+      `✏️ *Edit Akun & Kredensial Website: ${site.name}*\n\n` +
+      `Username saat ini: \`${site.username || "-"}\`\n` +
+      `Login URL saat ini: \`${site.login_url || "-"}\`\n\n` +
+      `Kirimkan data akun baru dengan format:\n` +
+      `\`<Username/Email> | <Password>\`\n\n` +
+      `Atau jika ingin mengubah URL Login sekaligus:\n` +
+      `\`<URL Login> | <Username/Email> | <Password>\`\n\n` +
+      `_Contoh:_\n` +
+      `\`adminweb@gmail.com | SandiBaru123\`\n\n` +
+      `Ketik /cancel untuk membatalkan.`
+    );
+    return;
+  }
+
   // Kelola Izin Pengguna
   if (data.startsWith("mweb_users_")) {
     if (!admin) {
@@ -6443,20 +6578,119 @@ async function handleCallbackQuery(env, query) {
     const rawUsers = typeof site.allowed_users === "string" ? JSON.parse(site.allowed_users || "[]") : (site.allowed_users || []);
     let userListText = rawUsers.length === 0 ? "⚠️ _Belum ada pengguna tambahan (hanya Admin yang bisa mengakses)_" : rawUsers.map((u, i) => `${i + 1}. \`${u}\``).join("\n");
 
+    const userButtons = [];
+    for (const u of rawUsers) {
+      const label = u.startsWith("62") ? `📱 +${u}` : `🆔 ${u}`;
+      userButtons.push([{ text: `❌ Hapus: ${label}`, callback_data: `mweb_rmu_${site.id}_${encodeURIComponent(u)}` }]);
+    }
+    userButtons.push([
+      { text: "➕ Tambah ID / Nomor", callback_data: `mweb_adduser_${site.id}` },
+      { text: "👤 Tambahkan Akun Saya", callback_data: `mweb_addself_${site.id}` }
+    ]);
+    if (rawUsers.length > 0) {
+      userButtons.push([{ text: "🗑️ Reset Semua Izin", callback_data: `mweb_resetusers_${site.id}` }]);
+    }
+    userButtons.push([{ text: "🔙 Kembali ke Detail Web", callback_data: `mweb_view_${site.id}` }]);
+
     await sendText(env, chatId,
       `🔐 *Kelola Izin Pengguna: ${site.name}*\n\n` +
       `Pengguna yang terdaftar di sini dapat meminta dan menanyakan data dari website ini melalui Telegram atau WhatsApp.\n\n` +
       `📋 *Daftar Pengguna Berizin Saat Ini:*\n${userListText}\n\n` +
-      `Pilih tindakan di bawah:`,
+      `_Klik tombol silang merah di bawah untuk mencabut izin pengguna tertentu, atau tombol tambah untuk memasukkan akun baru._`,
       {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "➕ Tambah ID / Nomor Pengguna", callback_data: `mweb_adduser_${site.id}` }],
-            ...(rawUsers.length > 0 ? [[{ text: "🗑️ Hapus Semua Izin (Reset)", callback_data: `mweb_resetusers_${site.id}` }]] : []),
-            [{ text: "🔙 Kembali ke Detail Web", callback_data: `mweb_view_${site.id}` }]
-          ]
-        }
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: userButtons }
       }
+    );
+    return;
+  }
+
+  // Tambahkan Diri Sendiri ke Izin Pengguna
+  if (data.startsWith("mweb_addself_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "⚠️ Khusus administrator!", true);
+      return;
+    }
+    const siteId = data.replace("mweb_addself_", "");
+    const site = await getManagedWebsiteById(env, siteId);
+    if (!site) return;
+
+    const currentUsers = typeof site.allowed_users === "string" ? JSON.parse(site.allowed_users || "[]") : (site.allowed_users || []);
+    const myIdStr = String(userId);
+    if (!currentUsers.includes(myIdStr)) {
+      currentUsers.push(myIdStr);
+      await env.DB.prepare("UPDATE managed_websites SET allowed_users=?, updated_at=datetime('now') WHERE id=?")
+        .bind(JSON.stringify(currentUsers), siteId).run();
+      await answerCallback(env, query.id, "ID Telegram Anda berhasil didaftarkan!", true);
+    } else {
+      await answerCallback(env, query.id, "ID Anda sudah terdaftar!", true);
+    }
+    const refreshedSite = await getManagedWebsiteById(env, siteId);
+    const rawUsers = typeof refreshedSite.allowed_users === "string" ? JSON.parse(refreshedSite.allowed_users || "[]") : (refreshedSite.allowed_users || []);
+    let userListText = rawUsers.length === 0 ? "⚠️ _Belum ada pengguna tambahan (hanya Admin yang bisa mengakses)_" : rawUsers.map((u, i) => `${i + 1}. \`${u}\``).join("\n");
+    const userButtons = [];
+    for (const u of rawUsers) {
+      const label = u.startsWith("62") ? `📱 +${u}` : `🆔 ${u}`;
+      userButtons.push([{ text: `❌ Hapus: ${label}`, callback_data: `mweb_rmu_${refreshedSite.id}_${encodeURIComponent(u)}` }]);
+    }
+    userButtons.push([
+      { text: "➕ Tambah ID / Nomor", callback_data: `mweb_adduser_${refreshedSite.id}` },
+      { text: "👤 Tambahkan Akun Saya", callback_data: `mweb_addself_${refreshedSite.id}` }
+    ]);
+    if (rawUsers.length > 0) userButtons.push([{ text: "🗑️ Reset Semua Izin", callback_data: `mweb_resetusers_${refreshedSite.id}` }]);
+    userButtons.push([{ text: "🔙 Kembali ke Detail Web", callback_data: `mweb_view_${refreshedSite.id}` }]);
+
+    await sendText(env, chatId,
+      `🔐 *Kelola Izin Pengguna: ${refreshedSite.name}*\n\n` +
+      `📋 *Daftar Pengguna Berizin Saat Ini:*\n${userListText}\n\n` +
+      `_Klik tombol silang merah di bawah untuk mencabut izin pengguna tertentu, atau tombol tambah untuk memasukkan akun baru._`,
+      { parse_mode: "Markdown", reply_markup: { inline_keyboard: userButtons } }
+    );
+    return;
+  }
+
+  // Hapus Satu Pengguna dari Izin
+  if (data.startsWith("mweb_rmu_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "⚠️ Khusus administrator!", true);
+      return;
+    }
+    const rest = data.replace("mweb_rmu_", "");
+    const firstUnderscore = rest.indexOf("_");
+    const siteId = rest.slice(0, firstUnderscore);
+    const targetUser = decodeURIComponent(rest.slice(firstUnderscore + 1));
+
+    const site = await getManagedWebsiteById(env, siteId);
+    if (!site) return;
+
+    let currentUsers = typeof site.allowed_users === "string" ? JSON.parse(site.allowed_users || "[]") : (site.allowed_users || []);
+    currentUsers = currentUsers.filter(u => u !== targetUser);
+
+    await env.DB.prepare("UPDATE managed_websites SET allowed_users=?, updated_at=datetime('now') WHERE id=?")
+      .bind(JSON.stringify(currentUsers), siteId).run();
+
+    await answerCallback(env, query.id, `Izin ${targetUser} berhasil dihapus!`, true);
+
+    const refreshedSite = await getManagedWebsiteById(env, siteId);
+    const rawUsers = typeof refreshedSite.allowed_users === "string" ? JSON.parse(refreshedSite.allowed_users || "[]") : (refreshedSite.allowed_users || []);
+    let userListText = rawUsers.length === 0 ? "⚠️ _Belum ada pengguna tambahan (hanya Admin yang bisa mengakses)_" : rawUsers.map((u, i) => `${i + 1}. \`${u}\``).join("\n");
+    const userButtons = [];
+    for (const u of rawUsers) {
+      const label = u.startsWith("62") ? `📱 +${u}` : `🆔 ${u}`;
+      userButtons.push([{ text: `❌ Hapus: ${label}`, callback_data: `mweb_rmu_${refreshedSite.id}_${encodeURIComponent(u)}` }]);
+    }
+    userButtons.push([
+      { text: "➕ Tambah ID / Nomor", callback_data: `mweb_adduser_${refreshedSite.id}` },
+      { text: "👤 Tambahkan Akun Saya", callback_data: `mweb_addself_${refreshedSite.id}` }
+    ]);
+    if (rawUsers.length > 0) userButtons.push([{ text: "🗑️ Reset Semua Izin", callback_data: `mweb_resetusers_${refreshedSite.id}` }]);
+    userButtons.push([{ text: "🔙 Kembali ke Detail Web", callback_data: `mweb_view_${refreshedSite.id}` }]);
+
+    await sendText(env, chatId,
+      `🔐 *Kelola Izin Pengguna: ${refreshedSite.name}*\n\n` +
+      `📋 *Daftar Pengguna Berizin Saat Ini:*\n${userListText}\n\n` +
+      `_Klik tombol silang merah di bawah untuk mencabut izin pengguna tertentu, atau tombol tambah untuk memasukkan akun baru._`,
+      { parse_mode: "Markdown", reply_markup: { inline_keyboard: userButtons } }
     );
     return;
   }
@@ -7493,6 +7727,57 @@ async function handleMessage(env, message) {
           );
         } else {
           await sendText(env, chatId, `⚠️ Catatan: ${scrapeRes.error}`);
+        }
+
+        await sendManagedWebsiteDetail(env, chatId, siteId);
+        return;
+      }
+    }
+
+    if (adminState && adminState.startsWith("awaiting_mweb_edit_")) {
+      if (text.startsWith("/")) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      } else {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        const siteId = adminState.replace("awaiting_mweb_edit_", "");
+        const site = await getManagedWebsiteById(env, siteId);
+        if (!site) {
+          await sendText(env, chatId, "❌ Website tidak ditemukan.");
+          return;
+        }
+
+        const parts = text.split("|").map(p => p.trim());
+        let newLoginUrl = site.login_url;
+        let newUsername = site.username;
+        let newPassword = site.password;
+
+        if (parts.length >= 3) {
+          newLoginUrl = parts[0];
+          newUsername = parts[1];
+          newPassword = parts.slice(2).join("|").trim();
+        } else if (parts.length === 2) {
+          newUsername = parts[0];
+          newPassword = parts[1];
+        } else {
+          await sendText(env, chatId, "❌ Format tidak sesuai. Kirim: `<username> | <password>` atau `<url_login> | <username> | <password>`");
+          await sendManagedWebsiteDetail(env, chatId, siteId);
+          return;
+        }
+
+        await env.DB.prepare(`
+          UPDATE managed_websites 
+          SET login_url=?, username=?, password=?, auth_type='form', updated_at=datetime('now')
+          WHERE id=?
+        `).bind(newLoginUrl, newUsername, newPassword, siteId).run();
+
+        await sendText(env, chatId, `✅ *Kredensial Akun Diperbarui!*\n\nSedang menguji koneksi & login ke \`${site.url}\`...`, { parse_mode: "Markdown" });
+
+        const updatedSite = await getManagedWebsiteById(env, siteId);
+        const testCookie = await ensureAuthenticatedSessionCookie(updatedSite, env, true);
+        if (testCookie) {
+          await sendText(env, chatId, `🎉 *Login Berhasil!*\nSesi cookies baru telah otomatis didapatkan dan disimpan.`);
+        } else {
+          await sendText(env, chatId, `⚠️ *Peringatan:* Bot belum berhasil mendapatkan cookies dari kredensial baru. Periksa kembali username/password.`);
         }
 
         await sendManagedWebsiteDetail(env, chatId, siteId);
@@ -9482,6 +9767,95 @@ small{color:#94a3b8}
     </div>
   </div>
 
+  <!-- PANEL: KELOLA AKSES WEBSITE AI -->
+  <div class="panel" style="border:1px solid #1e40af">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
+      <div>
+        <h3 style="margin:0 0 4px;color:#60a5fa">🌐 Kelola Akses Website AI (Web Intelligence)</h3>
+        <p class="muted" style="margin:0;font-size:13px">Daftarkan akun login website apapun. Bot dapat membaca seluruh data otomatis dan menjawab pertanyaan ditenagai Google Gemini AI.</p>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button onclick="syncAllManagedWebsites()" style="width:auto;margin:0;background:#0284c7;font-size:12px;padding:6px 12px">🔄 Sinkronkan Semua</button>
+        <div id="mwebStatsBadge" class="badge badge-blue">Memuat...</div>
+      </div>
+    </div>
+
+    <!-- FORM TAMBAH / EDIT WEBSITE AI -->
+    <div style="background:#0f172a;border:1px solid #263451;padding:16px;border-radius:12px;margin-bottom:18px">
+      <h4 id="mwebFormTitle" style="margin:0 0 10px;font-size:14px;color:#38bdf8">➕ Tambah Akses Website AI Baru</h4>
+      <div class="grid-2" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px">
+        <div>
+          <label style="display:block;margin-bottom:4px;font-size:12px;color:#94a3b8">Nama / Label Website *</label>
+          <input id="mwebName" placeholder="Contoh: APLIKASI ABSEN / Dashboard ABM" />
+        </div>
+        <div>
+          <label style="display:block;margin-bottom:4px;font-size:12px;color:#94a3b8">URL Target (Dashboard / Halaman Data) *</label>
+          <input id="mwebUrl" placeholder="https://www.smaamanah.xyz/dashboard" />
+        </div>
+        <div>
+          <label style="display:block;margin-bottom:4px;font-size:12px;color:#94a3b8">URL Login (Jika Membutuhkan Login)</label>
+          <input id="mwebLoginUrl" placeholder="https://www.smaamanah.xyz/login" />
+        </div>
+        <div>
+          <label style="display:block;margin-bottom:4px;font-size:12px;color:#94a3b8">Username / Email / NIP Login</label>
+          <input id="mwebUsername" placeholder="operator@sekolah.sch.id" />
+        </div>
+        <div>
+          <label style="display:block;margin-bottom:4px;font-size:12px;color:#94a3b8">Password / Sandi Akun</label>
+          <input id="mwebPassword" type="password" placeholder="Sandi akun website..." />
+        </div>
+        <div>
+          <label style="display:block;margin-bottom:4px;font-size:12px;color:#94a3b8">Deskripsi / Catatan Tambahan</label>
+          <input id="mwebDescription" placeholder="Data siswa, guru, tagihan, dan piket" />
+        </div>
+      </div>
+      <input type="hidden" id="mwebEditId" value="" />
+      <div style="display:flex;gap:10px;align-items:center">
+        <button id="btnSaveMweb" onclick="saveManagedWebsiteFromForm()" style="background:#059669;font-weight:600;flex:1">💾 Simpan Akses Website</button>
+        <button id="btnCancelEditMweb" onclick="cancelEditManagedWebsite()" style="background:#475569;display:none;width:auto;margin-top:8px">Batal Edit</button>
+      </div>
+      <p id="mwebFormMsg" class="muted" style="margin-top:8px;font-size:13px"></p>
+    </div>
+
+    <!-- PENGUJIAN TANYA AI LANGSUNG DARI DASHBOARD -->
+    <div style="background:#0f172a;border:1px solid #1e3a8a;padding:16px;border-radius:12px;margin-bottom:18px">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+        <h4 style="margin:0;font-size:14px;color:#60a5fa">💬 Uji Tanya Data Website AI (Langsung dari Dashboard)</h4>
+        <small class="muted">Ditenagai Real-Time Live Fetch &amp; Gemini AI</small>
+      </div>
+      <div style="display:flex;gap:10px;margin-bottom:8px;flex-wrap:wrap">
+        <select id="mwebQuerySiteSelect" style="min-width:200px;background:#151e33;color:white;border:1px solid #334155;border-radius:10px;padding:10px">
+          <option value="">Pilih Website...</option>
+        </select>
+        <input id="mwebQueryInput" placeholder="Ketik pertanyaan (contoh: Siapa saja guru piket hari ini? / Rekap tagihan siswa)..." style="flex:1;min-width:260px" onkeydown="if(event.key==='Enter') testAskManagedWebsite()" />
+        <button id="btnAskMweb" onclick="testAskManagedWebsite()" style="width:auto;background:#2563eb;padding:0 20px;margin-top:0">Tanya AI</button>
+      </div>
+      <div id="mwebAnswerBox" style="display:none;margin-top:12px;background:#151e33;border:1px solid #263451;padding:14px;border-radius:10px;white-space:pre-wrap;font-size:13px;line-height:1.6;max-height:400px;overflow-y:auto"></div>
+    </div>
+
+    <!-- TABEL WEBSITE TERKELOLA -->
+    <div style="margin-top:10px">
+      <label style="display:block;margin-bottom:8px;font-size:13px;font-weight:600;color:#cbd5e1">Daftar Website Terkelola &amp; Status Sesi:</label>
+      <div class="tablewrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:36px">No</th>
+              <th>Nama Website</th>
+              <th>URL &amp; Akun</th>
+              <th>Status Data &amp; Live Fetch</th>
+              <th>Pengguna Berizin</th>
+              <th style="text-align:center;width:220px">Aksi</th>
+            </tr>
+          </thead>
+          <tbody id="mwebTableBody">
+            <tr><td colspan="6" class="muted" style="text-align:center;padding:16px">Memuat data website...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
   <div class="panel">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
       <div>
@@ -9733,6 +10107,7 @@ function showDashboard(stats) {
   }
   loadUsers();
   loadWebsites();
+  loadManagedWebsites();
   loadQuota();
   loadKey();
   loadPassword();
@@ -10011,6 +10386,297 @@ async function saveWebsites() {
     msg.textContent = "Daftar website berhasil disimpan!";
   } catch(e) {
     msg.textContent = e.message;
+  }
+}
+
+let currentManagedWebsites = [];
+
+async function loadManagedWebsites() {
+  try {
+    const res = await api("/admin/api/managed-websites");
+    currentManagedWebsites = res.sites || [];
+    const badge = document.getElementById("mwebStatsBadge");
+    if (badge) badge.textContent = currentManagedWebsites.length + " Website Terdaftar";
+
+    const select = document.getElementById("mwebQuerySiteSelect");
+    if (select) {
+      const currentSelected = select.value;
+      select.innerHTML = '<option value="">-- Pilih Website --</option>' +
+        (currentManagedWebsites.length > 1 ? '<option value="all">🌐 Semua Website Sekaligus</option>' : '') +
+        currentManagedWebsites.map(s => '<option value="' + esc(s.id) + '">' + esc(s.name) + '</option>').join("");
+      if (currentSelected) select.value = currentSelected;
+    }
+
+    renderManagedWebsites(currentManagedWebsites);
+  } catch(e) {
+    console.error("loadManagedWebsites error:", e);
+  }
+}
+
+function renderManagedWebsites(list) {
+  const tbody = document.getElementById("mwebTableBody");
+  if (!tbody) return;
+  if (!list || list.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="6" class="muted" style="text-align:center;padding:16px">Belum ada website yang didaftarkan. Gunakan formulir di atas untuk mendaftarkan website baru.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = list.map((s, i) => {
+    const hasAuth = Boolean(s.username || s.password || s.auth_cookie);
+    const isSynced = Boolean(s.cached_content);
+    const isLoginDetected = s.cached_content && s.cached_content.includes("Sesi Login Belum Terbuka");
+    const allowed = typeof s.allowed_users === "string" ? JSON.parse(s.allowed_users || "[]") : (s.allowed_users || []);
+
+    let statusHtml = '<span class="badge" style="background:#451a03;color:#fbbf24">🟡 Belum Disinkronkan</span>';
+    if (isSynced) {
+      if (isLoginDetected) {
+        statusHtml = '<span class="badge" style="background:#7f1d1d;color:#fca5a5">⚠️ Form Login Terdeteksi</span>';
+      } else {
+        statusHtml = '<span class="badge" style="background:#064e3b;color:#a7f3d0">🟢 Tersinkronisasi (' + (s.cached_content.length).toLocaleString("id-ID") + ' kar)</span><br><span style="font-size:11px;color:#38bdf8">⚡ Live Fetch Siap</span>';
+      }
+    }
+
+    let authInfo = '<span class="muted" style="font-size:11px">Tanpa Login</span>';
+    if (hasAuth) {
+      authInfo = '<div><strong style="color:#60a5fa">👤 ' + esc(s.username || 'Tersimpan') + '</strong></div>' +
+        '<div style="font-size:11px;color:#94a3b8">' + (s.auth_cookie ? '🟢 Cookie Aktif' : '⚪ Auto Login') + '</div>';
+    }
+
+    let usersInfo = '<span class="muted" style="font-size:12px">Hanya Admin</span>';
+    if (allowed.length > 0) {
+      usersInfo = '<strong style="color:#a7f3d0">' + allowed.length + ' Akun</strong><br><span style="font-size:11px;color:#94a3b8">' + esc(allowed.slice(0, 2).join(", ")) + (allowed.length > 2 ? '...' : '') + '</span>';
+    }
+
+    return '<tr>' +
+      '<td>' + (i + 1) + '</td>' +
+      '<td><strong style="color:#f1f5f9;font-size:14px">' + esc(s.name) + '</strong>' + (s.description ? '<div class="muted" style="font-size:11px">' + esc(s.description) + '</div>' : '') + '</td>' +
+      '<td>' +
+        '<a href="' + esc(s.url) + '" target="_blank" style="color:#60a5fa;text-decoration:none;font-size:12px;word-break:break-all">🔗 ' + esc(s.url) + '</a>' +
+        authInfo +
+      '</td>' +
+      '<td>' + statusHtml + '</td>' +
+      '<td>' + usersInfo + '</td>' +
+      '<td style="text-align:center;white-space:nowrap">' +
+        '<button onclick="syncManagedWebsite(\'' + esc(s.id) + '\', \'' + esc(s.name) + '\')" style="background:#0284c7;width:auto;margin:2px;padding:4px 8px;font-size:11px;border-radius:6px" title="Sinkronkan Data">🔄 Sync</button>' +
+        '<button onclick="prepareAskManagedWebsite(\'' + esc(s.id) + '\')" style="background:#2563eb;width:auto;margin:2px;padding:4px 8px;font-size:11px;border-radius:6px" title="Tanya AI">💬 Tanya</button>' +
+        '<button onclick="manageWebsiteUsersPrompt(\'' + esc(s.id) + '\', \'' + esc(s.name) + '\')" style="background:#059669;width:auto;margin:2px;padding:4px 8px;font-size:11px;border-radius:6px" title="Kelola Izin Pengguna">🔐 Izin</button>' +
+        '<button onclick="editManagedWebsite(\'' + esc(s.id) + '\')" style="background:#475569;width:auto;margin:2px;padding:4px 8px;font-size:11px;border-radius:6px" title="Edit Akun">✏️ Edit</button>' +
+        '<button onclick="deleteManagedWebsitePrompt(\'' + esc(s.id) + '\', \'' + esc(s.name) + '\')" style="background:#dc2626;width:auto;margin:2px;padding:4px 8px;font-size:11px;border-radius:6px" title="Hapus Website">🗑️ Hapus</button>' +
+      '</td>' +
+      '</tr>';
+  }).join("");
+}
+
+async function saveManagedWebsiteFromForm() {
+  const editId = document.getElementById("mwebEditId").value.trim();
+  const name = document.getElementById("mwebName").value.trim();
+  const url = document.getElementById("mwebUrl").value.trim();
+  const loginUrl = document.getElementById("mwebLoginUrl").value.trim();
+  const username = document.getElementById("mwebUsername").value.trim();
+  const password = document.getElementById("mwebPassword").value;
+  const description = document.getElementById("mwebDescription").value.trim();
+  const msg = document.getElementById("mwebFormMsg");
+  const btn = document.getElementById("btnSaveMweb");
+
+  if (!name || !url) {
+    msg.style.color = "#f87171";
+    msg.textContent = "Nama website dan URL target wajib diisi.";
+    return;
+  }
+
+  btn.disabled = true;
+  btn.textContent = "Menyimpan & Menghubungkan...";
+  msg.style.color = "#94a3b8";
+  msg.textContent = "Menghubungkan ke website dan memverifikasi akses...";
+
+  try {
+    const payload = {
+      id: editId || undefined,
+      name,
+      url,
+      login_url: loginUrl,
+      username,
+      description
+    };
+    if (password) payload.password = password;
+
+    await api("/admin/api/managed-websites/save", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+
+    msg.style.color = "#34d399";
+    msg.textContent = "✅ Website " + name + " berhasil disimpan dan disinkronkan!";
+    cancelEditManagedWebsite();
+    await loadManagedWebsites();
+  } catch (err) {
+    msg.style.color = "#f87171";
+    msg.textContent = "❌ Gagal menyimpan: " + err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "💾 Simpan Akses Website";
+  }
+}
+
+function editManagedWebsite(siteId) {
+  const site = currentManagedWebsites.find(s => s.id === siteId);
+  if (!site) return;
+  document.getElementById("mwebEditId").value = site.id;
+  document.getElementById("mwebName").value = site.name || "";
+  document.getElementById("mwebUrl").value = site.url || "";
+  document.getElementById("mwebLoginUrl").value = site.login_url || "";
+  document.getElementById("mwebUsername").value = site.username || "";
+  document.getElementById("mwebPassword").value = "";
+  document.getElementById("mwebPassword").placeholder = "Kosongkan jika sandi tidak diubah";
+  document.getElementById("mwebDescription").value = site.description || "";
+
+  document.getElementById("mwebFormTitle").textContent = "✏️ Edit Akses Website: " + site.name;
+  document.getElementById("btnCancelEditMweb").style.display = "inline-block";
+  document.getElementById("mwebName").focus();
+}
+
+function cancelEditManagedWebsite() {
+  document.getElementById("mwebEditId").value = "";
+  document.getElementById("mwebName").value = "";
+  document.getElementById("mwebUrl").value = "";
+  document.getElementById("mwebLoginUrl").value = "";
+  document.getElementById("mwebUsername").value = "";
+  document.getElementById("mwebPassword").value = "";
+  document.getElementById("mwebPassword").placeholder = "Sandi akun website...";
+  document.getElementById("mwebDescription").value = "";
+  document.getElementById("mwebFormTitle").textContent = "➕ Tambah Akses Website AI Baru";
+  document.getElementById("btnCancelEditMweb").style.display = "none";
+}
+
+async function deleteManagedWebsitePrompt(id, name) {
+  if (!confirm('Yakin ingin menghapus akses website "' + name + '"?\\nData sinkronisasi dan izin pengguna untuk website ini akan dihapus.')) return;
+  try {
+    await api("/admin/api/managed-websites/delete", {
+      method: "POST",
+      body: JSON.stringify({ id })
+    });
+    alert('Website "' + name + '" berhasil dihapus!');
+    await loadManagedWebsites();
+  } catch(e) {
+    alert("Gagal menghapus website: " + e.message);
+  }
+}
+
+async function syncManagedWebsite(id, name) {
+  if (!confirm('Mulai sinkronisasi ulang data untuk website "' + name + '"?\\nBot akan membaca seluruh sub-halaman dan internal API.')) return;
+  try {
+    const res = await api("/admin/api/managed-websites/sync", {
+      method: "POST",
+      body: JSON.stringify({ id })
+    });
+    alert('✅ Sinkronisasi Berhasil!\\n' + (res.length || 0).toLocaleString("id-ID") + ' karakter data tersimpan.');
+    await loadManagedWebsites();
+  } catch(e) {
+    alert("Gagal sinkronisasi: " + e.message);
+  }
+}
+
+async function syncAllManagedWebsites() {
+  if (!confirm("Mulai sinkronisasi seluruh website sekaligus?")) return;
+  try {
+    const res = await api("/admin/api/managed-websites/sync-all", {
+      method: "POST",
+      body: JSON.stringify({})
+    });
+    alert("🎉 Sinkronisasi selesai untuk " + res.synced + " website!");
+    await loadManagedWebsites();
+  } catch(e) {
+    alert("Gagal sinkronisasi semua: " + e.message);
+  }
+}
+
+async function manageWebsiteUsersPrompt(siteId, siteName) {
+  const site = currentManagedWebsites.find(s => s.id === siteId);
+  const users = site ? (typeof site.allowed_users === "string" ? JSON.parse(site.allowed_users || "[]") : (site.allowed_users || [])) : [];
+  const promptVal = prompt(
+    'Kelola Izin Pengguna untuk Website: "' + siteName + '"\\n\\n' +
+    'Pengguna saat ini:\\n' + (users.length > 0 ? users.join(", ") : '(Hanya Admin)') + '\\n\\n' +
+    '• Masukkan ID Telegram atau Nomor WhatsApp untuk MENAMBAH (pisahkan koma jika banyak)\\n' +
+    '• Awali dengan tanda minus (-) untuk MENGHAPUS (contoh: -6285318766057)\\n' +
+    '• Ketik "reset" untuk mengosongkan seluruh izin pengguna',
+    ''
+  );
+  if (promptVal === null) return;
+  const val = promptVal.trim();
+  if (!val) return;
+
+  try {
+    if (val.toLowerCase() === "reset") {
+      await api("/admin/api/managed-websites/users", {
+        method: "POST",
+        body: JSON.stringify({ id: siteId, action: "reset" })
+      });
+      alert("Seluruh izin pengguna berhasil direset!");
+    } else if (val.startsWith("-")) {
+      const removeTarget = val.slice(1).trim();
+      await api("/admin/api/managed-websites/users", {
+        method: "POST",
+        body: JSON.stringify({ id: siteId, action: "remove", user: removeTarget })
+      });
+      alert('Izin pengguna "' + removeTarget + '" berhasil dihapus!');
+    } else {
+      await api("/admin/api/managed-websites/users", {
+        method: "POST",
+        body: JSON.stringify({ id: siteId, action: "add", user: val })
+      });
+      alert("Pengguna berhasil ditambahkan!");
+    }
+    await loadManagedWebsites();
+  } catch(e) {
+    alert("Gagal mengubah izin pengguna: " + e.message);
+  }
+}
+
+function prepareAskManagedWebsite(siteId) {
+  const select = document.getElementById("mwebQuerySiteSelect");
+  if (select) select.value = siteId;
+  const inp = document.getElementById("mwebQueryInput");
+  if (inp) {
+    inp.focus();
+    inp.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+}
+
+async function testAskManagedWebsite() {
+  const siteId = document.getElementById("mwebQuerySiteSelect").value;
+  const question = document.getElementById("mwebQueryInput").value.trim();
+  const box = document.getElementById("mwebAnswerBox");
+  const btn = document.getElementById("btnAskMweb");
+
+  if (!siteId) {
+    alert("Pilih website terlebih dahulu.");
+    return;
+  }
+  if (!question) {
+    alert("Ketik pertanyaan Anda.");
+    return;
+  }
+
+  btn.disabled = true;
+  btn.textContent = "Menganalisis...";
+  box.style.display = "block";
+  box.style.color = "#93c5fd";
+  box.textContent = "⏳ Mengambil live data real-time & menganalisis dengan Google Gemini AI...";
+
+  try {
+    const res = await api("/admin/api/managed-websites/ask", {
+      method: "POST",
+      body: JSON.stringify({ id: siteId, question })
+    });
+
+    box.style.color = "#f1f5f9";
+    box.innerHTML = '<strong>🤖 Jawaban AI Gemini (' + esc(res.siteName || "Semua Website") + '):</strong><br><br>' + esc(res.answer);
+  } catch (err) {
+    box.style.color = "#f87171";
+    box.textContent = "❌ Gagal memproses pertanyaan: " + err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Tanya AI";
   }
 }
 
@@ -10960,6 +11626,123 @@ async function adminApi(request, env, pathname, url) {
       }
     }
     return json({ ok: true, synced: results.length, results });
+  }
+  if (pathname === "/admin/api/managed-websites/save" && request.method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const name = String(body.name || "").trim();
+    const url = String(body.url || "").trim();
+    if (!name || !url) {
+      return json({ ok: false, error: "Nama website dan URL wajib diisi." }, 400);
+    }
+    const id = String(body.id || "").trim();
+    let site = null;
+    if (id) {
+      const existing = await getManagedWebsiteById(env, id);
+      if (existing) {
+        site = {
+          ...existing,
+          name,
+          url,
+          login_url: body.login_url !== undefined ? String(body.login_url).trim() : existing.login_url,
+          username: body.username !== undefined ? String(body.username).trim() : existing.username,
+          password: body.password ? String(body.password).trim() : existing.password,
+          description: body.description !== undefined ? String(body.description).trim() : existing.description
+        };
+      }
+    }
+    if (!site) {
+      site = {
+        id: id || ("web_" + Math.random().toString(36).slice(2, 9)),
+        name,
+        url,
+        login_url: String(body.login_url || "").trim(),
+        username: String(body.username || "").trim(),
+        password: String(body.password || "").trim(),
+        description: String(body.description || "").trim(),
+        auth_type: "form",
+        allowed_users: "[]"
+      };
+    }
+    await saveManagedWebsite(env, site);
+
+    // Auto-sync website data and establish session cookie immediately
+    try {
+      const scrapeRes = await scrapeManagedWebsite(site, env);
+      if (scrapeRes.ok) {
+        await env.DB.prepare(`
+          UPDATE managed_websites 
+          SET cached_content=?, cached_at=datetime('now'), auth_cookie=COALESCE(?, auth_cookie)
+          WHERE id=?
+        `).bind(scrapeRes.content, scrapeRes.cookies || null, site.id).run();
+      }
+    } catch (e) {
+      console.warn("Auto scrape on save error:", e);
+    }
+
+    return json({ ok: true, id: site.id });
+  }
+  if (pathname === "/admin/api/managed-websites/users" && request.method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const id = String(body.id || "").trim();
+    const action = String(body.action || "").trim();
+    if (!id) return json({ ok: false, error: "ID website wajib diisi." }, 400);
+    const site = await getManagedWebsiteById(env, id);
+    if (!site) return json({ ok: false, error: "Website tidak ditemukan." }, 404);
+
+    let users = [];
+    try {
+      users = typeof site.allowed_users === "string" ? JSON.parse(site.allowed_users || "[]") : (site.allowed_users || []);
+    } catch {
+      users = [];
+    }
+    if (!Array.isArray(users)) users = [];
+
+    if (action === "reset") {
+      users = [];
+    } else if (action === "remove") {
+      const target = String(body.user || "").trim();
+      users = users.filter(u => String(u).trim() !== target);
+    } else if (action === "add") {
+      const input = String(body.user || "").trim();
+      const parts = input.split(/[,;\s]+/).map(p => p.trim()).filter(Boolean);
+      for (const p of parts) {
+        if (!users.includes(p)) users.push(p);
+      }
+    } else {
+      return json({ ok: false, error: "Aksi tidak dikenal." }, 400);
+    }
+
+    await env.DB.prepare(`
+      UPDATE managed_websites
+      SET allowed_users=?, updated_at=datetime('now')
+      WHERE id=?
+    `).bind(JSON.stringify(users), id).run();
+
+    return json({ ok: true, allowed_users: users });
+  }
+  if (pathname === "/admin/api/managed-websites/ask" && request.method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const id = String(body.id || "").trim();
+    const question = String(body.question || "").trim();
+    if (!id || !question) {
+      return json({ ok: false, error: "Target website dan pertanyaan wajib diisi." }, 400);
+    }
+
+    if (id === "all") {
+      await ensureManagedWebsitesTable(env);
+      const sites = await getAllManagedWebsites(env);
+      if (!sites || sites.length === 0) {
+        return json({ ok: false, error: "Belum ada website yang didaftarkan ke sistem." }, 400);
+      }
+      const answer = await askAiAboutAllWebsites(env, sites, question, "Web Admin");
+      return json({ ok: true, siteName: "Semua Website Terdaftar", answer });
+    }
+
+    const site = await getManagedWebsiteById(env, id);
+    if (!site) return json({ ok: false, error: "Website tidak ditemukan." }, 404);
+
+    const answer = await askAiAboutWebsite(env, site, question, "Web Admin");
+    return json({ ok: true, siteName: site.name, answer });
   }
   if (pathname === "/admin/api/quota" && request.method === "GET") {
     const limit = await getDailyLimit(env);
