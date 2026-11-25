@@ -4849,9 +4849,11 @@ async function handleCallbackQuery(env, query) {
       const d = await res.json().catch(() => ({}));
       await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`wa_connected_phone_${sessId}`).run();
       await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`wa_connected_lid_${sessId}`).run();
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`wa_creds_backup_${sessId}`).run();
       if (sessId === "default") {
         await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_phone'").run();
         await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_lid'").run();
+        await env.DB.prepare("DELETE FROM settings WHERE key='wa_creds_backup_default'").run();
       }
       await sendText(env, chatId,
         `🔌 *Koneksi ${sessionLabel} Berhasil Diputuskan*\n\n` +

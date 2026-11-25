@@ -23,7 +23,8 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
-  Browsers
+  Browsers,
+  makeCacheableSignalKeyStore
 } = require("@whiskeysockets/baileys");
 
 const PORT = process.env.PORT || 7860;
@@ -37,11 +38,29 @@ const messageCache = new Map();
 function saveMessageToCache(keyId, message) {
   if (!keyId || !message) return;
   messageCache.set(keyId, message);
-  if (messageCache.size > 2000) {
+  if (messageCache.size > 3000) {
     const oldestKey = messageCache.keys().next().value;
     messageCache.delete(oldestKey);
   }
 }
+
+// In-memory retry counter cache (diperlukan Baileys untuk menangani retry receipt enkripsi E2EE)
+const retryCounterMap = new Map();
+const msgRetryCounterCache = {
+  get(key) {
+    return retryCounterMap.get(key);
+  },
+  set(key, value) {
+    retryCounterMap.set(key, value);
+    if (retryCounterMap.size > 3000) {
+      const first = retryCounterMap.keys().next().value;
+      retryCounterMap.delete(first);
+    }
+  },
+  del(key) {
+    retryCounterMap.delete(key);
+  }
+};
 
 /**
  * Notifikasi event ke Cloudflare Worker Webhook
@@ -191,7 +210,11 @@ class WhatsAppSession {
 
       this.sock = makeWASocket({
         version,
-        auth: state,
+        auth: {
+          creds: state.creds,
+          keys: makeCacheableSignalKeyStore(state.keys, logger)
+        },
+        msgRetryCounterCache,
         printQRInTerminal: false,
         logger: pino({ level: "silent" }),
         browser: browserSig,
@@ -200,7 +223,7 @@ class WhatsAppSession {
         keepAliveIntervalMs: 20000, // Ping Baileys WS setiap 20 detik agar koneksi TCP tidak putus
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000,
-        retryRequestDelayMs: 500,
+        retryRequestDelayMs: 250,
         generateHighQualityLinkPreview: false,
         emitOwnEvents: false,
         getMessage: async (key) => {
@@ -458,9 +481,51 @@ class WhatsAppSession {
           const pushName = m.pushName || "Pengguna WhatsApp";
           logger.info({ session: this.id, from: phone, realPhone, lid: senderLid, text: messageText, isOrder: !!orderData }, `[${this.name}] Pesan WhatsApp masuk`);
 
+          // Tentukan targetJid pengiriman:
+          // PENTING: Jika nomor telepon asli diketahui, SELALU kirim ke @s.whatsapp.net!
+          // Mengirim balasan langsung ke format @lid di Baileys menyebabkan isu enkripsi Signal
+          // sehingga penerima melihat "Menunggu pesan ini / Waiting for this message".
+          let targetJid = jid;
+          if (realPhone) {
+            targetJid = `${realPhone}@s.whatsapp.net`;
+          }
+
+          // Buat quote option yang aman dan konsisten dengan targetJid
+          let quoteOption = undefined;
+          if (!orderData && m.message) {
+            quoteOption = {
+              quoted: {
+                key: {
+                  id: m.key.id,
+                  remoteJid: targetJid,
+                  fromMe: false,
+                  participant: undefined
+                },
+                message: m.message
+              }
+            };
+          }
+
+          // Pembantu pengiriman pesan yang aman (otomatis coba tanpa quote bila ada issue enkripsi)
+          const safeSend = async (content, opt) => {
+            try {
+              return await this.sock.sendMessage(targetJid, content, opt);
+            } catch (err) {
+              if (opt?.quoted) {
+                logger.warn({ session: this.id, to: targetJid, err: err.message }, `[${this.name}] Mengirim ulang tanpa context quoted`);
+                return await this.sock.sendMessage(targetJid, content);
+              }
+              if (targetJid !== jid) {
+                logger.warn({ session: this.id, to: jid, err: err.message }, `[${this.name}] Mengirim ulang ke JID awal`);
+                return await this.sock.sendMessage(jid, content);
+              }
+              throw err;
+            }
+          };
+
           // Kirim indikator sedang mengetik
           try {
-            await this.sock.sendPresenceUpdate("composing", jid);
+            await this.sock.sendPresenceUpdate("composing", targetJid);
           } catch {}
 
           // Teruskan ke Cloudflare Worker AI Bot
@@ -473,6 +538,7 @@ class WhatsAppSession {
             realPhone: realPhone || undefined,
             lid: senderLid || undefined,
             jid,
+            targetJid,
             name: pushName,
             text: messageText,
             order: orderData || undefined,
@@ -481,11 +547,8 @@ class WhatsAppSession {
 
           // Hentikan indikator mengetik
           try {
-            await this.sock.sendPresenceUpdate("paused", jid);
+            await this.sock.sendPresenceUpdate("paused", targetJid);
           } catch {}
-
-          // Hindari quote pada pesanan katalog (orderMessage) agar tidak terjadi konflik stanza enkripsi
-          const quoteOption = orderData ? undefined : { quoted: m };
 
           // Jika worker mengembalikan berkas dokumen fisik:
           if (workerRes?.file) {
@@ -509,7 +572,7 @@ class WhatsAppSession {
                 const name = fileInfo.fileName || fileInfo.filename || "dokumen";
                 const caption = fileInfo.caption || workerRes.reply || "";
 
-                const sentFile = await this.sock.sendMessage(jid, {
+                const sentFile = await safeSend({
                   document: fileBuffer,
                   mimetype: mime,
                   fileName: name,
@@ -518,21 +581,21 @@ class WhatsAppSession {
                 if (sentFile?.key?.id && sentFile.message) saveMessageToCache(sentFile.key.id, sentFile.message);
                 logger.info({ session: this.id, to: phone, file: name, bytes: fileBuffer.length }, `🎉 [${this.name}] Berkas fisik dokumen berhasil dikirim ke WhatsApp!`);
               } else if (workerRes.reply) {
-                const sentMsg = await this.sock.sendMessage(jid, { text: workerRes.reply }, quoteOption);
+                const sentMsg = await safeSend({ text: workerRes.reply }, quoteOption);
                 if (sentMsg?.key?.id && sentMsg.message) saveMessageToCache(sentMsg.key.id, sentMsg.message);
               }
             } catch (fileErr) {
               logger.error({ session: this.id, err: fileErr.message, to: phone }, `[${this.name}] Gagal mengirim berkas fisik ke WhatsApp`);
               if (workerRes.reply) {
                 try {
-                  const sentFallback = await this.sock.sendMessage(jid, { text: workerRes.reply }, quoteOption);
+                  const sentFallback = await safeSend({ text: workerRes.reply });
                   if (sentFallback?.key?.id && sentFallback.message) saveMessageToCache(sentFallback.key.id, sentFallback.message);
                 } catch {}
               }
             }
           } else if (workerRes?.reply) {
             try {
-              const sentMsg = await this.sock.sendMessage(jid, { text: workerRes.reply }, quoteOption);
+              const sentMsg = await safeSend({ text: workerRes.reply }, quoteOption);
               if (sentMsg?.key?.id && sentMsg.message) saveMessageToCache(sentMsg.key.id, sentMsg.message);
               logger.info({ session: this.id, to: phone }, `[${this.name}] Jawaban AI berhasil dikirim ke WhatsApp`);
             } catch (sendErr) {
@@ -552,6 +615,12 @@ class WhatsAppSession {
 
   async logout() {
     this.stopKeepAlive();
+    await notifyWorker({
+      event: "logged_out",
+      session: this.id,
+      sessionName: this.name,
+      reason: "Sesi WhatsApp di-reset manual untuk pembaruan enkripsi"
+    }).catch(() => {});
     try {
       if (this.sock) await this.sock.logout();
     } catch {}
