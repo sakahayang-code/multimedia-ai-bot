@@ -2035,7 +2035,29 @@ function parseHtmlForm(html, baseUrl) {
   };
 }
 
-async function scrapeManagedWebsite(site) {
+function formatApiResponseToText(apiJson, callUrl) {
+  if (!apiJson) return "";
+  let lines = [];
+  if (Array.isArray(apiJson.data_detail)) {
+    lines.push(`Daftar Rekap Kehadiran Guru (${apiJson.data_detail.length} guru):`);
+    for (const t of apiJson.data_detail) {
+      lines.push(`• Nama: ${t.name} (${t.email || "-"})`);
+      lines.push(`  Kehadiran: Hadir ${t.jml_hadir ?? 0}, Tidak Hadir ${t.jml_tidak_hadir ?? 0} | Total: ${t.total_absensi ?? 0} | Hadir: ${t.persentasi_kehadiran ?? 0}% | Tidak Hadir: ${t.persentasi_ketidakkehadiran ?? 0}%`);
+      if (Array.isArray(t.absensi) && t.absensi.length > 0) {
+        const recent = t.absensi.slice(0, 5);
+        const recList = recent.map(a => `${a.created_at || a.tgl_absensi || "-"}: ${a.absen_status || a.status || "-"}${a.indikator_tidak_hadir ? ` (${a.indikator_tidak_hadir})` : ""}`).join("; ");
+        lines.push(`  Riwayat Terakhir: ${recList}`);
+      }
+    }
+    return lines.join("\n");
+  }
+  if (Array.isArray(apiJson.data)) {
+    return JSON.stringify(apiJson.data.slice(0, 50), null, 2);
+  }
+  return JSON.stringify(apiJson, null, 2).slice(0, 15000);
+}
+
+async function scrapeManagedWebsite(site, env = null) {
   const targetUrl = site.url;
   const loginUrl = site.login_url;
   const authType = site.auth_type || "form";
@@ -2053,6 +2075,8 @@ async function scrapeManagedWebsite(site) {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
     "Accept-Language": "id,en-US;q=0.9,en;q=0.8"
   };
+
+  let landingUrl = "";
 
   // Step 1: Login otomatis jika kredensial tersedia
   if (loginUrl && (username || password)) {
@@ -2081,7 +2105,8 @@ async function scrapeManagedWebsite(site) {
           authHeader = `Bearer ${detectedToken}`;
         }
       } else {
-        // Form-based login dengan form parsing dinamis
+        // Form-based login dengan resolusi kanonikal & token CSRF otomatis
+        let canonicalLoginUrl = loginUrl;
         let actionUrl = loginUrl;
         let userField = "username";
         let passField = "password";
@@ -2093,18 +2118,27 @@ async function scrapeManagedWebsite(site) {
               ...defaultHeaders,
               ...(cookieJar.size > 0 ? { "Cookie": getCookieString(cookieJar) } : {})
             },
-            signal: AbortSignal.timeout(10000)
+            redirect: "follow",
+            signal: AbortSignal.timeout(12000)
           });
+          canonicalLoginUrl = preRes.url || loginUrl;
           const preCookies = preRes.headers.getSetCookie ? preRes.headers.getSetCookie() : [preRes.headers.get("set-cookie")].filter(Boolean);
           updateCookieJar(cookieJar, preCookies);
 
           const preHtml = await preRes.text();
-          const parsedForm = parseHtmlForm(preHtml, loginUrl);
+          const metaCsrf = preHtml.match(/<meta[^>]*name=["'](?:csrf-token|_token)["'][^>]*content=["']([^"']+)["']/i);
+          if (metaCsrf) {
+            hiddenInputs["_token"] = metaCsrf[1];
+          }
+
+          const parsedForm = parseHtmlForm(preHtml, canonicalLoginUrl);
           if (parsedForm) {
-            actionUrl = parsedForm.actionUrl || loginUrl;
+            actionUrl = parsedForm.actionUrl || canonicalLoginUrl;
             userField = parsedForm.userField || "username";
             passField = parsedForm.passField || "password";
-            hiddenInputs = parsedForm.hiddenInputs || {};
+            hiddenInputs = { ...hiddenInputs, ...(parsedForm.hiddenInputs || {}) };
+          } else {
+            actionUrl = canonicalLoginUrl;
           }
         } catch (preErr) {
           console.warn("Pre-fetch login page warning:", preErr);
@@ -2130,8 +2164,8 @@ async function scrapeManagedWebsite(site) {
           headers: {
             ...defaultHeaders,
             "Content-Type": "application/x-www-form-urlencoded",
-            "Referer": loginUrl,
-            "Origin": new URL(loginUrl).origin,
+            "Referer": canonicalLoginUrl,
+            "Origin": new URL(canonicalLoginUrl).origin,
             ...(cookieJar.size > 0 ? { "Cookie": getCookieString(cookieJar) } : {})
           },
           body: formParams.toString(),
@@ -2145,14 +2179,14 @@ async function scrapeManagedWebsite(site) {
         const loc = formRes.headers.get("location");
         if (loc) {
           try {
-            const redirectUrl = new URL(loc, actionUrl).href;
-            const redirRes = await fetch(redirectUrl, {
+            landingUrl = new URL(loc, actionUrl).href;
+            const redirRes = await fetch(landingUrl, {
               headers: {
                 ...defaultHeaders,
                 ...(cookieJar.size > 0 ? { "Cookie": getCookieString(cookieJar) } : {})
               },
-              redirect: "manual",
-              signal: AbortSignal.timeout(10000)
+              redirect: "follow",
+              signal: AbortSignal.timeout(12000)
             });
             const redirCookies = redirRes.headers.getSetCookie ? redirRes.headers.getSetCookie() : [redirRes.headers.get("set-cookie")].filter(Boolean);
             updateCookieJar(cookieJar, redirCookies);
@@ -2170,9 +2204,26 @@ async function scrapeManagedWebsite(site) {
     authHeader = "Bearer " + (password || site.auth_headers);
   }
 
-  // Step 2: Fetch Halaman Target
+  const finalCookies = getCookieString(cookieJar);
+  if (finalCookies && env?.DB && site.id) {
+    try {
+      await env.DB.prepare("UPDATE managed_websites SET auth_cookie=?, updated_at=datetime('now') WHERE id=?")
+        .bind(finalCookies, site.id).run();
+    } catch {}
+  }
+
+  // Step 2: Tentukan URL Target Efektif
+  let effectiveTargetUrl = targetUrl;
   try {
-    const finalCookies = getCookieString(cookieJar);
+    const parsedTarget = new URL(targetUrl);
+    const isRootTarget = parsedTarget.pathname === "/" || parsedTarget.pathname === "";
+    if (landingUrl && (isRootTarget || targetUrl === loginUrl || targetUrl.includes("/login"))) {
+      effectiveTargetUrl = landingUrl;
+    }
+  } catch {}
+
+  // Step 3: Fetch Halaman Target & Deep Scraping
+  try {
     const fetchHeaders = {
       ...defaultHeaders,
       ...(finalCookies ? { "Cookie": finalCookies } : {}),
@@ -2180,7 +2231,7 @@ async function scrapeManagedWebsite(site) {
       ...(site.auth_headers && !authHeader ? { "Authorization": site.auth_headers } : {})
     };
 
-    const targetRes = await fetch(targetUrl, {
+    const targetRes = await fetch(effectiveTargetUrl, {
       headers: fetchHeaders,
       redirect: "follow",
       signal: AbortSignal.timeout(20000)
@@ -2191,14 +2242,15 @@ async function scrapeManagedWebsite(site) {
     }
 
     const contentType = targetRes.headers.get("content-type") || "";
-    let extractedText = "";
+    let mainText = "";
+    let rawHtml = "";
 
     if (contentType.includes("application/json")) {
       const dataObj = await targetRes.json();
-      extractedText = JSON.stringify(dataObj, null, 2);
+      mainText = JSON.stringify(dataObj, null, 2);
     } else {
-      const rawHtml = await targetRes.text();
-      extractedText = cleanHtmlToText(rawHtml);
+      rawHtml = await targetRes.text();
+      mainText = cleanHtmlToText(rawHtml);
 
       // Deteksi jika halaman mengarah kembali ke form login
       const isLoginDetected = 
@@ -2206,19 +2258,130 @@ async function scrapeManagedWebsite(site) {
         targetRes.url.includes("/auth") || 
         /form.*login|<input[^>]*type=["']password["']|silakan\s+login|masuk\s+ke\s+akun|harus\s+login/i.test(rawHtml);
 
-      if (isLoginDetected && (username || password || loginUrl)) {
-        extractedText = 
-          `[STATUS: ⚠️ Sesi Login Belum Terbuka / Halaman Login Terdeteksi]\n` +
-          `Keterangan: Halaman target mengarah ke halaman login. Akun login belum berhasil membuka sesi data atau website memerlukan cookie sesi langsung (misal karena CAPTCHA/SSO).\n\n` +
-          extractedText;
+      if (isLoginDetected && landingUrl && effectiveTargetUrl !== landingUrl) {
+        try {
+          const altRes = await fetch(landingUrl, { headers: fetchHeaders, redirect: "follow", signal: AbortSignal.timeout(12000) });
+          if (altRes.ok) {
+            rawHtml = await altRes.text();
+            mainText = cleanHtmlToText(rawHtml);
+            effectiveTargetUrl = landingUrl;
+          }
+        } catch {}
       }
     }
 
-    if (!extractedText || extractedText.length < 10) {
+    const collectedSections = [];
+    collectedSections.push(`=== [HALAMAN UTAMA: ${effectiveTargetUrl}] ===\n${mainText}`);
+
+    // Deep Crawling: Sub-halaman dan AJAX Data APIs
+    if (rawHtml && (rawHtml.includes("<a ") || rawHtml.includes("api/"))) {
+      try {
+        const origin = new URL(effectiveTargetUrl).origin;
+        const subLinksToVisit = [];
+        const apiEndpointsToCall = [];
+
+        const linkRegex = /<a\b[^>]*href=["']([^"#'][^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi;
+        let lm;
+        const visitedHrefs = new Set([effectiveTargetUrl, targetUrl, loginUrl]);
+        const priorityKeywords = /(?:absensi|kehadiran|ketidakhadiran|laporan|rekap|guru|staff|siswa|nilai|jadwal|tagihan|pembayaran)/i;
+        const ignoreKeywords = /(?:logout|keluar|delete|hapus|destroy|edit|create|tambah|update)/i;
+
+        while ((lm = linkRegex.exec(rawHtml)) !== null) {
+          let href = lm[1].trim();
+          const linkLabel = lm[2].replace(/<[^>]+>/g, "").trim();
+          if (!href || href.startsWith("javascript:") || href.startsWith("mailto:") || href.startsWith("tel:")) continue;
+          try {
+            const resolvedHref = new URL(href, effectiveTargetUrl).href;
+            if (!resolvedHref.startsWith(origin)) continue;
+            if (visitedHrefs.has(resolvedHref)) continue;
+            if (ignoreKeywords.test(resolvedHref) || ignoreKeywords.test(linkLabel)) continue;
+
+            if (priorityKeywords.test(resolvedHref) || priorityKeywords.test(linkLabel)) {
+              visitedHrefs.add(resolvedHref);
+              subLinksToVisit.push({ url: resolvedHref, label: linkLabel });
+            }
+          } catch {}
+        }
+
+        function scoreLink(label, href) {
+          let score = 0;
+          const t = (label + " " + href).toLowerCase();
+          if (t.includes("ketidakhadiran")) score += 30;
+          if (t.includes("absensi") || t.includes("kehadiran")) score += 20;
+          if (t.includes("guru") || t.includes("staff")) score += 15;
+          if (t.includes("laporan") || t.includes("rekap")) score += 10;
+          if (t.includes("siswa")) score += 5;
+          return score;
+        }
+        subLinksToVisit.sort((a, b) => scoreLink(b.label, b.url) - scoreLink(a.label, a.url));
+
+        const scriptApiRegex = /(?:ajaxPost|\$\.ajax|\$\.get|\$\.post|fetch)\(\s*["']([^"']*(?:api|laporan|absensi|get-|rekap)[^"']*)["']/gi;
+
+        // Kunjungi hingga 4 sub-halaman prioritas
+        for (const sub of subLinksToVisit.slice(0, 4)) {
+          try {
+            const subRes = await fetch(sub.url, { headers: fetchHeaders, redirect: "follow", signal: AbortSignal.timeout(8000) });
+            if (subRes.ok) {
+              const subHtml = await subRes.text();
+              const subText = cleanHtmlToText(subHtml);
+              if (subText && subText.length > 50) {
+                collectedSections.push(`=== [SUB-HALAMAN: ${sub.label || sub.url}] ===\n${subText.slice(0, 8000)}`);
+              }
+              let subSm;
+              while ((subSm = scriptApiRegex.exec(subHtml)) !== null) {
+                let apiPath = subSm[1].trim();
+                try {
+                  const resolvedApi = new URL(apiPath, sub.url).href;
+                  if (resolvedApi.startsWith(origin) && !visitedHrefs.has(resolvedApi)) {
+                    visitedHrefs.add(resolvedApi);
+                    apiEndpointsToCall.push(resolvedApi);
+                  }
+                } catch {}
+              }
+            }
+          } catch {}
+        }
+
+        // Panggil hingga 4 endpoint API relevan yang ditemukan
+        const safeApiToCall = apiEndpointsToCall.filter(u => !/(?:send-|delete|destroy|update|edit)/i.test(u));
+        for (const apiUrl of safeApiToCall.slice(0, 4)) {
+          try {
+            let callUrl = apiUrl;
+            if (apiUrl.includes("laporan-ketidakhadiran-guru") || apiUrl.includes("laporan-absensi-guru")) {
+              const u = new URL(apiUrl);
+              if (!u.search) u.search = "?date_from=&date_to=&status_absensi=&kelas=&mapel=&tahun=";
+              callUrl = u.href;
+            }
+            const apiRes = await fetch(callUrl, {
+              headers: {
+                ...fetchHeaders,
+                "Accept": "application/json, text/javascript, */*; q=0.01",
+                "X-Requested-With": "XMLHttpRequest"
+              },
+              signal: AbortSignal.timeout(8000)
+            });
+            if (apiRes.ok) {
+              const apiJson = await apiRes.json().catch(() => null);
+              if (apiJson) {
+                const formatted = formatApiResponseToText(apiJson, callUrl);
+                if (formatted) {
+                  collectedSections.push(`=== [DATA LAPORAN / API: ${new URL(callUrl).pathname}] ===\n${formatted}`);
+                }
+              }
+            }
+          } catch {}
+        }
+      } catch (deepErr) {
+        console.warn("Deep crawling warning:", deepErr);
+      }
+    }
+
+    const combinedText = collectedSections.join("\n\n").trim();
+    if (!combinedText || combinedText.length < 10) {
       return { ok: false, error: "Website berhasil dibuka namun tidak ada konten teks yang dapat diekstrak." };
     }
 
-    const truncatedText = extractedText.slice(0, 25000);
+    const truncatedText = combinedText.slice(0, 60000);
 
     return {
       ok: true,
@@ -2232,18 +2395,25 @@ async function scrapeManagedWebsite(site) {
 }
 
 async function askAiAboutWebsite(env, site, queryText, askerName = "Admin") {
-  if (!site.cached_content) {
-    const scrapeRes = await scrapeManagedWebsite(site);
-    if (!scrapeRes.ok) {
+  const isFailedCache = site.cached_content && (
+    site.cached_content.includes("Sesi Login Belum Terbuka") || 
+    site.cached_content.includes("Halaman Login Terdeteksi")
+  );
+  const isCacheOld = !site.cached_at || (Date.now() - new Date(site.cached_at).getTime() > 1000 * 60 * 30);
+
+  if (!site.cached_content || isFailedCache || isCacheOld) {
+    const scrapeRes = await scrapeManagedWebsite(site, env);
+    if (scrapeRes.ok) {
+      site.cached_content = scrapeRes.content;
+      site.cached_at = new Date().toISOString();
+      await env.DB.prepare(`
+        UPDATE managed_websites 
+        SET cached_content=?, cached_at=datetime('now'), auth_cookie=COALESCE(?, auth_cookie)
+        WHERE id=?
+      `).bind(scrapeRes.content, scrapeRes.cookies || null, site.id).run();
+    } else if (!site.cached_content || isFailedCache) {
       return `⚠️ Gagal membaca data dari website **${site.name}**:\n${scrapeRes.error}\n\nSilakan periksa kembali akun atau URL website di panel admin.`;
     }
-    site.cached_content = scrapeRes.content;
-    site.cached_at = new Date().toISOString();
-    await env.DB.prepare(`
-      UPDATE managed_websites 
-      SET cached_content=?, cached_at=datetime('now'), auth_cookie=COALESCE(?, auth_cookie)
-      WHERE id=?
-    `).bind(scrapeRes.content, scrapeRes.cookies || null, site.id).run();
   }
 
   const prompt =
@@ -5281,7 +5451,7 @@ async function handleCallbackQuery(env, query) {
     await answerCallback(env, query.id, `Sedang membaca data dari ${site.name}...`);
     await sendText(env, chatId, `⏳ *Sedang Menghubungkan & Membaca Data:*\n\`${site.url}\`\n\nHarap tunggu beberapa detik...`);
 
-    const res = await scrapeManagedWebsite(site);
+    const res = await scrapeManagedWebsite(site, env);
     if (!res.ok) {
       await sendText(env, chatId, `❌ *Gagal Sinkronisasi Data:*\n${res.error}\n\nPeriksa kembali URL dan akun login.`);
       await sendManagedWebsiteDetail(env, chatId, siteId);
@@ -6297,7 +6467,7 @@ async function handleMessage(env, message) {
         );
 
         // Initial scrape
-        const scrapeRes = await scrapeManagedWebsite(newSite);
+        const scrapeRes = await scrapeManagedWebsite(newSite, env);
         if (scrapeRes.ok) {
           await env.DB.prepare(`
             UPDATE managed_websites 
@@ -6411,7 +6581,7 @@ async function handleMessage(env, message) {
         await sendText(env, chatId, `✅ *Kredensial Sesi Tersimpan!*\n\nSedang menguji sinkronisasi data dari \`${site.url}\` dengan sesi baru...`, { parse_mode: "Markdown" });
 
         const updatedSite = await getManagedWebsiteById(env, siteId);
-        const scrapeRes = await scrapeManagedWebsite(updatedSite);
+        const scrapeRes = await scrapeManagedWebsite(updatedSite, env);
         if (scrapeRes.ok) {
           await env.DB.prepare(`
             UPDATE managed_websites 
@@ -6459,7 +6629,7 @@ async function handleMessage(env, message) {
         await sendText(env, chatId, `✅ *URL Target Diperbarui ke:*\n\`${newUrl}\`\n\nSedang membaca data dari URL baru...`, { parse_mode: "Markdown" });
 
         const updatedSite = await getManagedWebsiteById(env, siteId);
-        const scrapeRes = await scrapeManagedWebsite(updatedSite);
+        const scrapeRes = await scrapeManagedWebsite(updatedSite, env);
         if (scrapeRes.ok) {
           await env.DB.prepare(`
             UPDATE managed_websites 
@@ -9777,6 +9947,21 @@ async function adminApi(request, env, pathname, url) {
     if (!id) return json({ ok: false, error: "ID website wajib diisi." }, 400);
     const result = await deleteManagedWebsite(env, id);
     return json({ ok: result });
+  }
+  if (pathname === "/admin/api/managed-websites/sync" && request.method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const id = String(body.id || "").trim();
+    if (!id) return json({ ok: false, error: "ID website wajib diisi." }, 400);
+    const site = await getManagedWebsiteById(env, id);
+    if (!site) return json({ ok: false, error: "Website tidak ditemukan." }, 404);
+    const scrapeRes = await scrapeManagedWebsite(site, env);
+    if (!scrapeRes.ok) return json({ ok: false, error: scrapeRes.error }, 500);
+    await env.DB.prepare(`
+      UPDATE managed_websites 
+      SET cached_content=?, cached_at=datetime('now'), auth_cookie=COALESCE(?, auth_cookie)
+      WHERE id=?
+    `).bind(scrapeRes.content, scrapeRes.cookies || null, id).run();
+    return json({ ok: true, length: scrapeRes.content.length, cookies: Boolean(scrapeRes.cookies) });
   }
   if (pathname === "/admin/api/quota" && request.method === "GET") {
     const limit = await getDailyLimit(env);
