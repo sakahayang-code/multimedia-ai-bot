@@ -1935,14 +1935,118 @@ function cleanHtmlToText(html) {
   return text.trim();
 }
 
+function updateCookieJar(jar, setCookies) {
+  if (!setCookies) return;
+  const list = Array.isArray(setCookies) ? setCookies : [setCookies];
+  for (const raw of list) {
+    if (!raw) continue;
+    const parts = raw.split(/,(?=[a-zA-Z0-9_\-]+=)/);
+    for (const p of parts) {
+      const item = p.split(";")[0].trim();
+      const eqIdx = item.indexOf("=");
+      if (eqIdx > 0) {
+        const k = item.slice(0, eqIdx).trim();
+        const v = item.slice(eqIdx + 1).trim();
+        if (!["path", "expires", "domain", "samesite", "max-age"].includes(k.toLowerCase())) {
+          jar.set(k, v);
+        }
+      }
+    }
+  }
+}
+
+function getCookieString(jar) {
+  const parts = [];
+  for (const [k, v] of jar.entries()) {
+    parts.push(`${k}=${v}`);
+  }
+  return parts.join("; ");
+}
+
+function parseCookieStringToJar(jar, cookieStr) {
+  if (!cookieStr) return;
+  const parts = cookieStr.split(";");
+  for (const p of parts) {
+    const item = p.trim();
+    const eqIdx = item.indexOf("=");
+    if (eqIdx > 0) {
+      const k = item.slice(0, eqIdx).trim();
+      const v = item.slice(eqIdx + 1).trim();
+      if (!["path", "expires", "domain", "samesite", "max-age"].includes(k.toLowerCase())) {
+        jar.set(k, v);
+      }
+    }
+  }
+}
+
+function parseHtmlForm(html, baseUrl) {
+  if (!html) return null;
+  const formMatch = html.match(/<form\b([^>]*)>([\s\S]*?)<\/form>/i);
+  if (!formMatch) return null;
+  const formAttrs = formMatch[1];
+  const formBody = formMatch[2];
+
+  const actionMatch = formAttrs.match(/action=["']([^"']*)["']/i);
+  let actionUrl = actionMatch ? actionMatch[1].trim() : "";
+  if (actionUrl && baseUrl) {
+    try {
+      actionUrl = new URL(actionUrl, baseUrl).href;
+    } catch {}
+  } else if (!actionUrl) {
+    actionUrl = baseUrl;
+  }
+
+  const inputs = {};
+  const inputRegex = /<input\b([^>]*)>/gi;
+  let m;
+  let userField = "";
+  let passField = "";
+
+  while ((m = inputRegex.exec(formBody)) !== null) {
+    const attrs = m[1];
+    const nameMatch = attrs.match(/name=["']([^"']+)["']/i);
+    if (!nameMatch) continue;
+    const name = nameMatch[1];
+
+    const typeMatch = attrs.match(/type=["']([^"']+)["']/i);
+    const type = typeMatch ? typeMatch[1].toLowerCase() : "text";
+
+    const valMatch = attrs.match(/value=["']([^"']*)["']/i);
+    const val = valMatch ? valMatch[1] : "";
+
+    if (type === "password" || /pass|sandi|pwd|pin/i.test(name)) {
+      passField = name;
+    } else if (type === "hidden") {
+      inputs[name] = val;
+    } else if (["text", "email", "number", "tel"].includes(type)) {
+      if (!userField || /user|nip|nik|email|ident|nama|login|id/i.test(name)) {
+        userField = name;
+      }
+    } else if (type === "submit" && name) {
+      inputs[name] = val || "1";
+    }
+  }
+
+  return {
+    actionUrl,
+    userField: userField || "username",
+    passField: passField || "password",
+    hiddenInputs: inputs
+  };
+}
+
 async function scrapeManagedWebsite(site) {
   const targetUrl = site.url;
   const loginUrl = site.login_url;
   const authType = site.auth_type || "form";
   const username = site.username || "";
   const password = site.password || "";
-  let cookies = site.auth_cookie || "";
   let authHeader = "";
+
+  const cookieJar = new Map();
+  if (site.auth_cookie) {
+    parseCookieStringToJar(cookieJar, site.auth_cookie);
+  }
 
   const defaultHeaders = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -1950,7 +2054,7 @@ async function scrapeManagedWebsite(site) {
     "Accept-Language": "id,en-US;q=0.9,en;q=0.8"
   };
 
-  // Step 1: Login jika diperlukan
+  // Step 1: Login otomatis jika kredensial tersedia
   if (loginUrl && (username || password)) {
     try {
       if (authType === "json") {
@@ -1959,7 +2063,8 @@ async function scrapeManagedWebsite(site) {
           password: password,
           user: username,
           pass: password,
-          email: username
+          email: username,
+          nip: username
         };
         const loginRes = await fetch(loginUrl, {
           method: "POST",
@@ -1968,49 +2073,90 @@ async function scrapeManagedWebsite(site) {
           signal: AbortSignal.timeout(15000)
         });
         const setCookieHeaders = loginRes.headers.getSetCookie ? loginRes.headers.getSetCookie() : [loginRes.headers.get("set-cookie")].filter(Boolean);
-        if (setCookieHeaders.length > 0) {
-          cookies = setCookieHeaders.map(c => c.split(";")[0]).join("; ");
-        }
+        updateCookieJar(cookieJar, setCookieHeaders);
+
         const jsonBody = await loginRes.json().catch(() => ({}));
         const detectedToken = jsonBody?.data?.token || jsonBody?.token || jsonBody?.access_token || jsonBody?.jwt;
         if (detectedToken) {
           authHeader = `Bearer ${detectedToken}`;
         }
-      } else if (authType === "form") {
-        let csrfToken = "";
+      } else {
+        // Form-based login dengan form parsing dinamis
+        let actionUrl = loginUrl;
+        let userField = "username";
+        let passField = "password";
+        let hiddenInputs = {};
+
         try {
-          const preRes = await fetch(loginUrl, { headers: defaultHeaders, signal: AbortSignal.timeout(8000) });
-          const preCookie = preRes.headers.getSetCookie ? preRes.headers.getSetCookie() : [preRes.headers.get("set-cookie")].filter(Boolean);
-          if (preCookie.length > 0) {
-            cookies = preCookie.map(c => c.split(";")[0]).join("; ");
-          }
+          const preRes = await fetch(loginUrl, {
+            headers: {
+              ...defaultHeaders,
+              ...(cookieJar.size > 0 ? { "Cookie": getCookieString(cookieJar) } : {})
+            },
+            signal: AbortSignal.timeout(10000)
+          });
+          const preCookies = preRes.headers.getSetCookie ? preRes.headers.getSetCookie() : [preRes.headers.get("set-cookie")].filter(Boolean);
+          updateCookieJar(cookieJar, preCookies);
+
           const preHtml = await preRes.text();
-          const csrfMatch = preHtml.match(/name=["'](?:_token|csrf[-_]token|csrf)["']\s+value=["']([^"']+)["']/i);
-          if (csrfMatch) csrfToken = csrfMatch[1];
-        } catch {}
+          const parsedForm = parseHtmlForm(preHtml, loginUrl);
+          if (parsedForm) {
+            actionUrl = parsedForm.actionUrl || loginUrl;
+            userField = parsedForm.userField || "username";
+            passField = parsedForm.passField || "password";
+            hiddenInputs = parsedForm.hiddenInputs || {};
+          }
+        } catch (preErr) {
+          console.warn("Pre-fetch login page warning:", preErr);
+        }
 
         const formParams = new URLSearchParams();
-        formParams.append("username", username);
-        formParams.append("user", username);
-        formParams.append("email", username);
-        formParams.append("password", password);
-        formParams.append("pass", password);
-        if (csrfToken) formParams.append("_token", csrfToken);
+        for (const [k, v] of Object.entries(hiddenInputs)) {
+          formParams.set(k, v);
+        }
+        formParams.set(userField, username);
+        formParams.set(passField, password);
 
-        const formRes = await fetch(loginUrl, {
+        if (!formParams.has("user")) formParams.set("user", username);
+        if (!formParams.has("username")) formParams.set("username", username);
+        if (!formParams.has("email") && username.includes("@")) formParams.set("email", username);
+        if (!formParams.has("nip") && /^\d+$/.test(username)) formParams.set("nip", username);
+        if (!formParams.has("password")) formParams.set("password", password);
+        if (!formParams.has("pass")) formParams.set("pass", password);
+        if (!formParams.has("submit") && !formParams.has("login")) formParams.set("login", "1");
+
+        const formRes = await fetch(actionUrl, {
           method: "POST",
           headers: {
             ...defaultHeaders,
             "Content-Type": "application/x-www-form-urlencoded",
-            ...(cookies ? { "Cookie": cookies } : {})
+            "Referer": loginUrl,
+            "Origin": new URL(loginUrl).origin,
+            ...(cookieJar.size > 0 ? { "Cookie": getCookieString(cookieJar) } : {})
           },
           body: formParams.toString(),
           redirect: "manual",
           signal: AbortSignal.timeout(15000)
         });
+
         const formCookies = formRes.headers.getSetCookie ? formRes.headers.getSetCookie() : [formRes.headers.get("set-cookie")].filter(Boolean);
-        if (formCookies.length > 0) {
-          cookies = formCookies.map(c => c.split(";")[0]).join("; ");
+        updateCookieJar(cookieJar, formCookies);
+
+        const loc = formRes.headers.get("location");
+        if (loc) {
+          try {
+            const redirectUrl = new URL(loc, actionUrl).href;
+            const redirRes = await fetch(redirectUrl, {
+              headers: {
+                ...defaultHeaders,
+                ...(cookieJar.size > 0 ? { "Cookie": getCookieString(cookieJar) } : {})
+              },
+              redirect: "manual",
+              signal: AbortSignal.timeout(10000)
+            });
+            const redirCookies = redirRes.headers.getSetCookie ? redirRes.headers.getSetCookie() : [redirRes.headers.get("set-cookie")].filter(Boolean);
+            updateCookieJar(cookieJar, redirCookies);
+          } catch {}
         }
       }
     } catch (authErr) {
@@ -2026,9 +2172,10 @@ async function scrapeManagedWebsite(site) {
 
   // Step 2: Fetch Halaman Target
   try {
+    const finalCookies = getCookieString(cookieJar);
     const fetchHeaders = {
       ...defaultHeaders,
-      ...(cookies ? { "Cookie": cookies } : {}),
+      ...(finalCookies ? { "Cookie": finalCookies } : {}),
       ...(authHeader ? { "Authorization": authHeader } : {}),
       ...(site.auth_headers && !authHeader ? { "Authorization": site.auth_headers } : {})
     };
@@ -2052,6 +2199,19 @@ async function scrapeManagedWebsite(site) {
     } else {
       const rawHtml = await targetRes.text();
       extractedText = cleanHtmlToText(rawHtml);
+
+      // Deteksi jika halaman mengarah kembali ke form login
+      const isLoginDetected = 
+        targetRes.url.includes("/login") || 
+        targetRes.url.includes("/auth") || 
+        /form.*login|<input[^>]*type=["']password["']|silakan\s+login|masuk\s+ke\s+akun|harus\s+login/i.test(rawHtml);
+
+      if (isLoginDetected && (username || password || loginUrl)) {
+        extractedText = 
+          `[STATUS: ⚠️ Sesi Login Belum Terbuka / Halaman Login Terdeteksi]\n` +
+          `Keterangan: Halaman target mengarah ke halaman login. Akun login belum berhasil membuka sesi data atau website memerlukan cookie sesi langsung (misal karena CAPTCHA/SSO).\n\n` +
+          extractedText;
+      }
     }
 
     if (!extractedText || extractedText.length < 10) {
@@ -2063,7 +2223,7 @@ async function scrapeManagedWebsite(site) {
     return {
       ok: true,
       content: truncatedText,
-      cookies: cookies || undefined,
+      cookies: finalCookies || undefined,
       authHeader: authHeader || undefined
     };
   } catch (err) {
@@ -2087,27 +2247,29 @@ async function askAiAboutWebsite(env, site, queryText, askerName = "Admin") {
   }
 
   const prompt =
-    `Anda adalah Asisten Analis Data Cerdas Multimediatama AI.\n` +
-    `Anda memiliki akses data langsung dari website terkelola berikut:\n` +
+    `Anda adalah Analis Data Spesialis untuk website: "${site.name}".\n` +
+    `Anda memiliki akses langsung ke seluruh data teks yang berhasil dibaca dan disinkronkan dari website tersebut.\n\n` +
     `• Nama Website: ${site.name}\n` +
-    `• URL: ${site.url}\n` +
+    `• URL Target: ${site.url}\n` +
     `• Deskripsi: ${site.description || "-"}\n` +
-    `• Data Terakhir Disinkronisasi: ${site.cached_at || "Baru saja"}\n\n` +
-    `--- DATA & KONTEN WEBSITE TERKINI ---\n` +
+    `• Waktu Sinkronisasi Terakhir: ${site.cached_at || "Baru saja"}\n\n` +
+    `=== DOKUMEN & ISI DATA WEBSITE TERKINI ===\n` +
     `${site.cached_content}\n` +
-    `--- AKHIR DATA WEBSITE ---\n\n` +
-    `Pengguna (${askerName}) mengajukan permintaan/pertanyaan berikut:\n` +
+    `=== AKHIR DATA WEBSITE ===\n\n` +
+    `Pengguna (${askerName}) menanyakan / meminta informasi berikut:\n` +
     `"${queryText}"\n\n` +
-    `Instruksi:\n` +
-    `1. Jawab pertanyaan pengguna secara teliti, faktual, akurat, dan lengkap berdasarkan data website di atas.\n` +
-    `2. Jika data memuat angka, tabel, rekap, pengumuman, nama, atau status, sajikan dalam format rapi (bullet list, tabel markdown, atau poin terinci).\n` +
-    `3. Jika informasi yang ditanyakan sama sekali tidak ada di konten website di atas, jelaskan dengan jujur apa saja data yang tersedia.\n` +
-    `4. Gunakan bahasa Indonesia yang ramah, profesional, dan mudah dipahami.`;
+    `PANDUAN & ATURAN MENJAWAB:\n` +
+    `1. Analisis isi data website di atas dan jawab pertanyaan pengguna secara teliti, faktual, dan jelas.\n` +
+    `2. Jika data yang diminta (nama guru/karyawan, kehadiran, angka, tabel, pengumuman, status) ada di dalam teks di atas, sajikan dalam bentuk daftar poin atau tabel yang rapi dan mudah dibaca.\n` +
+    `3. JIKA data spesifik yang diminta TIDAK ADA di dalam teks di atas:\n` +
+    `   - Jelaskan secara spesifik apa saja data atau halaman yang saat ini terbaca (misal: "Berdasarkan data yang terbaca saat ini, website masih berada di halaman login/halaman depan...").\n` +
+    `   - Berikan panduan solutif: Jika website memerlukan sesi login atau URL halaman laporan khusus, sarankan pengguna/admin untuk memeriksa tombol "Atur Cookie / Sesi" atau mengubah "URL Target" ke halaman rekap yang tepat di menu bot.\n` +
+    `4. Gunakan bahasa Indonesia yang ramah, sopan, dan lugas.`;
 
   try {
     const aiAnswer = await askGemini(env, {
       prompt,
-      role: "general",
+      role: "web_analyst",
       timezone: "Asia/Jakarta"
     });
     return aiAnswer;
@@ -2206,6 +2368,16 @@ async function sendManagedWebsiteDetail(env, chatId, siteId) {
   const isSynced = Boolean(site.cached_content);
   const allowedList = typeof site.allowed_users === "string" ? JSON.parse(site.allowed_users || "[]") : (site.allowed_users || []);
   const contentLength = site.cached_content ? site.cached_content.length : 0;
+  const isLoginDetected = site.cached_content && site.cached_content.includes("Sesi Login Belum Terbuka");
+
+  let statusBadge = "🟡 Belum Disinkronkan";
+  if (isSynced) {
+    if (isLoginDetected) {
+      statusBadge = "⚠️ *Terbaca (Halaman Login Terdeteksi)*";
+    } else {
+      statusBadge = `🟢 *Tersinkronisasi* (\`${contentLength}\` karakter)`;
+    }
+  }
 
   let text =
     `🌐 *Detail Website: ${site.name}*\n\n` +
@@ -2213,19 +2385,32 @@ async function sendManagedWebsiteDetail(env, chatId, siteId) {
     (site.login_url ? `• *URL Login:* \`${site.login_url}\`\n` : "") +
     `• *Tipe Autentikasi:* \`${site.auth_type}\`\n` +
     (site.username ? `• *Username/Email:* \`${site.username.slice(0, 3)}***\`\n` : "") +
+    (site.auth_cookie ? `• *Cookie Sesi:* \`Tersimpan\`\n` : "") +
     (site.description ? `• *Deskripsi:* ${site.description}\n` : "") +
     `\n📊 *Status Data & AI:*\n` +
-    `• Status Konten: ${isSynced ? `🟢 Terbaca (\`${contentLength}\` karakter)` : "🟡 Belum Disinkronkan"}\n` +
+    `• Status Konten: ${statusBadge}\n` +
     `• Terakhir Sinkronisasi: ${site.cached_at ? site.cached_at : "_Belum pernah_"}\n` +
-    `• Pengguna Berizin: ${allowedList.length > 0 ? allowedList.map(u => `\`${u}\``).join(", ") : "_Hanya Admin_"}\n\n` +
-    "💡 *Tips:* Gunakan tombol **💬 Tanya Data Website (AI)** untuk meminta rangkuman, mencari data siswa/keuangan, atau mengajukan pertanyaan apapun berbasis data website ini!";
+    `• Pengguna Berizin: ${allowedList.length > 0 ? allowedList.map(u => `\`${u}\``).join(", ") : "_Hanya Admin_"}\n\n`;
+
+  if (isLoginDetected) {
+    text +=
+      "⚠️ *Perhatian:* Halaman yang terbaca saat ini masih berupa Halaman Login (akun belum berhasil masuk atau memerlukan cookie sesi).\n" +
+      "👉 Gunakan tombol **🍪 Atur Cookie / Sesi** di bawah untuk memasukkan cookie login dari browser, atau tombol **🔗 Ubah URL Target** untuk mengarahkan ke halaman laporan/data yang tepat.\n\n";
+  } else {
+    text += "💡 *Tips:* Gunakan tombol **💬 Tanya Data Website (AI)** untuk meminta rangkuman, mencari data kehadiran, atau mengajukan pertanyaan apapun berbasis data website ini!\n\n";
+  }
 
   const buttons = [
     [
-      { text: "🔄 Sinkronisasi / Baca Data Sekarang", callback_data: `mweb_sync_${site.id}` }
+      { text: "🔄 Sinkronisasi Ulang Data", callback_data: `mweb_sync_${site.id}` },
+      { text: "👁️ Lihat Data Terbaca", callback_data: `mweb_preview_${site.id}` }
     ],
     [
       { text: "💬 Tanya Data Website (AI)", callback_data: `mweb_ask_${site.id}` }
+    ],
+    [
+      { text: "🍪 Atur Cookie / Sesi", callback_data: `mweb_setauth_${site.id}` },
+      { text: "🔗 Ubah URL Target", callback_data: `mweb_seturl_${site.id}` }
     ],
     [
       { text: "🔐 Kelola Izin Pengguna", callback_data: `mweb_users_${site.id}` }
@@ -5120,6 +5305,114 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // Lihat Pratinjau Data Terbaca
+  if (data.startsWith("mweb_preview_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "⚠️ Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const siteId = data.replace("mweb_preview_", "");
+    const site = await getManagedWebsiteById(env, siteId);
+    if (!site) return;
+
+    if (!site.cached_content) {
+      await sendText(env, chatId,
+        `⚠️ Belum ada data yang tersinkronkan untuk **${site.name}**.\n\nKlik tombol **🔄 Sinkronisasi Ulang Data** untuk mencoba membaca website.`,
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "🔄 Sinkronisasi Sekarang", callback_data: `mweb_sync_${site.id}` }],
+              [{ text: "🔙 Kembali", callback_data: `mweb_view_${site.id}` }]
+            ]
+          }
+        }
+      );
+      return;
+    }
+
+    const snippet = site.cached_content.slice(0, 2000);
+    const hasMore = site.cached_content.length > 2000;
+    const isLogin = site.cached_content.includes("Sesi Login Belum Terbuka");
+
+    await sendText(env, chatId,
+      `👁️ *Pratinjau Data Terbaca: ${site.name}*\n` +
+      `📊 *Total Karakter:* \`${site.cached_content.length}\` karakter\n` +
+      `🕒 *Waktu Baca:* ${site.cached_at || "-"}\n\n` +
+      (isLogin ? "⚠️ *PERINGATAN:* Konten yang terbaca di bawah mengarah ke halaman login. Anda disarankan untuk mengatur cookie sesi secara manual.\n\n" : "") +
+      `\`\`\`\n${snippet}\n\`\`\`\n` +
+      (hasMore ? `_... (Menampilkan 2.000 dari ${site.cached_content.length} karakter)_\n\n` : "\n") +
+      `Gunakan tombol di bawah untuk tindakan selanjutnya:`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "💬 Tanya AI", callback_data: `mweb_ask_${site.id}` }],
+            [{ text: "🍪 Atur Cookie / Sesi", callback_data: `mweb_setauth_${site.id}` }, { text: "🔗 Ubah URL Target", callback_data: `mweb_seturl_${site.id}` }],
+            [{ text: "🔙 Kembali ke Detail", callback_data: `mweb_view_${site.id}` }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  // Prompt Atur Cookie / Auth Sesi Manual
+  if (data.startsWith("mweb_setauth_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "⚠️ Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const siteId = data.replace("mweb_setauth_", "");
+    const site = await getManagedWebsiteById(env, siteId);
+    if (!site) return;
+
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(`admin_state_${userId}`, `awaiting_mweb_setauth_${siteId}`).run();
+
+    await sendText(env, chatId,
+      `🍪 *Atur Cookie / Sesi Login: ${site.name}*\n\n` +
+      `Fitur ini berguna jika website menggunakan proteksi login khusus, CAPTCHA, atau Single Sign-On (SSO) yang sulit ditembus formulir otomatis.\n\n` +
+      `📌 *Cara Mengambil Cookie dari Browser:*\n` +
+      `1. Buka website di browser Chrome / Edge / Firefox dan login dengan akun Anda.\n` +
+      `2. Buka DevTools (tekan \`F12\` atau Klik Kanan ➡️ Inspect ➡️ Tab **Application** / **Storage** ➡️ Cookies).\n` +
+      `3. Atau pada tab **Network**, klik sembarang request dan salin isi header **\`Cookie\`** (misal: \`ci_session=...; PHPSESSID=...\`).\n\n` +
+      `Kirimkan teks cookie atau Authorization header ke sini:\n\n` +
+      `• Ketik /cancel untuk membatalkan.`
+    );
+    return;
+  }
+
+  // Prompt Ubah URL Target
+  if (data.startsWith("mweb_seturl_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "⚠️ Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const siteId = data.replace("mweb_seturl_", "");
+    const site = await getManagedWebsiteById(env, siteId);
+    if (!site) return;
+
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(`admin_state_${userId}`, `awaiting_mweb_seturl_${siteId}`).run();
+
+    await sendText(env, chatId,
+      `🔗 *Ubah URL Target Data: ${site.name}*\n\n` +
+      `URL Target saat ini: \`${site.url}\`\n\n` +
+      `Silakan kirimkan alamat URL halaman spesifik yang memuat tabel / data yang ingin dibaca bot (misal: halaman rekap absensi, daftar siswa, pengumuman, dll).\n\n` +
+      `_Contoh:_\n` +
+      `\`https://sekolah.sch.id/absensi/rekap-kehadiran-hari-ini\`\n\n` +
+      `• Ketik /cancel untuk membatalkan.`
+    );
+    return;
+  }
+
   // Tanya Data Website (AI)
   if (data.startsWith("mweb_ask_")) {
     const siteId = data.replace("mweb_ask_", "");
@@ -6082,6 +6375,106 @@ async function handleMessage(env, message) {
           `Kini pengguna-pengguna di atas dapat bertanya dan meminta data dari website ini melalui Telegram atau WhatsApp.`,
           { parse_mode: "Markdown" }
         );
+        await sendManagedWebsiteDetail(env, chatId, siteId);
+        return;
+      }
+    }
+
+    if (adminState && adminState.startsWith("awaiting_mweb_setauth_")) {
+      if (text.startsWith("/")) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      } else {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        const siteId = adminState.replace("awaiting_mweb_setauth_", "");
+        const site = await getManagedWebsiteById(env, siteId);
+        if (!site) {
+          await sendText(env, chatId, "❌ Website tidak ditemukan.");
+          return;
+        }
+
+        const inputAuth = text.trim();
+        let cookieVal = inputAuth;
+        let authHeaderVal = "";
+        if (inputAuth.toLowerCase().startsWith("bearer ")) {
+          authHeaderVal = inputAuth;
+          cookieVal = "";
+        } else if (inputAuth.toLowerCase().startsWith("cookie:")) {
+          cookieVal = inputAuth.slice(7).trim();
+        }
+
+        await env.DB.prepare(`
+          UPDATE managed_websites 
+          SET auth_cookie=?, auth_headers=?, updated_at=datetime('now')
+          WHERE id=?
+        `).bind(cookieVal || null, authHeaderVal || null, siteId).run();
+
+        await sendText(env, chatId, `✅ *Kredensial Sesi Tersimpan!*\n\nSedang menguji sinkronisasi data dari \`${site.url}\` dengan sesi baru...`, { parse_mode: "Markdown" });
+
+        const updatedSite = await getManagedWebsiteById(env, siteId);
+        const scrapeRes = await scrapeManagedWebsite(updatedSite);
+        if (scrapeRes.ok) {
+          await env.DB.prepare(`
+            UPDATE managed_websites 
+            SET cached_content=?, cached_at=datetime('now'), auth_cookie=COALESCE(?, auth_cookie)
+            WHERE id=?
+          `).bind(scrapeRes.content, scrapeRes.cookies || null, siteId).run();
+
+          const isLogin = scrapeRes.content.includes("Sesi Login Belum Terbuka");
+          await sendText(env, chatId,
+            isLogin
+              ? `⚠️ *Sinkronisasi Selesai tapi Masih Mengarah ke Login*\n\nTotal Karakter: \`${scrapeRes.content.length}\`\nPastikan cookie yang disalin masih aktif dan belum kedaluwarsa.`
+              : `🎉 *Sinkronisasi Data Berhasil!*\n\nData terbaca: \`${scrapeRes.content.length}\` karakter.\nBot kini dapat membaca dan menjawab pertanyaan berdasarkan data website ini!`,
+            { parse_mode: "Markdown" }
+          );
+        } else {
+          await sendText(env, chatId, `❌ Gagal membaca konten: ${scrapeRes.error}`);
+        }
+
+        await sendManagedWebsiteDetail(env, chatId, siteId);
+        return;
+      }
+    }
+
+    if (adminState && adminState.startsWith("awaiting_mweb_seturl_")) {
+      if (text.startsWith("/")) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      } else {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        const siteId = adminState.replace("awaiting_mweb_seturl_", "");
+        const site = await getManagedWebsiteById(env, siteId);
+        if (!site) {
+          await sendText(env, chatId, "❌ Website tidak ditemukan.");
+          return;
+        }
+
+        let newUrl = text.trim();
+        if (!/^https?:\/\//i.test(newUrl)) newUrl = "https://" + newUrl;
+
+        await env.DB.prepare(`
+          UPDATE managed_websites 
+          SET url=?, updated_at=datetime('now')
+          WHERE id=?
+        `).bind(newUrl, siteId).run();
+
+        await sendText(env, chatId, `✅ *URL Target Diperbarui ke:*\n\`${newUrl}\`\n\nSedang membaca data dari URL baru...`, { parse_mode: "Markdown" });
+
+        const updatedSite = await getManagedWebsiteById(env, siteId);
+        const scrapeRes = await scrapeManagedWebsite(updatedSite);
+        if (scrapeRes.ok) {
+          await env.DB.prepare(`
+            UPDATE managed_websites 
+            SET cached_content=?, cached_at=datetime('now'), auth_cookie=COALESCE(?, auth_cookie)
+            WHERE id=?
+          `).bind(scrapeRes.content, scrapeRes.cookies || null, siteId).run();
+
+          await sendText(env, chatId,
+            `🎉 *Data Berhasil Dibaca dari URL Baru!*\n\nTotal Data: \`${scrapeRes.content.length}\` karakter.`,
+            { parse_mode: "Markdown" }
+          );
+        } else {
+          await sendText(env, chatId, `⚠️ Catatan: ${scrapeRes.error}`);
+        }
+
         await sendManagedWebsiteDetail(env, chatId, siteId);
         return;
       }
@@ -9372,6 +9765,18 @@ async function adminApi(request, env, pathname, url) {
     if (!id) return json({ ok: false, error: "ID website wajib diisi." }, 400);
     const result = await deleteOtherWebsite(env, id);
     return json(result);
+  }
+  if (pathname === "/admin/api/managed-websites" && request.method === "GET") {
+    await ensureManagedWebsitesTable(env);
+    const sites = await getAllManagedWebsites(env);
+    return json({ ok: true, sites });
+  }
+  if (pathname === "/admin/api/managed-websites/delete" && request.method === "POST") {
+    const body = await request.json();
+    const id = String(body.id || "").trim();
+    if (!id) return json({ ok: false, error: "ID website wajib diisi." }, 400);
+    const result = await deleteManagedWebsite(env, id);
+    return json({ ok: result });
   }
   if (pathname === "/admin/api/quota" && request.method === "GET") {
     const limit = await getDailyLimit(env);

@@ -16,9 +16,22 @@ export async function sendText(env, chatId, text, extra = {}) {
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i];
     const chunkExtra = (i === chunks.length - 1) ? extra : {};
-    await telegram(env, "sendMessage", {
-      chat_id: chatId, text: chunk, disable_web_page_preview: true, ...chunkExtra
-    });
+    try {
+      await telegram(env, "sendMessage", {
+        chat_id: chatId, text: chunk, disable_web_page_preview: true, ...chunkExtra
+      });
+    } catch (err) {
+      // Jika gagal karena entitas parse_mode (Markdown error), fallback kirim teks polos
+      if (chunkExtra.parse_mode) {
+        const fallbackExtra = { ...chunkExtra };
+        delete fallbackExtra.parse_mode;
+        await telegram(env, "sendMessage", {
+          chat_id: chatId, text: chunk, disable_web_page_preview: true, ...fallbackExtra
+        });
+      } else {
+        throw err;
+      }
+    }
   }
 }
 
