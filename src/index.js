@@ -2315,61 +2315,92 @@ async function scrapeManagedWebsite(site, env = null) {
         }
         subLinksToVisit.sort((a, b) => scoreLink(b.label, b.url) - scoreLink(a.label, a.url));
 
-        const scriptApiRegex = /(?:ajaxPost|\$\.ajax|\$\.get|\$\.post|fetch)\(\s*["']([^"']*(?:api|laporan|absensi|get-|rekap)[^"']*)["']/gi;
+        function extractApisFromHtml(htmlContent, baseUrl) {
+          if (!htmlContent) return;
+          const apiRe = /(?:ajaxPost|\$\.ajax|\$\.get|\$\.post|fetch)\(\s*["']([^"']*(?:api|laporan|absensi|get-|rekap)[^"']*)["']/gi;
+          let sm;
+          while ((sm = apiRe.exec(htmlContent)) !== null) {
+            let apiPath = sm[1].trim();
+            try {
+              const resolvedApi = new URL(apiPath, baseUrl).href;
+              if (resolvedApi.startsWith(origin) && !visitedHrefs.has(resolvedApi)) {
+                visitedHrefs.add(resolvedApi);
+                apiEndpointsToCall.push(resolvedApi);
+              }
+            } catch {}
+          }
+        }
 
-        // Kunjungi hingga 4 sub-halaman prioritas
-        for (const sub of subLinksToVisit.slice(0, 4)) {
+        // Ekstrak API dari halaman utama
+        extractApisFromHtml(rawHtml, effectiveTargetUrl);
+
+        // Kunjungi hingga 3 sub-halaman prioritas
+        for (const sub of subLinksToVisit.slice(0, 3)) {
           try {
-            const subRes = await fetch(sub.url, { headers: fetchHeaders, redirect: "follow", signal: AbortSignal.timeout(8000) });
+            const subRes = await fetch(sub.url, { headers: fetchHeaders, redirect: "follow", signal: AbortSignal.timeout(6000) });
             if (subRes.ok) {
               const subHtml = await subRes.text();
               const subText = cleanHtmlToText(subHtml);
               if (subText && subText.length > 50) {
                 collectedSections.push(`=== [SUB-HALAMAN: ${sub.label || sub.url}] ===\n${subText.slice(0, 8000)}`);
               }
-              let subSm;
-              while ((subSm = scriptApiRegex.exec(subHtml)) !== null) {
-                let apiPath = subSm[1].trim();
-                try {
-                  const resolvedApi = new URL(apiPath, sub.url).href;
-                  if (resolvedApi.startsWith(origin) && !visitedHrefs.has(resolvedApi)) {
-                    visitedHrefs.add(resolvedApi);
-                    apiEndpointsToCall.push(resolvedApi);
-                  }
-                } catch {}
-              }
+              extractApisFromHtml(subHtml, sub.url);
             }
           } catch {}
         }
 
-        // Panggil hingga 4 endpoint API relevan yang ditemukan
-        const safeApiToCall = apiEndpointsToCall.filter(u => !/(?:send-|delete|destroy|update|edit)/i.test(u));
-        for (const apiUrl of safeApiToCall.slice(0, 4)) {
-          try {
-            let callUrl = apiUrl;
-            if (apiUrl.includes("laporan-ketidakhadiran-guru") || apiUrl.includes("laporan-absensi-guru")) {
-              const u = new URL(apiUrl);
-              if (!u.search) u.search = "?date_from=&date_to=&status_absensi=&kelas=&mapel=&tahun=";
-              callUrl = u.href;
-            }
-            const apiRes = await fetch(callUrl, {
-              headers: {
-                ...fetchHeaders,
-                "Accept": "application/json, text/javascript, */*; q=0.01",
-                "X-Requested-With": "XMLHttpRequest"
-              },
-              signal: AbortSignal.timeout(8000)
-            });
-            if (apiRes.ok) {
-              const apiJson = await apiRes.json().catch(() => null);
-              if (apiJson) {
-                const formatted = formatApiResponseToText(apiJson, callUrl);
-                if (formatted) {
-                  collectedSections.push(`=== [DATA LAPORAN / API: ${new URL(callUrl).pathname}] ===\n${formatted}`);
+        function scoreApi(u) {
+          let score = 0;
+          const l = u.toLowerCase();
+          if (l.includes("ketidakhadiran")) score += 30;
+          if (l.includes("absensi") || l.includes("kehadiran")) score += 20;
+          if (l.includes("guru") || l.includes("staff")) score += 15;
+          if (l.includes("laporan") || l.includes("rekap")) score += 10;
+          if (l.includes("siswa")) score += 5;
+          return score;
+        }
+
+        const safeApiToCall = apiEndpointsToCall
+          .filter(u => !/(?:send-|delete|destroy|update|edit)/i.test(u))
+          .sort((a, b) => scoreApi(b) - scoreApi(a));
+
+        // Panggil hingga 3 endpoint API relevan secara paralel
+        if (safeApiToCall.length > 0) {
+          const apiFetches = safeApiToCall.slice(0, 3).map(async apiUrl => {
+            try {
+              let callUrl = apiUrl;
+              if (apiUrl.includes("laporan-ketidakhadiran-guru") || apiUrl.includes("laporan-absensi-guru")) {
+                const u = new URL(apiUrl);
+                if (!u.search) u.search = "?date_from=&date_to=&status_absensi=&kelas=&mapel=&tahun=";
+                callUrl = u.href;
+              }
+              const apiRes = await fetch(callUrl, {
+                headers: {
+                  ...fetchHeaders,
+                  "Accept": "application/json, text/javascript, */*; q=0.01",
+                  "X-Requested-With": "XMLHttpRequest"
+                },
+                signal: AbortSignal.timeout(7000)
+              });
+              if (apiRes.ok) {
+                const apiJson = await apiRes.json().catch(() => null);
+                if (apiJson) {
+                  const formatted = formatApiResponseToText(apiJson, callUrl);
+                  if (formatted) {
+                    return `=== [DATA LAPORAN / API: ${new URL(callUrl).pathname}] ===\n${formatted}`;
+                  }
                 }
               }
+            } catch {}
+            return null;
+          });
+
+          const apiResults = await Promise.allSettled(apiFetches);
+          for (const res of apiResults) {
+            if (res.status === "fulfilled" && res.value) {
+              collectedSections.push(res.value);
             }
-          } catch {}
+          }
         }
       } catch (deepErr) {
         console.warn("Deep crawling warning:", deepErr);
