@@ -1323,10 +1323,11 @@ function normalizePhoneNumber(phone) {
   return clean;
 }
 
-async function getWaConnectedPhone(env) {
+async function getWaConnectedPhone(env, session = "default") {
   try {
     if (env.DB) {
-      const row = await env.DB.prepare("SELECT value FROM settings WHERE key='wa_connected_phone'").first();
+      const key = (session === "default") ? "wa_connected_phone" : `wa_connected_phone_${session}`;
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key=?").bind(key).first();
       if (row?.value) return normalizePhoneNumber(row.value);
     }
   } catch (e) {
@@ -2070,6 +2071,25 @@ async function handleWhatsAppWebhook(env, payload, origin) {
     const newUrl = String(payload.url || "").trim();
     if (newUrl) {
       await setWaGatewayConfig(env, newUrl, undefined);
+      const currentPhone = await getWaConnectedPhone(env, "default");
+      if (currentPhone) {
+        await broadcastToAdmins(env,
+          "🌐 *WhatsApp Gateway Berhasil Re-koneksi!*\n\n" +
+          `URL Tunnel: \`${newUrl}\`\n` +
+          `Status: ✅ Terhubung dengan nomor \`+${currentPhone}\`\n` +
+          "Sesi WhatsApp tetap aktif & bot siap melayani chat.",
+          {
+            parse_mode: "Markdown",
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+              ]
+            }
+          }
+        );
+        return json({ ok: true, registered: newUrl });
+      }
+
       await broadcastToAdmins(env,
         "🎉 *WhatsApp Gateway Termux Berhasil Terhubung!*\n\n" +
         `🌐 URL Gateway: \`${newUrl}\`\n` +
@@ -2088,6 +2108,28 @@ async function handleWhatsAppWebhook(env, payload, origin) {
       return json({ ok: true, registered: newUrl });
     }
     return json({ ok: false, error: "URL is empty" }, 400);
+  }
+
+  if (payload.event === "backup_creds") {
+    const sessId = payload.session || "default";
+    const credsJson = payload.credsJson;
+    if (credsJson && credsJson.length > 50) {
+      await env.DB.prepare(`
+        INSERT INTO settings(key, value) VALUES(?, ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+      `).bind(`wa_creds_backup_${sessId}`, credsJson).run();
+      return json({ ok: true, saved: true });
+    }
+    return json({ ok: false, error: "Empty credentials" }, 400);
+  }
+
+  if (payload.event === "restore_creds") {
+    const sessId = payload.session || "default";
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(`wa_creds_backup_${sessId}`).first();
+    if (row && row.value) {
+      return json({ ok: true, credsJson: row.value });
+    }
+    return json({ ok: false, credsJson: null });
   }
 
   if (payload.event === "connected") {
@@ -2136,21 +2178,53 @@ async function handleWhatsAppWebhook(env, payload, origin) {
     return json({ ok: true });
   }
 
-  if (payload.event === "disconnected") {
+  if (payload.event === "logged_out") {
     const sessId = payload.session || "default";
     if (sessId === "default") {
       await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_phone'").run();
       await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_lid'").run();
       await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_phone_default'").run();
+      await env.DB.prepare("DELETE FROM settings WHERE key='wa_creds_backup_default'").run();
     } else {
       await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`wa_connected_phone_${sessId}`).run();
       await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`wa_connected_lid_${sessId}`).run();
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`wa_creds_backup_${sessId}`).run();
     }
     const sessionLabel = payload.sessionName || (sessId === "bot2" ? "Bot WhatsApp Ke-2" : "Bot WhatsApp Utama");
     await broadcastToAdmins(env,
-      `⚠️ *Koneksi ${sessionLabel} Terputus!*\n\n` +
+      `⚠️ *${sessionLabel} Telah Dikeluarkan (Logged Out)!*\n\n` +
+      `Keterangan: ${payload.reason || "Perangkat telah dikeluarkan dari aplikasi WhatsApp di HP"}\n\n` +
+      "Untuk menghubungkan kembali, silakan buka menu WhatsApp di Telegram dan lakukan scan QR ulang.",
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "📷 Scan QR Code Baru", callback_data: "wa_scan_qr" }],
+            [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+          ]
+        }
+      }
+    );
+    return json({ ok: true });
+  }
+
+  if (payload.event === "disconnected") {
+    const sessId = payload.session || "default";
+    if (payload.permanent) {
+      if (sessId === "default") {
+        await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_phone'").run();
+        await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_lid'").run();
+        await env.DB.prepare("DELETE FROM settings WHERE key='wa_connected_phone_default'").run();
+      } else {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`wa_connected_phone_${sessId}`).run();
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`wa_connected_lid_${sessId}`).run();
+      }
+    }
+    const sessionLabel = payload.sessionName || (sessId === "bot2" ? "Bot WhatsApp Ke-2" : "Bot WhatsApp Utama");
+    await broadcastToAdmins(env,
+      `⚠️ *Koneksi ${sessionLabel} Terputus Sementara!*\n\n` +
       `Keterangan: ${payload.reason || "Koneksi tertutup"}\n\n` +
-      "Ketik /whatsapp di Telegram untuk melihat status atau scan QR ulang.",
+      "🔄 Gateway sedang mencoba menyambungkan kembali otomatis tanpa perlu scan QR ulang.",
       { parse_mode: "Markdown" }
     );
     return json({ ok: true });
@@ -8657,14 +8731,19 @@ bash ~/wa-gateway/start.sh
 
 echo ""
 echo "=================================================="
-echo "  🎉 PEMASANGAN SELESAI DENGAN SUKSES!"
+echo "  🎉 PEMASANGAN / UPDATE SELESAI DENGAN SUKSES!"
 echo "=================================================="
-echo "Bot Telegram Anda telah otomatis menerima URL gateway ini."
-echo "Silakan buka Telegram, ketik /whatsapp lalu klik:"
-echo "📷 Minta QR Code WhatsApp"
+echo "✅ Fitur Anti-Logout 24/7 & Auto-Keepalive Aktif"
+echo "✅ Auto-Reconnect & Cloud Backup D1 Aktif"
 echo ""
-echo "💡 Catatan:"
-echo "Jika Termux tertutup atau HP restart, cukup ketik:"
+echo "💡 TIPS AGAR WHATSAPP TIDAK LOGOUT / MATI SENDIRI:"
+echo "1. Pengaturan Baterai Android:"
+echo "   Settings HP > Apps / Aplikasi > Termux > Baterai"
+echo "   -> Pilih 'Unrestricted' / 'Tidak Dibatasi'"
+echo "2. Jangan swipe-close Termux dari Recent Apps (Kunci jika ada)"
+echo "3. Pastikan notifikasi 'Termux running' selalu muncul"
+echo ""
+echo "Jika HP restart atau Termux tertutup, cukup jalankan:"
 echo "bash ~/wa-gateway/start.sh"
 echo "=================================================="
 `;
@@ -8673,5 +8752,22 @@ echo "=================================================="
       });
     }
     return new Response("Multimediatama Ai Bot is running. See /health.", { status: 200 });
+  },
+  async scheduled(event, env, ctx) {
+    try {
+      const waConfig = await getWaGatewayConfig(env);
+      if (waConfig && waConfig.url) {
+        const pingUrl = `${waConfig.url.replace(/\/+$/, "")}/ping`;
+        const headers = {};
+        if (waConfig.secret) headers["x-gateway-secret"] = waConfig.secret;
+        await fetch(pingUrl, {
+          method: "GET",
+          headers,
+          signal: AbortSignal.timeout(10000)
+        }).catch(() => {});
+      }
+    } catch (e) {
+      console.error("Scheduled keepalive error:", e);
+    }
   }
 };

@@ -2,8 +2,12 @@
  * WhatsApp Multi-Device Gateway Microservice (Multi-Session Support)
  * Powered by @whiskeysockets/baileys
  * 
- * Mendukung beberapa akun WhatsApp sekaligus (Bot Utama, Bot Ke-2, dst.)
- * Menghubungkan nomor-nomor WhatsApp Anda ke Cloudflare Worker AI Bot via Webhook
+ * Fitur Stabilitas & Anti-Logout:
+ * 1. Persistent Auth: Tidak pernah menghapus sesi tersimpan pada error jaringan (408 Timeout, 428, dll).
+ * 2. Active Heartbeat & Presence Keeper: Mengirim presence update berkala setiap 50 detik agar server WhatsApp tidak memutus sesi idle.
+ * 3. Official Browser Signature: Menggunakan Browsers.ubuntu("Chrome") agar tidak terdeteksi bot oleh WhatsApp Web.
+ * 4. Cloudflare D1 Remote Backup & Restore: Otomatis mem-backup dan memulihkan sesi creds jika perangkat restart.
+ * 5. Aggressive Keep-Alive: Ping socket interval 20 detik untuk mencegah timeout NAT/jaringan seluler.
  */
 
 require("dotenv").config();
@@ -18,7 +22,8 @@ const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
-  fetchLatestBaileysVersion
+  fetchLatestBaileysVersion,
+  Browsers
 } = require("@whiskeysockets/baileys");
 
 const PORT = process.env.PORT || 7860;
@@ -39,7 +44,8 @@ async function notifyWorker(eventData) {
         "Content-Type": "application/json",
         "x-gateway-secret": GATEWAY_SECRET
       },
-      body: JSON.stringify(eventData)
+      body: JSON.stringify(eventData),
+      signal: AbortSignal.timeout(15000)
     });
     if (res.ok) {
       return await res.json().catch(() => ({}));
@@ -67,10 +73,75 @@ class WhatsAppSession {
     this.currentQr = null;
     this.currentQrBuffer = null;
     this.reconnectTimer = null;
+    this.keepAliveTimer = null;
+    this.backupTimer = null;
+    this.logoutAttempts = 0;
 
     if (!fs.existsSync(this.dir)) {
       fs.mkdirSync(this.dir, { recursive: true });
     }
+  }
+
+  /**
+   * Cek apakah sudah ada sesi kredensial login yang tersimpan di disk
+   */
+  hasSavedSession() {
+    try {
+      const credsPath = path.join(this.dir, "creds.json");
+      if (!fs.existsSync(credsPath)) return false;
+      const data = JSON.parse(fs.readFileSync(credsPath, "utf-8"));
+      return Boolean(data && (data.registered || data.me?.id));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Jalankan presence keep-alive secara berkala agar koneksi tidak diputus idle oleh server WhatsApp
+   */
+  startKeepAlive() {
+    this.stopKeepAlive();
+    this.keepAliveTimer = setInterval(async () => {
+      if (!this.isConnected || !this.sock) return;
+      try {
+        await this.sock.sendPresenceUpdate("available");
+        logger.debug({ session: this.id }, `[${this.name}] Keep-alive presence sent (online status maintained)`);
+      } catch (e) {
+        logger.debug({ session: this.id, err: e.message }, `[${this.name}] Keep-alive presence ping debug`);
+      }
+    }, 50000); // Setiap 50 detik
+  }
+
+  stopKeepAlive() {
+    if (this.keepAliveTimer) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
+  }
+
+  /**
+   * Backup kredensial ke Cloudflare D1 secara otomatis (debounced)
+   */
+  debounceBackupCreds() {
+    if (this.backupTimer) clearTimeout(this.backupTimer);
+    this.backupTimer = setTimeout(async () => {
+      try {
+        const credsPath = path.join(this.dir, "creds.json");
+        if (fs.existsSync(credsPath)) {
+          const credsData = fs.readFileSync(credsPath, "utf-8");
+          if (credsData && credsData.length > 50) {
+            await notifyWorker({
+              event: "backup_creds",
+              session: this.id,
+              credsJson: credsData
+            });
+            logger.info({ session: this.id }, `[${this.name}] 💾 Kredensial sesi berhasil di-backup ke Cloudflare D1`);
+          }
+        }
+      } catch (err) {
+        logger.warn({ session: this.id, err: err.message }, `[${this.name}] Gagal backup kredensial`);
+      }
+    }, 5000);
   }
 
   async start() {
@@ -79,20 +150,60 @@ class WhatsAppSession {
       this.reconnectTimer = null;
     }
 
+    // 1. Jika folder lokal kosong/hilang, coba restore otomatis dari backup Cloudflare D1
+    if (!this.hasSavedSession()) {
+      try {
+        logger.info({ session: this.id }, `[${this.name}] Memeriksa ketersediaan backup sesi di Cloudflare D1...`);
+        const remoteData = await notifyWorker({
+          event: "restore_creds",
+          session: this.id
+        });
+        if (remoteData?.ok && remoteData?.credsJson) {
+          const credsPath = path.join(this.dir, "creds.json");
+          fs.writeFileSync(credsPath, remoteData.credsJson, "utf-8");
+          logger.info({ session: this.id }, `🎉 [${this.name}] Sesi WhatsApp berhasil dipulihkan otomatis dari Cloudflare D1! Tidak perlu scan QR ulang.`);
+        }
+      } catch (err) {
+        logger.debug({ session: this.id, err: err.message }, "Restore check skipped");
+      }
+    }
+
     try {
       const { state, saveCreds } = await useMultiFileAuthState(this.dir);
-      const { version, isLatest } = await fetchLatestBaileysVersion();
+      const { version, isLatest } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1015901307], isLatest: true }));
       logger.info({ session: this.id, name: this.name, version, isLatest }, `[${this.name}] Memulai sesi Baileys`);
+
+      // Browser signature standar resmi (Ubuntu Chrome) agar WhatsApp tidak memutus linked device
+      const browserSig = (typeof Browsers !== "undefined" && Browsers.ubuntu)
+        ? Browsers.ubuntu("Chrome")
+        : ["Ubuntu", "Chrome", "122.0.6261.111"];
 
       this.sock = makeWASocket({
         version,
         auth: state,
         printQRInTerminal: false,
         logger: pino({ level: "silent" }),
-        browser: ["Multimediatama AI Bot", "Chrome", "20.0.04"]
+        browser: browserSig,
+        syncFullHistory: false, // JANGAN download riwayat lama agar stabil dan hemat RAM
+        markOnlineOnConnect: true, // Pastikan WhatsApp server mencatat status online
+        keepAliveIntervalMs: 20000, // Ping Baileys WS setiap 20 detik agar koneksi TCP tidak putus
+        connectTimeoutMs: 60000,
+        defaultQueryTimeoutMs: 60000,
+        retryRequestDelayMs: 500,
+        generateHighQualityLinkPreview: false,
+        emitOwnEvents: false,
+        fireInitQueries: true,
+        getMessage: async () => undefined
       });
 
-      this.sock.ev.on("creds.update", saveCreds);
+      this.sock.ev.on("creds.update", async () => {
+        try {
+          await saveCreds();
+          this.debounceBackupCreds();
+        } catch (e) {
+          logger.warn({ session: this.id, err: e.message }, "saveCreds warning");
+        }
+      });
 
       this.sock.ev.on("connection.update", async (update) => {
         const { connection, lastDisconnect, qr } = update;
@@ -114,14 +225,16 @@ class WhatsAppSession {
         }
 
         if (connection === "close") {
+          this.stopKeepAlive();
           const statusCode = lastDisconnect?.error?.output?.statusCode;
           const errMessage = lastDisconnect?.error?.message || "";
-          const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+          const isSaved = this.hasSavedSession();
           const wasConnected = this.isConnected;
           this.isConnected = false;
           this.connectedUser = null;
           this.connectionStatus = "disconnected";
-          logger.warn({ session: this.id, statusCode, errMessage, shouldReconnect, wasConnected }, `[${this.name}] Koneksi tertutup`);
+
+          logger.warn({ session: this.id, statusCode, errMessage, isSaved, wasConnected }, `[${this.name}] Koneksi tertutup`);
 
           if (wasConnected && statusCode !== 515 && statusCode !== DisconnectReason.restartRequired) {
             await notifyWorker({
@@ -133,11 +246,60 @@ class WhatsAppSession {
             });
           }
 
+          // 1. Restart required / 515 (stream restart normal setelah pairing atau update)
           if (statusCode === 515 || statusCode === DisconnectReason.restartRequired) {
-            logger.info({ session: this.id }, `[${this.name}] Pairing berhasil / restart diperlukan, menghubungkan kembali...`);
-            this.reconnectTimer = setTimeout(() => this.start(), 1000);
-          } else if (errMessage.includes("QR refs attempts ended") || statusCode === 408) {
-            logger.info({ session: this.id }, `[${this.name}] QR scan kedaluwarsa. Menyiapkan sesi baru...`);
+            logger.info({ session: this.id }, `[${this.name}] Restart diperlukan, menghubungkan kembali...`);
+            this.reconnectTimer = setTimeout(() => this.start(), 1500);
+            return;
+          }
+
+          // 2. Jika sesi SUDAH TERSIMPAN (User sudah pernah login dan akun tercatat)
+          if (isSaved) {
+            // Jika WhatsApp melaporkan 401 (logged out)
+            if (statusCode === DisconnectReason.loggedOut) {
+              this.logoutAttempts = (this.logoutAttempts || 0) + 1;
+              // Toleransi 2 kali retry jika ada glitch handshake token
+              if (this.logoutAttempts <= 2) {
+                logger.warn({ session: this.id, attempt: this.logoutAttempts }, `[${this.name}] Status 401 terdeteksi, mencoba verifikasi ulang (${this.logoutAttempts}/2)...`);
+                this.reconnectTimer = setTimeout(() => this.start(), 4000);
+                return;
+              }
+
+              logger.error({ session: this.id }, `[${this.name}] Sesi WhatsApp telah resmi diputus/dikeluarkan dari HP.`);
+              this.currentQr = null;
+              this.currentQrBuffer = null;
+              this.logoutAttempts = 0;
+
+              // Backup direktori daripada menghapus permanen
+              try {
+                const bakDir = `${this.dir}_bak_${Date.now()}`;
+                fs.renameSync(this.dir, bakDir);
+                fs.mkdirSync(this.dir, { recursive: true });
+              } catch {}
+
+              await notifyWorker({
+                event: "logged_out",
+                session: this.id,
+                sessionName: this.name,
+                reason: "Perangkat WhatsApp telah dikeluarkan dari aplikasi HP"
+              });
+
+              this.reconnectTimer = setTimeout(() => this.start(), 3000);
+              return;
+            }
+
+            // UNTUK SEMUA STATUS LAINNYA (408 Timeout, 428 Connection Closed, 503, ETIMEDOUT, ECONNRESET, dll):
+            // JANGAN PERNAH MENGHAPUS SESI! SELALU OTOMATIS RECONNECT!
+            this.logoutAttempts = 0;
+            const delay = Math.min(25000, 3000 + Math.floor(Math.random() * 2000));
+            logger.info({ session: this.id, delay: Math.round(delay/1000) }, `[${this.name}] Koneksi terputus sementara (${statusCode || errMessage}). Memulihkan sesi dalam ${Math.round(delay/1000)} detik...`);
+            this.reconnectTimer = setTimeout(() => this.start(), delay);
+            return;
+          }
+
+          // 3. Kasus belum pernah login, dan waktu scan QR kedaluwarsa (408 / QR refs ended)
+          if (errMessage.includes("QR refs attempts ended") || statusCode === 408) {
+            logger.info({ session: this.id }, `[${this.name}] QR scan kedaluwarsa. Menyiapkan QR baru...`);
             this.currentQr = null;
             this.currentQrBuffer = null;
             try {
@@ -145,24 +307,20 @@ class WhatsAppSession {
               fs.mkdirSync(this.dir, { recursive: true });
             } catch {}
             this.reconnectTimer = setTimeout(() => this.start(), 2000);
-          } else if (shouldReconnect) {
-            logger.info({ session: this.id }, `[${this.name}] Mencoba menghubungkan ulang dalam 5 detik...`);
-            this.reconnectTimer = setTimeout(() => this.start(), 5000);
-          } else {
-            logger.info({ session: this.id }, `[${this.name}] Sesi telah logout. Silakan scan QR baru dari Telegram.`);
-            this.currentQr = null;
-            this.currentQrBuffer = null;
-            try {
-              fs.rmSync(this.dir, { recursive: true, force: true });
-              fs.mkdirSync(this.dir, { recursive: true });
-            } catch {}
-            this.reconnectTimer = setTimeout(() => this.start(), 3000);
+            return;
           }
+
+          // 4. Kasus default
+          this.reconnectTimer = setTimeout(() => this.start(), 4000);
         } else if (connection === "open") {
           this.isConnected = true;
           this.currentQr = null;
           this.currentQrBuffer = null;
           this.connectionStatus = "connected";
+          this.logoutAttempts = 0;
+
+          // Aktifkan presence keep-alive otomatis
+          this.startKeepAlive();
 
           const phone = (this.sock.user?.id || "").split(":")[0] || (this.sock.user?.id || "").split("@")[0];
           const lid = (this.sock.user?.lid || "").split(":")[0] || (this.sock.user?.lid || "").split("@")[0];
@@ -173,7 +331,7 @@ class WhatsAppSession {
             name: this.sock.user?.name || this.name
           };
 
-          logger.info({ session: this.id, connectedUser: this.connectedUser }, `🎉 [${this.name}] WhatsApp berhasil terhubung! (+${phone})`);
+          logger.info({ session: this.id, connectedUser: this.connectedUser }, `🎉 [${this.name}] WhatsApp berhasil terhubung & stabil! (+${phone})`);
 
           await notifyWorker({
             event: "connected",
@@ -184,6 +342,9 @@ class WhatsAppSession {
             id: this.sock.user?.id,
             name: this.sock.user?.name || this.name
           });
+
+          // Backup kredensial ke D1 saat koneksi berhasil dibuka
+          this.debounceBackupCreds();
         }
       });
 
@@ -215,7 +376,6 @@ class WhatsAppSession {
             senderLid = jid.split("@")[0].split(":")[0];
           }
 
-          // 1. Cek remoteJidAlt / participantAlt di m.key (Baileys v6.7+/v7)
           const altJid = m.key?.remoteJidAlt || m.key?.participantAlt;
           if (altJid) {
             if (altJid.includes("@s.whatsapp.net")) {
@@ -225,13 +385,11 @@ class WhatsAppSession {
             }
           }
 
-          // 2. Cek senderPn / participantPn jika tersedia
           const pnJid = m.key?.senderPn || m.senderPn || m.key?.participantPn || m.participantPn;
           if (pnJid && !realPhone) {
             realPhone = pnJid.split("@")[0].split(":")[0];
           }
 
-          // 3. Cek lidMapping jika ada dan remoteJid adalah @lid
           if (!realPhone && senderLid && this.sock.signalRepository?.lidMapping?.getPNForLID) {
             try {
               const mappedPn = await this.sock.signalRepository.lidMapping.getPNForLID(jid);
@@ -330,6 +488,7 @@ class WhatsAppSession {
   }
 
   async logout() {
+    this.stopKeepAlive();
     try {
       if (this.sock) await this.sock.logout();
     } catch {}
@@ -346,6 +505,7 @@ class WhatsAppSession {
   }
 
   async restart() {
+    this.stopKeepAlive();
     try {
       if (this.sock) this.sock.end(new Error("Manual restart"));
     } catch {}
@@ -399,7 +559,7 @@ function requireSecret(req, res, next) {
 }
 
 /**
- * Health check
+ * Health check & Ping Keep-Alive
  */
 app.get("/", (req, res) => {
   const list = Array.from(sessions.values()).map(s => ({
@@ -414,11 +574,28 @@ app.get("/", (req, res) => {
   res.json({
     app: "Multimediatama AI - WhatsApp Gateway (Multi-Session)",
     sessions: list,
-    // Backwards compatibility:
     status: def?.connectionStatus || "disconnected",
     connected: def?.isConnected || false,
     phone: def?.connectedUser?.phone || null,
     hasQr: list.some(s => s.hasQr)
+  });
+});
+
+/**
+ * Dedicated Keep-Alive Ping Endpoint
+ */
+app.get("/ping", (req, res) => {
+  // Trigger presence on all connected sessions to maintain active state
+  for (const s of sessions.values()) {
+    if (s.isConnected && s.sock) {
+      s.sock.sendPresenceUpdate("available").catch(() => {});
+    }
+  }
+  res.json({
+    ok: true,
+    timestamp: Date.now(),
+    uptime: Math.round(process.uptime()),
+    activeSessions: Array.from(sessions.values()).filter(s => s.isConnected).map(s => s.id)
   });
 });
 
@@ -453,7 +630,6 @@ app.get("/status", requireSecret, (req, res) => {
   res.json({
     ok: true,
     sessions: list,
-    // Backwards compatibility:
     status: def?.connectionStatus || "disconnected",
     connected: def?.isConnected || false,
     user: def?.connectedUser || null,
@@ -463,7 +639,6 @@ app.get("/status", requireSecret, (req, res) => {
 
 /**
  * Ambil gambar QR code langsung (format PNG)
- * Contoh: /qr.png?session=bot2 atau /qr.png
  */
 app.get("/qr.png", requireSecret, async (req, res) => {
   let sess = null;
@@ -471,7 +646,6 @@ app.get("/qr.png", requireSecret, async (req, res) => {
   if (reqSess && sessions.has(reqSess)) {
     sess = sessions.get(reqSess);
   } else {
-    // Otomatis pilih sesi yang belum terhubung dan memiliki QR
     const all = Array.from(sessions.values());
     sess = all.find(s => !s.isConnected && s.currentQrBuffer) ||
            all.find(s => !s.isConnected) ||
@@ -638,7 +812,6 @@ app.post("/update", requireSecret, async (req, res) => {
 
 /**
  * Putuskan koneksi / Logout sesi WhatsApp tertentu
- * Contoh: POST /logout?session=bot2 atau POST /logout
  */
 app.post("/logout", requireSecret, async (req, res) => {
   const sess = getSession(req);
@@ -664,7 +837,7 @@ app.post("/restart", requireSecret, async (req, res) => {
 
 // Jalankan HTTP Server dan aktifkan semua sesi Baileys
 app.listen(PORT, () => {
-  logger.info(`🚀 WhatsApp Gateway (Multi-Session) berjalan di port ${PORT}`);
+  logger.info(`🚀 WhatsApp Gateway (Multi-Session Anti-Logout) berjalan di port ${PORT}`);
   for (const s of sessions.values()) {
     s.start();
   }
