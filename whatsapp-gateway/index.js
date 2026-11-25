@@ -357,10 +357,16 @@ class WhatsAppSession {
           const jid = m.key.remoteJid;
           if (!jid || jid.endsWith("@g.us") || jid.endsWith("@broadcast")) continue;
 
-          // Deteksi Pesanan Katalog WhatsApp (Cart Order)
+          // Buka pembungkus pesan (ephemeralMessage / viewOnce / documentWithCaption)
+          let rawMsg = m.message;
+          while (rawMsg?.ephemeralMessage?.message || rawMsg?.viewOnceMessage?.message || rawMsg?.viewOnceMessageV2?.message || rawMsg?.documentWithCaptionMessage?.message) {
+            rawMsg = rawMsg.ephemeralMessage?.message || rawMsg.viewOnceMessage?.message || rawMsg.viewOnceMessageV2?.message || rawMsg.documentWithCaptionMessage?.message;
+          }
+
+          // Deteksi Pesanan Katalog WhatsApp (Cart Order atau Product Message)
           let orderData = null;
-          if (m.message?.orderMessage) {
-            const o = m.message.orderMessage;
+          if (rawMsg?.orderMessage) {
+            const o = rawMsg.orderMessage;
             const rawTotal = Number(o.totalAmount1000 || 0);
             const amount = rawTotal > 0 ? Math.round(rawTotal / 1000) : 0;
             orderData = {
@@ -372,14 +378,29 @@ class WhatsAppSession {
               note: o.message || "",
               token: o.token || ""
             };
+          } else if (rawMsg?.productMessage) {
+            const p = rawMsg.productMessage.product || {};
+            const rawTotal = Number(p.priceAmount1000 || 0);
+            const amount = rawTotal > 0 ? Math.round(rawTotal / 1000) : 0;
+            orderData = {
+              orderId: p.productId || "",
+              orderTitle: p.title || "Produk Katalog",
+              itemCount: 1,
+              amount: amount,
+              currency: p.currencyCode || "IDR",
+              note: p.description || "",
+              token: ""
+            };
           }
 
           const messageText =
-            m.message?.conversation ||
-            m.message?.extendedTextMessage?.text ||
-            m.message?.imageMessage?.caption ||
-            m.message?.videoMessage?.caption ||
-            (orderData ? `[PESANAN_KATALOG] ${orderData.orderTitle} (Total: Rp ${orderData.amount.toLocaleString("id-ID")}) ${orderData.note}`.trim() : "") ||
+            rawMsg?.conversation ||
+            rawMsg?.extendedTextMessage?.text ||
+            rawMsg?.imageMessage?.caption ||
+            rawMsg?.videoMessage?.caption ||
+            rawMsg?.documentMessage?.caption ||
+            rawMsg?.orderMessage?.message ||
+            (orderData ? `[PESANAN_KATALOG] ${orderData.orderTitle} (${orderData.itemCount} item)`.trim() : "") ||
             "";
 
           if (!messageText.trim() && !orderData) continue;

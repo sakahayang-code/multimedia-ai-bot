@@ -2312,53 +2312,78 @@ async function handleWhatsAppMessage(env, payload, origin) {
       const orderTitle = order.orderTitle || "Pesanan Katalog";
       const invoiceNumber = `INV-WA-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
 
-      const dokuResult = await createDokuPaymentInvoice(env, {
-        invoiceNumber,
-        amount: orderAmount,
-        customerName: pushName,
-        customerPhone: fromPhone || effectivePhone,
-        customerEmail: `${fromPhone || "customer"}@wa.multimedia.id`,
-        description: `Pesanan: ${orderTitle}`,
-        callbackUrl: `${workerOrigin}/payment/success?inv=${encodeURIComponent(invoiceNumber)}`
-      }, workerOrigin);
+      if (orderAmount > 0) {
+        // Kasus 1: Pesanan katalog dengan harga > 0
+        const dokuResult = await createDokuPaymentInvoice(env, {
+          invoiceNumber,
+          amount: orderAmount,
+          customerName: pushName,
+          customerPhone: fromPhone || effectivePhone,
+          customerEmail: `${fromPhone || "customer"}@wa.multimedia.id`,
+          description: `Pesanan: ${orderTitle}`,
+          callbackUrl: `${workerOrigin}/payment/success?inv=${encodeURIComponent(invoiceNumber)}`
+        }, workerOrigin);
 
-      await env.DB.prepare(`
-        INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json, payment_url)
-        VALUES (?, ?, ?, 'whatsapp', ?, ?, ?, 'PENDING', 'CATALOG_ORDER', ?, ?)
-      `).bind(
-        crypto.randomUUID(),
-        invoiceNumber,
-        fromPhone || effectivePhone,
-        pushName,
-        fromPhone || effectivePhone,
-        orderAmount,
-        JSON.stringify(order),
-        dokuResult.paymentUrl
-      ).run();
+        await env.DB.prepare(`
+          INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json, payment_url)
+          VALUES (?, ?, ?, 'whatsapp', ?, ?, ?, 'PENDING', 'CATALOG_ORDER', ?, ?)
+        `).bind(
+          crypto.randomUUID(),
+          invoiceNumber,
+          fromPhone || effectivePhone,
+          pushName,
+          fromPhone || effectivePhone,
+          orderAmount,
+          JSON.stringify(order),
+          dokuResult.paymentUrl
+        ).run();
 
-      await broadcastToAdmins(env,
-        `🛒 *PESANAN KATALOG BARU DARI WHATSAPP!*\n\n` +
-        `• *No. Invoice:* \`${invoiceNumber}\`\n` +
-        `• *Pelanggan:* *${pushName}* (\`+${fromPhone || effectivePhone}\`)\n` +
-        `• *Pesanan:* ${orderTitle} (${order.itemCount} item)\n` +
-        `• *Total Tagihan:* *Rp ${orderAmount.toLocaleString("id-ID")}*\n` +
-        `• *Status:* ⏳ Menunggu Pembayaran\n` +
-        `• *Link Pembayaran:* ${dokuResult.paymentUrl}\n\n` +
-        `Sistem telah mengirimkan rincian invoice dan link bayar DOKU kepada pelanggan secara otomatis.`
-      );
+        await broadcastToAdmins(env,
+          `🛒 *PESANAN KATALOG BARU DARI WHATSAPP!*\n\n` +
+          `• *No. Invoice:* \`${invoiceNumber}\`\n` +
+          `• *Pelanggan:* *${pushName}* (\`+${fromPhone || effectivePhone}\`)\n` +
+          `• *Pesanan:* ${orderTitle} (${order.itemCount} item)\n` +
+          `• *Total Tagihan:* *Rp ${orderAmount.toLocaleString("id-ID")}*\n` +
+          `• *Status:* ⏳ Menunggu Pembayaran\n` +
+          `• *Link Pembayaran:* ${dokuResult.paymentUrl}\n\n` +
+          `Sistem telah mengirimkan rincian invoice dan link bayar DOKU kepada pelanggan secara otomatis.`
+        );
 
-      return (
-        `🛍️ *Terima kasih atas pesanan Anda, Kak ${pushName}!* 🛍️\n\n` +
-        `📦 *Rincian Pesanan:*\n` +
-        `• *Produk:* ${orderTitle}\n` +
-        `• *Jumlah:* ${order.itemCount} item\n` +
-        `• *Total Tagihan:* *Rp ${orderAmount.toLocaleString("id-ID")}*\n` +
-        `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
-        `💳 *Silakan selesaikan pembayaran melalui tautan resmi berikut:*\n` +
-        `👉 ${dokuResult.paymentUrl}\n\n` +
-        `_Metode yang didukung: QRIS (BCA, GoPay, OVO, Dana, ShopeePay), Virtual Account Bank, dan Gerai Retail._\n\n` +
-        `✅ Setelah pembayaran berhasil, pesanan Anda akan otomatis diproses!`
-      );
+        return (
+          `🛍️ *Terima kasih atas pesanan Anda, Kak ${pushName}!* 🛍️\n\n` +
+          `📦 *Rincian Pesanan:*\n` +
+          `• *Produk:* ${orderTitle}\n` +
+          `• *Jumlah:* ${order.itemCount} item\n` +
+          `• *Total Tagihan:* *Rp ${orderAmount.toLocaleString("id-ID")}*\n` +
+          `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
+          `💳 *Silakan selesaikan pembayaran melalui tautan resmi berikut:*\n` +
+          `👉 ${dokuResult.paymentUrl}\n\n` +
+          `_Metode yang didukung: QRIS (BCA, GoPay, OVO, Dana, ShopeePay), Virtual Account Bank, dan Gerai Retail._\n\n` +
+          `✅ Setelah pembayaran berhasil, pesanan Anda akan otomatis diproses!`
+        );
+      } else {
+        // Kasus 2: Pesanan katalog dengan estimasi harga Rp 0 (belum ada harga di katalog)
+        await broadcastToAdmins(env,
+          `🛒 *PESANAN KATALOG BARU DARI WHATSAPP!*\n\n` +
+          `• *Pelanggan:* *${pushName}* (\`+${fromPhone || effectivePhone}\`)\n` +
+          `• *Pesanan:* ${orderTitle} (${order.itemCount} item)\n` +
+          `• *Catatan:* ${order.note || "-"}\n` +
+          `• *Estimasi Total:* *Rp 0* (Harga belum dicantumkan di katalog)\n\n` +
+          `💡 *Kirimkan Tagihan ke Pelanggan:*\n` +
+          `Gunakan perintah di bawah ini untuk membuat dan mengirim link bayar DOKU langsung ke WhatsApp pelanggan:\n` +
+          `\`/tagih ${fromPhone || effectivePhone} <nominal> ${orderTitle}\``
+        );
+
+        return (
+          `🛍️ *Halo Kak ${pushName}, pesanan katalog Anda telah kami terima!* 🛍️\n\n` +
+          `📦 *Rincian Pesanan:*\n` +
+          `• *Produk:* ${orderTitle}\n` +
+          `• *Jumlah:* ${order.itemCount} item\n` +
+          (order.note ? `• *Catatan:* ${order.note}\n` : "") +
+          `• *Estimasi Total:* Menunggu konfirmasi toko\n\n` +
+          `Tim kami sedang memeriksa ketersediaan produk dan akan segera mengirimkan total tagihan serta link pembayaran resmi ke chat ini. Mohon ditunggu ya! 🙏`
+        );
+      }
     }
 
     const lowerText = text.toLowerCase();
