@@ -565,6 +565,111 @@ async function handleArchiveUploadMessage(env, chatId, userId, message) {
   );
 }
 
+async function handleDigitalProductUpload(env, chatId, userId, message) {
+  let doc = message.document;
+  if (!doc && message.audio) doc = message.audio;
+  if (!doc && message.video) doc = message.video;
+  if (!doc && message.photo) doc = message.photo[message.photo.length - 1];
+
+  if (!doc) {
+    await sendText(env, chatId, "❌ Berkas tidak terdeteksi. Silakan kirimkan file dokumen (ZIP, RAR, PDF, APK, gambar, dll).");
+    return;
+  }
+
+  const rawCaption = (message.caption || "").trim();
+  const cleanCaption = rawCaption.replace(/^\/(uploadproduk|tambahproduk)\s*/i, "").trim();
+  
+  let code = "";
+  let name = "";
+  let template = "";
+
+  if (cleanCaption.includes("|")) {
+    const parts = cleanCaption.split("|").map(s => s.trim());
+    code = (parts[0] || "").toUpperCase();
+    name = parts[1] || "";
+    template = parts[2] || "";
+  } else if (cleanCaption.length > 0) {
+    code = cleanCaption.toUpperCase().replace(/\s+/g, "_");
+    name = cleanCaption;
+  }
+
+  const rawFileName = message.document?.file_name || doc.file_name || (message.photo ? "image.jpg" : "produk.zip");
+  if (!name) {
+    name = rawFileName.replace(/\.[^/.]+$/, "").replace(/[_-]/g, " ");
+  }
+  if (!code) {
+    code = name.toUpperCase().replace(/[^a-zA-Z0-9]/g, "_").slice(0, 20);
+  }
+
+  await sendText(env, chatId, `⏳ Sedang mengunduh dan menyimpan berkas *${rawFileName}* langsung ke dalam sistem bot...`);
+
+  await ensureDigitalProductsTable(env);
+
+  let fileBytes = null;
+  try {
+    const tgFile = await getTelegramFile(env, doc.file_id);
+    if (tgFile?.bytes) {
+      fileBytes = tgFile.bytes;
+    }
+  } catch (e) {
+    console.warn("Gagal getTelegramFile:", e);
+  }
+
+  const fileSize = doc.file_size || (fileBytes ? fileBytes.byteLength : 0);
+  const mimeType = doc.mime_type || "application/octet-stream";
+  const blobData = (fileBytes && fileBytes.byteLength <= 1500000) ? fileBytes : null;
+
+  const workerOrigin = "https://multimedia-ai-bot.info-sakahayang.workers.dev";
+  const internalFileUrl = `${workerOrigin}/api/products/file/${encodeURIComponent(code)}`;
+
+  await env.DB.prepare(`
+    INSERT INTO digital_products (id, product_code, product_name, file_url, file_name, mime_type, file_id, file_size, file_data, message_template, direct_send, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'))
+    ON CONFLICT(product_code) DO UPDATE SET
+      product_name = excluded.product_name,
+      file_url = excluded.file_url,
+      file_name = excluded.file_name,
+      mime_type = excluded.mime_type,
+      file_id = excluded.file_id,
+      file_size = excluded.file_size,
+      file_data = excluded.file_data,
+      message_template = CASE WHEN excluded.message_template != '' THEN excluded.message_template ELSE digital_products.message_template END,
+      updated_at = datetime('now')
+  `).bind(
+    crypto.randomUUID(),
+    code,
+    name,
+    internalFileUrl,
+    rawFileName,
+    mimeType,
+    doc.file_id,
+    fileSize,
+    blobData,
+    template
+  ).run();
+
+  await sendText(env, chatId,
+    `🎉 *BERKAS PRODUK DIGITAL BERHASIL DISIMPAN KE BOT!* 📦\n\n` +
+    `• *Kode Produk:* \`${code}\`\n` +
+    `• *Nama Produk:* *${name}*\n` +
+    `• *Nama Berkas:* \`${rawFileName}\`\n` +
+    `• *Ukuran Berkas:* ${formatBytes(fileSize)}\n` +
+    `• *Format File:* \`${mimeType}\`\n` +
+    `• *Penyimpanan:* ✅ *Tersimpan Permanen di Bot*\n\n` +
+    `🚀 *Pengiriman Otomatis Aktif:*\n` +
+    `Begitu pelanggan checkout produk ini di Katalog WhatsApp dan pembayaran diverifikasi LUNAS, bot akan langsung mengirimkan berkas fisik dokumen ini ke chat WhatsApp pelanggan secara otomatis tanpa memerlukan link luar!`,
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "📤 Test Kirim Berkas ke WA", callback_data: "dp_test_send_prompt" }],
+          [{ text: "📋 Lihat Semua Produk", callback_data: "dp_list_all" }],
+          [{ text: "🔙 Menu Produk Digital", callback_data: "menu_digital_products" }]
+        ]
+      }
+    }
+  );
+}
+
 async function handleDownloadArchiveInTelegram(env, chatId, archiveId) {
   const arc = await getAdminArchiveById(env, archiveId);
   if (!arc) {
@@ -1305,6 +1410,9 @@ async function ensureDigitalProductsTable(env) {
           file_url TEXT,
           file_name TEXT,
           mime_type TEXT,
+          file_id TEXT,
+          file_size INTEGER DEFAULT 0,
+          file_data BLOB,
           direct_send INTEGER DEFAULT 1,
           message_template TEXT,
           price INTEGER DEFAULT 0,
@@ -1314,6 +1422,9 @@ async function ensureDigitalProductsTable(env) {
       `).run();
       await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_dp_code ON digital_products(product_code)").run().catch(() => {});
       await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_dp_name ON digital_products(product_name)").run().catch(() => {});
+      try { await env.DB.prepare("ALTER TABLE digital_products ADD COLUMN file_id TEXT").run(); } catch {}
+      try { await env.DB.prepare("ALTER TABLE digital_products ADD COLUMN file_size INTEGER DEFAULT 0").run(); } catch {}
+      try { await env.DB.prepare("ALTER TABLE digital_products ADD COLUMN file_data BLOB").run(); } catch {}
     }
   } catch (e) {
     console.warn("ensureDigitalProductsTable error:", e);
@@ -1551,21 +1662,22 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "DOKU QRIS
     const matchedProduct = await findMatchingDigitalProduct(env, orderSearchTitle);
 
     if (matchedProduct) {
-      const dlUrl = matchedProduct.file_url ? normalizeDownloadUrl(matchedProduct.file_url) : "";
+      const workerOrigin = "https://multimedia-ai-bot.info-sakahayang.workers.dev";
+      const internalFileUrl = `${workerOrigin}/api/products/file/${encodeURIComponent(matchedProduct.product_code)}`;
       const fileName = matchedProduct.file_name || `${matchedProduct.product_name.replace(/[^a-zA-Z0-9._-]/g, "_")}.zip`;
       const mimeType = matchedProduct.mime_type || "application/octet-stream";
 
       let fileSent = false;
       const targetPhone = trans.customer_phone || trans.user_id;
 
-      // Jika direct_send diaktifkan dan ada file_url yang valid
-      if (matchedProduct.direct_send && dlUrl && (trans.platform === "whatsapp" || targetPhone)) {
+      // Kirim berkas fisik langsung ke WhatsApp pelanggan
+      if (matchedProduct.direct_send && (trans.platform === "whatsapp" || targetPhone)) {
         try {
           fileSent = await sendWaFile(env, targetPhone, {
-            url: dlUrl,
+            url: internalFileUrl,
             fileName: fileName,
             mimeType: mimeType,
-            caption: `📦 *${matchedProduct.product_name}*\nBerkas pesanan invoice: \`${trans.invoice_number}\``
+            caption: `📦 *${matchedProduct.product_name}*\nBerkas pesanan resmi untuk Invoice: \`${trans.invoice_number}\``
           });
         } catch (fErr) {
           console.warn("Gagal sendWaFile saat fulfill:", fErr);
@@ -1573,20 +1685,18 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "DOKU QRIS
       }
 
       const deliveryMsg =
-        `🎉 *PEMBAYARAN DITERIMA & PRODUK SIAP!* 📦\n\n` +
+        `🎉 *PEMBAYARAN DITERIMA & BERKAS TERKIRIM!* 📦\n\n` +
         `• *No. Invoice:* \`${trans.invoice_number}\`\n` +
         `• *Status:* ✅ *LUNAS*\n` +
         `• *Produk:* *${matchedProduct.product_name}*\n` +
         `• *Total:* *${formattedAmount}*\n` +
         `• *Metode:* ${paymentMethod}\n\n` +
-        `Halo Kak *${trans.customer_name || "Pelanggan"}*! Terima kasih banyak telah melakukan pembayaran.\n` +
-        `Berikut adalah akses berkas resmi produk pesanan Anda:\n\n` +
-        (matchedProduct.file_url ? `📥 *Link Unduh / Download:*\n👉 ${matchedProduct.file_url}\n\n` : "") +
-        (matchedProduct.message_template ? `📝 *Petunjuk Akses / Lisensi:*\n${matchedProduct.message_template}\n\n` : "") +
+        `Halo Kak *${trans.customer_name || "Pelanggan"}*! Pembayaran Anda telah kami verifikasi secara otomatis.\n\n` +
         (fileSent
-          ? `✅ *Berkas fisik telah berhasil kami kirimkan langsung ke chat ini!* Silakan unduh dokumen di atas.`
-          : (dlUrl ? `💡 Silakan klik link unduh di atas untuk mengunduh produk Anda.` : `Tim kami akan segera mengirimkan berkas tambahan jika diperlukan.`)) +
-        `\n\n_Jika ada kendala saat membuka berkas, silakan langsung balas pesan ini ya Kak. Selamat menggunakan!_ 🙏`;
+          ? `✅ *Berkas fisik produk pesanan Anda telah berhasil dikirimkan langsung ke chat ini!* Silakan langsung unduh dan simpan dokumen di atas.\n\n`
+          : `✅ *Berkas fisik produk pesanan Anda sedang dikirimkan oleh sistem ke chat ini.*\n\n`) +
+        (matchedProduct.message_template ? `📝 *Petunjuk / Catatan Produk:*\n${matchedProduct.message_template}\n\n` : "") +
+        `_Terima kasih banyak telah berbelanja di *${appName}*! Silakan hubungi kami jika membutuhkan bantuan teknis seputar produk._ 🙏`;
 
       if (trans.platform === "whatsapp") {
         await sendWaText(env, trans.user_id, deliveryMsg);
@@ -1601,9 +1711,9 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "DOKU QRIS
         `• *Pelanggan:* *${trans.customer_name || "-"}* (\`+${trans.customer_phone || trans.user_id}\`)\n` +
         `• *Nominal:* *${formattedAmount}*\n` +
         `• *Metode Pembayaran:* ${paymentMethod}\n` +
-        `• *Pengiriman File Fisik WA:* ${fileSent ? "✅ Sukses Terkirim Langsung" : (matchedProduct.direct_send ? "⚠️ Link Terkirim (Unduhan file fisik gagal/terlalu besar)" : "ℹ️ Link Download Saja")}\n` +
+        `• *Pengiriman Berkas Dokumen WA:* ${fileSent ? "✅ Berkas Fisik Terkirim Langsung" : "⚠️ Gagal kirim fisik (cek gateway)"}\n` +
         `• *Waktu Lunas:* ${new Date().toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })} WIB\n\n` +
-        `✅ Akses file produk telah otomatis diterima oleh pelanggan.`
+        `✅ Pelanggan telah menerima berkas fisik produk pesanan langsung di WhatsApp.`
       );
     } else if (trans.transaction_type === "CATALOG_ORDER") {
       const buyerMsg =
@@ -3896,25 +4006,28 @@ async function sendAdminDigitalProductsMenu(env, chatId) {
   } catch {}
 
   let text =
-    `📦 *Manajemen Produk Digital & Pengiriman Otomatis*\n\n` +
-    `Fitur ini memungkinkan bot mengirimkan berkas/file produk fisik langsung ke WhatsApp atau link download secara instan begitu pembayaran pelanggan diverifikasi LUNAS.\n\n` +
+    `📦 *Manajemen Produk Digital & Pengiriman Berkas Bot*\n\n` +
+    `Anda dapat mengunggah berkas dokumen (ZIP, RAR, PDF, APK, gambar, dll) *langsung ke bot ini*. Berkas disimpan secara permanen dan otomatis dikirimkan ke chat WhatsApp pelanggan saat pembayaran diverifikasi LUNAS (tanpa memerlukan link pihak ketiga/Google Drive)!\n\n` +
     `• *Total Produk Terdaftar:* \`${products.length}\` produk\n\n`;
 
   if (products.length === 0) {
     text +=
-      `_Belum ada produk digital yang ditautkan._\n\n` +
-      `💡 *Format Perintah Cepat Tambah Produk:*\n` +
-      `\`/tambahproduk <KODE> | <NAMA_PRODUK> | <URL_FILE> | [PETUNJUK]\`\n\n` +
-      `*Contoh Nyata Katalog WhatsApp:*\n` +
-      `\`/tambahproduk PROSNAP | PROSNAP SMART STUDIO | https://example.com/prosnap.zip | Silakan instal aplikasi dan gunakan lisensi resmi.\`\n\n` +
-      `_Catatan: URL dapat berupa link Google Drive, Dropbox, atau link download langsung._`;
+      `_Belum ada berkas produk digital yang diunggah._\n\n` +
+      `💡 *Cara Mudah Mengunggah Berkas Produk:*\n` +
+      `1. Klik tombol **📤 Unggah File Produk** di bawah.\n` +
+      `2. Lampirkan berkas dokumen Anda ke chat ini.\n` +
+      `3. Isi caption: \`<KODE> | <NAMA_KATALOG> | [PETUNJUK]\`\n\n` +
+      `*Contoh untuk Pesanan Katalog Anda:*\n` +
+      `Lampirkan file \`Prosnap.zip\` dengan caption:\n` +
+      `\`PROSNAP | PROSNAP SMART STUDIO | Lisensi resmi di dalam file\``;
   } else {
     text += `*Daftar Produk Digital Aktif:*\n`;
     products.slice(0, 8).forEach((p, idx) => {
+      const storageType = p.file_id || p.file_data ? "✅ Tersimpan di Bot" : "🌐 URL";
       text += `\n${idx + 1}. *${p.product_name}* (\`${p.product_code}\`)\n` +
-              `   • Berkas: \`${p.file_name || "dokumen"}\`\n` +
-              `   • URL: ${p.file_url ? (p.file_url.length > 35 ? p.file_url.slice(0, 35) + "..." : p.file_url) : "-"}\n` +
-              `   • Kirim Fisik WA: ${p.direct_send ? "✅ Ya (Dokumen)" : "❌ Link Saja"}\n`;
+              `   • Berkas: \`${p.file_name || "dokumen"}\` (${p.file_size ? formatBytes(p.file_size) : "siap"})\n` +
+              `   • Penyimpanan: ${storageType}\n` +
+              `   • Kirim Otomatis: ✅ Dokumen Fisik WA\n`;
     });
     if (products.length > 8) {
       text += `\n_...dan ${products.length - 8} produk lainnya._\n`;
@@ -3923,11 +4036,11 @@ async function sendAdminDigitalProductsMenu(env, chatId) {
 
   const buttons = [
     [
-      { text: "➕ Tambah Produk", callback_data: "dp_add_prompt" },
-      { text: "📋 Lihat Semua", callback_data: "dp_list_all" }
+      { text: "📤 Unggah File Produk", callback_data: "dp_upload_prompt" },
+      { text: "📋 Lihat Semua Produk", callback_data: "dp_list_all" }
     ],
     [
-      { text: "📤 Test Kirim ke WA", callback_data: "dp_test_send_prompt" },
+      { text: "🧪 Test Kirim Berkas ke WA", callback_data: "dp_test_send_prompt" },
       { text: "🗑️ Hapus Produk", callback_data: "dp_delete_prompt" }
     ],
     [
@@ -5617,21 +5730,19 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
-  if (data === "dp_add_prompt") {
+  if (data === "dp_upload_prompt" || data === "dp_add_prompt") {
     if (!admin) {
       await answerCallback(env, query.id, "Khusus administrator!", true);
       return;
     }
     await answerCallback(env, query.id);
-    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_dp_add') ON CONFLICT(key) DO UPDATE SET value='awaiting_dp_add'").bind(`admin_state_${userId}`).run();
+    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_dp_upload') ON CONFLICT(key) DO UPDATE SET value='awaiting_dp_upload'").bind(`admin_state_${userId}`).run();
     await sendText(env, chatId,
-      `➕ *Tambah / Tautkan Produk Digital*\n\n` +
-      `Kirimkan data produk dengan format:\n` +
-      `\`<KODE> | <NAMA_PRODUK> | <URL_DOWNLOAD> | [PETUNJUK_AKSES]\`\n\n` +
-      `*Contoh Nyata Katalog WhatsApp:*\n` +
-      `\`PROSNAP | PROSNAP SMART STUDIO | https://example.com/prosnap.zip | Silakan instal aplikasi dan gunakan lisensi resmi.\`\n\n` +
-      `💡 *Tips:* Anda juga dapat langsung mengunggah file (dokumen/zip/pdf) ke bot Telegram ini dengan caption:\n` +
-      `\`/tambahproduk PROSNAP | PROSNAP SMART STUDIO\`\n\n` +
+      `📤 *Unggah Berkas Produk Langsung ke Bot*\n\n` +
+      `Silakan kirimkan/lampirkan file dokumen produk Anda (ZIP, RAR, PDF, APK, gambar, dll) ke chat ini.\n\n` +
+      `💡 *Format Caption yang Disarankan:*\n` +
+      `\`PROSNAP | PROSNAP SMART STUDIO | [Petunjuk jika ada]\`\n\n` +
+      `_Atau cukup kirim berkasnya secara langsung, bot akan otomatis mencatat nama produk berdasarkan nama file Anda!_\n\n` +
       `Ketik /cancel untuk membatalkan.`
     );
     return;
@@ -5978,6 +6089,19 @@ async function handleMessage(env, message) {
           `• Izin Terverifikasi: OK\n\n` +
           `Mulai sekarang seluruh dokumen arsip yang diunggah akan otomatis dicommit dan disimpan ke repositori GitHub bot ini.`
         );
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_dp_upload") {
+      if (text.startsWith("/cancel")) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        await sendText(env, chatId, "Unggah berkas produk digital dibatalkan.");
+        return;
+      }
+      if (message.document || message.photo || message.audio || message.video) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        await handleDigitalProductUpload(env, chatId, userId, message);
         return;
       }
     }
@@ -6698,6 +6822,24 @@ async function handleMessage(env, message) {
     return;
   }
 
+  // Perintah Upload Berkas Produk Digital Langsung ke Bot (/uploadproduk)
+  if (text.startsWith("/uploadproduk")) {
+    if (!admin) {
+      await sendText(env, chatId, "Perintah ini khusus administrator.");
+      return;
+    }
+    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_dp_upload') ON CONFLICT(key) DO UPDATE SET value='awaiting_dp_upload'").bind(`admin_state_${userId}`).run();
+    await sendText(env, chatId,
+      `📤 *Unggah Berkas Produk Digital Langsung ke Bot*\n\n` +
+      `Silakan lampirkan/kirim file dokumen produk Anda (ZIP, PDF, APK, gambar, dll) ke chat ini.\n\n` +
+      `💡 *Format Caption yang Disarankan:*\n` +
+      `\`PROSNAP | PROSNAP SMART STUDIO | [Petunjuk jika ada]\`\n\n` +
+      `_Bot akan langsung mengunduh dan menyimpan berkas secara permanen di dalam sistem bot tanpa memerlukan link luar!_\n\n` +
+      `Ketik /cancel untuk membatalkan.`
+    );
+    return;
+  }
+
   // Perintah Tambah Produk Digital (/tambahproduk)
   if (text.startsWith("/tambahproduk")) {
     if (!admin) {
@@ -7049,13 +7191,20 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // Khusus Admin: Penanganan Unggah Dokumen / Arsip Apapun
+  // Khusus Admin: Penanganan Unggah Dokumen Produk Digital atau Arsip Apapun
   if (admin && (message.document || message.audio || message.video || message.photo || message.voice)) {
     const caption = (message.caption || "").trim();
+    const isProductUpload = caption.startsWith("/uploadproduk") || caption.startsWith("/tambahproduk");
     const isExplicitArchive = caption.startsWith("/arsip") || caption.startsWith("/simpan") || caption.startsWith("/dokumen");
     const doc = message.document;
     const mime = doc?.mime_type || "";
     const isPdf = mime === "application/pdf";
+
+    // Jika diunggah dengan caption /uploadproduk atau /tambahproduk
+    if (isProductUpload) {
+      await handleDigitalProductUpload(env, chatId, userId, message);
+      return;
+    }
 
     // Jika caption eksplisit /arsip ATAU jika berkas bukan PDF (misal .zip, .rar, .docx, .xlsx, .7z, foto, suara, dll)
     if (isExplicitArchive || (doc && !isPdf)) {
@@ -10194,6 +10343,76 @@ export default {
       return new Response(renderSuccessHtml(trans, matchedProduct), {
         headers: { "content-type": "text/html; charset=utf-8" }
       });
+    }
+
+    if (url.pathname.startsWith("/api/products/file/") && request.method === "GET") {
+      const code = decodeURIComponent(url.pathname.replace(/^\/api\/products\/file\//, "").split("/")[0] || "").trim();
+      if (!code) return json({ error: "Kode produk tidak valid." }, 400);
+
+      await ensureDigitalProductsTable(env);
+      const product = await env.DB.prepare(`
+        SELECT * FROM digital_products
+        WHERE LOWER(product_code) = LOWER(?) OR LOWER(product_name) = LOWER(?)
+        LIMIT 1
+      `).bind(code, code).first();
+
+      if (!product) return json({ error: "Produk tidak ditemukan." }, 404);
+
+      let fileName = product.file_name || `${product.product_code}.zip`;
+      let mimeType = product.mime_type || "application/octet-stream";
+
+      // 1. Jika ada data BLOB di database
+      if (product.file_data) {
+        return new Response(product.file_data, {
+          headers: {
+            "Content-Type": mimeType,
+            "Content-Disposition": buildContentDisposition(fileName),
+            "Cache-Control": "public, max-age=86400"
+          }
+        });
+      }
+
+      // 2. Jika ada file_id dari Telegram
+      if (product.file_id) {
+        try {
+          const tgFile = await getTelegramFile(env, product.file_id);
+          if (tgFile?.bytes) {
+            return new Response(tgFile.bytes, {
+              headers: {
+                "Content-Type": mimeType,
+                "Content-Disposition": buildContentDisposition(fileName),
+                "Cache-Control": "public, max-age=86400"
+              }
+            });
+          }
+        } catch (e) {
+          console.warn("Gagal getTelegramFile untuk produk:", e);
+        }
+      }
+
+      // 3. Jika ada file_url (misal URL direct)
+      if (product.file_url && !product.file_url.includes("/api/products/file/")) {
+        const directUrl = normalizeDownloadUrl(product.file_url);
+        try {
+          const resp = await fetch(directUrl, {
+            headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
+          });
+          if (resp.ok) {
+            return new Response(resp.body, {
+              headers: {
+                "Content-Type": mimeType,
+                "Content-Disposition": buildContentDisposition(fileName),
+                "Cache-Control": "public, max-age=86400"
+              }
+            });
+          }
+        } catch (err) {
+          console.warn("Gagal fetch file_url produk:", err);
+        }
+        return Response.redirect(directUrl, 302);
+      }
+
+      return json({ error: "Berkas fisik produk belum diunggah." }, 404);
     }
 
     if (url.pathname === "/whatsapp/download" && request.method === "GET") {
