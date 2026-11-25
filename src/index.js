@@ -2369,18 +2369,26 @@ async function scrapeManagedWebsite(site, env = null) {
           const apiFetches = safeApiToCall.slice(0, 3).map(async apiUrl => {
             try {
               let callUrl = apiUrl;
-              if (apiUrl.includes("laporan-ketidakhadiran-guru") || apiUrl.includes("laporan-absensi-guru")) {
+              if (apiUrl.includes("laporan-ketidakhadiran-guru") || apiUrl.includes("laporan-absensi-guru") || apiUrl.includes("laporan-ketidakhadiran-siswa") || apiUrl.includes("laporan-absensi-siswa")) {
                 const u = new URL(apiUrl);
-                if (!u.search) u.search = "?date_from=&date_to=&status_absensi=&kelas=&mapel=&tahun=";
+                if (!u.search) {
+                  const now = new Date();
+                  const to = now.toISOString().slice(0, 10);
+                  const fromDate = new Date(now.getTime() - 14 * 86400000);
+                  const from = fromDate.toISOString().slice(0, 10);
+                  u.search = `?date_from=${from}&date_to=${to}&status_absensi=&kelas=&mapel=&tahun=`;
+                }
                 callUrl = u.href;
               }
               const apiRes = await fetch(callUrl, {
                 headers: {
                   ...fetchHeaders,
                   "Accept": "application/json, text/javascript, */*; q=0.01",
-                  "X-Requested-With": "XMLHttpRequest"
+                  "X-Requested-With": "XMLHttpRequest",
+                  "Referer": effectiveTargetUrl,
+                  "Origin": origin
                 },
-                signal: AbortSignal.timeout(7000)
+                signal: AbortSignal.timeout(8000)
               });
               if (apiRes.ok) {
                 const apiJson = await apiRes.json().catch(() => null);
