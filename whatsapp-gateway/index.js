@@ -44,6 +44,10 @@ function saveMessageToCache(keyId, message) {
   }
 }
 
+// In-memory mapping JID Phone <-> LID untuk resolusi routing pesan keluar yang konsisten (mencegah session mismatch)
+const phoneToLid = new Map();
+const lidToPhone = new Map();
+
 // In-memory retry counter cache (diperlukan Baileys untuk menangani retry receipt enkripsi E2EE)
 const retryCounterMap = new Map();
 const msgRetryCounterCache = {
@@ -479,49 +483,22 @@ class WhatsAppSession {
 
           const phone = realPhone || senderLid || jid.split("@")[0].split(":")[0];
           const pushName = m.pushName || "Pengguna WhatsApp";
-          logger.info({ session: this.id, from: phone, realPhone, lid: senderLid, text: messageText, isOrder: !!orderData }, `[${this.name}] Pesan WhatsApp masuk`);
+          logger.info({ session: this.id, from: phone, realPhone, lid: senderLid, jid, text: messageText, isOrder: !!orderData }, `[${this.name}] Pesan WhatsApp masuk`);
 
-          // Tentukan targetJid pengiriman:
-          // PENTING: Jika nomor telepon asli diketahui, SELALU kirim ke @s.whatsapp.net!
-          // Mengirim balasan langsung ke format @lid di Baileys menyebabkan isu enkripsi Signal
-          // sehingga penerima melihat "Menunggu pesan ini / Waiting for this message".
-          let targetJid = jid;
-          if (realPhone) {
-            targetJid = `${realPhone}@s.whatsapp.net`;
+          // Catat pemetaan phone <-> LID untuk pengiriman pesan keluar berikutnya
+          if (realPhone && senderLid) {
+            phoneToLid.set(realPhone, `${senderLid}@lid`);
+            lidToPhone.set(`${senderLid}@lid`, realPhone);
           }
 
-          // Buat quote option yang aman dan konsisten dengan targetJid
-          let quoteOption = undefined;
-          if (!orderData && m.message) {
-            quoteOption = {
-              quoted: {
-                key: {
-                  id: m.key.id,
-                  remoteJid: targetJid,
-                  fromMe: false,
-                  participant: undefined
-                },
-                message: m.message
-              }
-            };
-          }
+          // PENTING: Untuk membalas pesan masuk, SELALU kirim ke JID asal (m.key.remoteJid)!
+          // JANGAN PERNAH mengubah @lid menjadi @s.whatsapp.net saat membalas pesan masuk!
+          // Mengubah JID menyebabkan Signal session mismatch pada pesan kedua dan seterusnya sehingga penerima
+          // melihat 'Menunggu pesan ini / Waiting for this message' (Baileys Issue #1744 / #1739).
+          const targetJid = jid;
 
-          // Pembantu pengiriman pesan yang aman (otomatis coba tanpa quote bila ada issue enkripsi)
-          const safeSend = async (content, opt) => {
-            try {
-              return await this.sock.sendMessage(targetJid, content, opt);
-            } catch (err) {
-              if (opt?.quoted) {
-                logger.warn({ session: this.id, to: targetJid, err: err.message }, `[${this.name}] Mengirim ulang tanpa context quoted`);
-                return await this.sock.sendMessage(targetJid, content);
-              }
-              if (targetJid !== jid) {
-                logger.warn({ session: this.id, to: jid, err: err.message }, `[${this.name}] Mengirim ulang ke JID awal`);
-                return await this.sock.sendMessage(jid, content);
-              }
-              throw err;
-            }
-          };
+          // Simpan creds sebelum proses async untuk mengamankan state ratchet terbaru
+          try { await saveCreds(); } catch {}
 
           // Kirim indikator sedang mengetik
           try {
@@ -550,6 +527,9 @@ class WhatsAppSession {
             await this.sock.sendPresenceUpdate("paused", targetJid);
           } catch {}
 
+          // Simpan creds kembali jika ada perubahan setelah pemanggilan worker
+          try { await saveCreds(); } catch {}
+
           // Jika worker mengembalikan berkas dokumen fisik:
           if (workerRes?.file) {
             try {
@@ -572,34 +552,38 @@ class WhatsAppSession {
                 const name = fileInfo.fileName || fileInfo.filename || "dokumen";
                 const caption = fileInfo.caption || workerRes.reply || "";
 
-                const sentFile = await safeSend({
+                const sentFile = await this.sock.sendMessage(targetJid, {
                   document: fileBuffer,
                   mimetype: mime,
                   fileName: name,
                   caption: caption
-                }, quoteOption);
+                });
                 if (sentFile?.key?.id && sentFile.message) saveMessageToCache(sentFile.key.id, sentFile.message);
-                logger.info({ session: this.id, to: phone, file: name, bytes: fileBuffer.length }, `🎉 [${this.name}] Berkas fisik dokumen berhasil dikirim ke WhatsApp!`);
+                try { await saveCreds(); } catch {}
+                logger.info({ session: this.id, to: targetJid, file: name, bytes: fileBuffer.length }, `🎉 [${this.name}] Berkas fisik dokumen berhasil dikirim ke WhatsApp!`);
               } else if (workerRes.reply) {
-                const sentMsg = await safeSend({ text: workerRes.reply }, quoteOption);
+                const sentMsg = await this.sock.sendMessage(targetJid, { text: workerRes.reply });
                 if (sentMsg?.key?.id && sentMsg.message) saveMessageToCache(sentMsg.key.id, sentMsg.message);
+                try { await saveCreds(); } catch {}
               }
             } catch (fileErr) {
-              logger.error({ session: this.id, err: fileErr.message, to: phone }, `[${this.name}] Gagal mengirim berkas fisik ke WhatsApp`);
+              logger.error({ session: this.id, err: fileErr.message, to: targetJid }, `[${this.name}] Gagal mengirim berkas fisik ke WhatsApp`);
               if (workerRes.reply) {
                 try {
-                  const sentFallback = await safeSend({ text: workerRes.reply });
+                  const sentFallback = await this.sock.sendMessage(targetJid, { text: workerRes.reply });
                   if (sentFallback?.key?.id && sentFallback.message) saveMessageToCache(sentFallback.key.id, sentFallback.message);
+                  try { await saveCreds(); } catch {}
                 } catch {}
               }
             }
           } else if (workerRes?.reply) {
             try {
-              const sentMsg = await safeSend({ text: workerRes.reply }, quoteOption);
+              const sentMsg = await this.sock.sendMessage(targetJid, { text: workerRes.reply });
               if (sentMsg?.key?.id && sentMsg.message) saveMessageToCache(sentMsg.key.id, sentMsg.message);
-              logger.info({ session: this.id, to: phone }, `[${this.name}] Jawaban AI berhasil dikirim ke WhatsApp`);
+              try { await saveCreds(); } catch {}
+              logger.info({ session: this.id, to: targetJid }, `[${this.name}] Jawaban AI berhasil dikirim ke WhatsApp`);
             } catch (sendErr) {
-              logger.error({ session: this.id, sendErr: sendErr.message, to: phone }, `[${this.name}] Gagal mengirim balasan ke WhatsApp`);
+              logger.error({ session: this.id, sendErr: sendErr.message, to: targetJid }, `[${this.name}] Gagal mengirim balasan ke WhatsApp`);
             }
           } else {
             logger.warn({ session: this.id, workerRes }, `[${this.name}] Worker tidak mengembalikan reply untuk pesan WhatsApp`);
@@ -610,6 +594,37 @@ class WhatsAppSession {
     } catch (err) {
       logger.error({ session: this.id, err: err.message }, `[${this.name}] Gagal menghubungkan Baileys`);
       this.reconnectTimer = setTimeout(() => this.start(), 7000);
+    }
+  }
+
+  /**
+   * Bersihkan file session dan sender-key yang korup tanpa menghapus login (creds.json tetap aman!)
+   * Ini menyelesaikan masalah 'Menunggu pesan ini' jika sebelumnya terjadi session mismatch/collision.
+   */
+  cleanSessionKeys() {
+    try {
+      if (!fs.existsSync(this.dir)) return { ok: false, count: 0 };
+      const files = fs.readdirSync(this.dir);
+      let deletedCount = 0;
+      for (const file of files) {
+        if (file === "creds.json") continue;
+        if (
+          file.startsWith("session-") ||
+          file.startsWith("sender-key-") ||
+          file.startsWith("app-state-sync-key-") ||
+          file.startsWith("pre-key-")
+        ) {
+          try {
+            fs.unlinkSync(path.join(this.dir, file));
+            deletedCount++;
+          } catch {}
+        }
+      }
+      logger.info({ session: this.id, deletedCount }, `[${this.name}] 🧹 Pembersihan session keys selesai (${deletedCount} file dibersihkan, creds.json tetap utuh)`);
+      return { ok: true, count: deletedCount };
+    } catch (err) {
+      logger.error({ session: this.id, err: err.message }, `[${this.name}] Gagal membersihkan session keys`);
+      return { ok: false, error: err.message };
     }
   }
 
@@ -860,21 +875,28 @@ app.post("/send", requireSecret, async (req, res) => {
     return res.status(503).json({ ok: false, error: `${sess.name} belum terhubung` });
   }
 
-  const { to, text } = req.body;
-  if (!to || !text) {
-    return res.status(400).json({ ok: false, error: "Parameter 'to' dan 'text' wajib diisi" });
+  const { to, text, jid: explicitJid } = req.body;
+  if ((!to && !explicitJid) || !text) {
+    return res.status(400).json({ ok: false, error: "Parameter 'to' atau 'jid', dan 'text' wajib diisi" });
   }
 
-  let cleanTo = String(to).replace(/\D/g, "");
-  if (cleanTo.startsWith("0")) cleanTo = "62" + cleanTo.slice(1);
-  const jid = cleanTo + "@s.whatsapp.net";
+  let targetJid = explicitJid;
+  if (!targetJid) {
+    let cleanTo = String(to).replace(/\D/g, "");
+    if (cleanTo.startsWith("0")) cleanTo = "62" + cleanTo.slice(1);
+    if (phoneToLid.has(cleanTo)) {
+      targetJid = phoneToLid.get(cleanTo);
+    } else {
+      targetJid = cleanTo + "@s.whatsapp.net";
+    }
+  }
 
   try {
-    const result = await sess.sock.sendMessage(jid, { text: String(text) });
+    const result = await sess.sock.sendMessage(targetJid, { text: String(text) });
     if (result?.key?.id && result.message) saveMessageToCache(result.key.id, result.message);
-    res.json({ ok: true, session: sess.id, messageId: result.key.id, to: cleanTo });
+    res.json({ ok: true, session: sess.id, messageId: result.key.id, to: targetJid });
   } catch (err) {
-    logger.error({ session: sess.id, err: err.message, to }, "Gagal mengirim pesan via API /send");
+    logger.error({ session: sess.id, err: err.message, targetJid }, "Gagal mengirim pesan via API /send");
     res.status(500).json({ ok: false, error: err.message });
   }
 });
@@ -888,14 +910,21 @@ app.post("/send-file", requireSecret, async (req, res) => {
     return res.status(503).json({ ok: false, error: `${sess.name} belum terhubung` });
   }
 
-  const { to, url, base64, fileName, mimeType, caption } = req.body;
-  if (!to || (!url && !base64)) {
-    return res.status(400).json({ ok: false, error: "Parameter 'to' dan salah satu dari 'url' atau 'base64' wajib diisi" });
+  const { to, url, base64, fileName, mimeType, caption, jid: explicitJid } = req.body;
+  if ((!to && !explicitJid) || (!url && !base64)) {
+    return res.status(400).json({ ok: false, error: "Parameter 'to' atau 'jid', dan salah satu dari 'url' atau 'base64' wajib diisi" });
   }
 
-  let cleanTo = String(to).replace(/\D/g, "");
-  if (cleanTo.startsWith("0")) cleanTo = "62" + cleanTo.slice(1);
-  const jid = cleanTo + "@s.whatsapp.net";
+  let targetJid = explicitJid;
+  if (!targetJid) {
+    let cleanTo = String(to).replace(/\D/g, "");
+    if (cleanTo.startsWith("0")) cleanTo = "62" + cleanTo.slice(1);
+    if (phoneToLid.has(cleanTo)) {
+      targetJid = phoneToLid.get(cleanTo);
+    } else {
+      targetJid = cleanTo + "@s.whatsapp.net";
+    }
+  }
 
   try {
     let buf = null;
@@ -911,16 +940,16 @@ app.post("/send-file", requireSecret, async (req, res) => {
       buf = Buffer.from(base64, "base64");
     }
 
-    const result = await sess.sock.sendMessage(jid, {
+    const result = await sess.sock.sendMessage(targetJid, {
       document: buf,
       mimetype: mimeType || "application/octet-stream",
       fileName: fileName || "dokumen",
       caption: caption || ""
     });
     if (result?.key?.id && result.message) saveMessageToCache(result.key.id, result.message);
-    res.json({ ok: true, session: sess.id, messageId: result.key.id, to: cleanTo });
+    res.json({ ok: true, session: sess.id, messageId: result.key.id, to: targetJid });
   } catch (err) {
-    logger.error({ session: sess.id, err: err.message, to }, "Gagal mengirim file via API /send-file");
+    logger.error({ session: sess.id, err: err.message, targetJid }, "Gagal mengirim file via API /send-file");
     res.status(500).json({ ok: false, error: err.message });
   }
 });
@@ -936,8 +965,12 @@ app.post("/update", requireSecret, async (req, res) => {
     const newCode = await resp.text();
     if (newCode && newCode.includes("@whiskeysockets/baileys")) {
       fs.writeFileSync(__filename, newCode, "utf8");
-      res.json({ ok: true, message: "Gateway berhasil diperbarui! Memulai ulang proses..." });
-      logger.info("Gateway index.js diperbarui dari worker. Memulai ulang...");
+      // Bersihkan session keys korup agar fresh dan langsung bebas error enkripsi (creds.json tetap aman!)
+      for (const s of sessions.values()) {
+        s.cleanSessionKeys();
+      }
+      res.json({ ok: true, message: "Gateway berhasil diperbarui & sesi enkripsi disegarkan! Memulai ulang proses..." });
+      logger.info("Gateway index.js diperbarui dari worker & session keys disegarkan. Memulai ulang...");
       setTimeout(() => process.exit(0), 1000);
       return;
     }
@@ -946,6 +979,23 @@ app.post("/update", requireSecret, async (req, res) => {
     logger.error({ err: err.message }, "Gagal memperbarui gateway");
     res.status(500).json({ ok: false, error: err.message });
   }
+});
+
+/**
+ * Perbaiki sesi enkripsi WhatsApp (Hapus session/sender-keys korup tanpa scan QR ulang!)
+ */
+app.post("/repair", requireSecret, async (req, res) => {
+  const sess = getSession(req);
+  logger.info({ session: sess.id }, `[${sess.name}] Permintaan perbaikan sesi enkripsi diterima`);
+  const result = sess.cleanSessionKeys();
+  await sess.restart();
+  res.json({
+    ok: true,
+    session: sess.id,
+    name: sess.name,
+    message: `Sesi enkripsi ${sess.name} berhasil diperbaiki (${result.count || 0} session keys disegarkan). Akun tetap terhubung tanpa scan QR ulang!`,
+    cleanedFiles: result.count || 0
+  });
 });
 
 /**

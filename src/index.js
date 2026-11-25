@@ -3232,6 +3232,7 @@ async function sendAdminWhatsAppMenu(env, chatId) {
       [{ text: mode === "keyword_only" ? "🔓 Ubah ke Mode Semua Pesan (AI)" : "🔒 Ubah ke Mode Hanya Kata Kunci", callback_data: "wa_toggle_mode" }],
       [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔑 Token ABM", callback_data: "wa_abm_menu" }],
       [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
+      [{ text: "🛠️ Perbaiki Sesi Pesan", callback_data: "wa_repair_session" }],
       [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }, { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }],
       [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
@@ -3256,6 +3257,7 @@ async function sendAdminWhatsAppMenu(env, chatId) {
       [{ text: mode === "keyword_only" ? "🔓 Ubah ke Mode Semua Pesan (AI)" : "🔒 Ubah ke Mode Hanya Kata Kunci", callback_data: "wa_toggle_mode" }],
       [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔑 Token ABM", callback_data: "wa_abm_menu" }],
       [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
+      [{ text: "🛠️ Perbaiki Sesi Pesan", callback_data: "wa_repair_session" }],
       [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }, { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }],
       [{ text: "🔌 Logout WhatsApp Utama", callback_data: "wa_disconnect_default" }],
       [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
@@ -5387,6 +5389,43 @@ async function handleCallbackQuery(env, query) {
         `⚠️ Belum dapat memperbarui otomatis via remote: ${e.message}\n\n` +
         "Silakan jalankan perintah ini di Termux HP Anda untuk memperbarui:\n" +
         "`cd ~/wa-gateway && curl -sL https://multimedia-ai-bot.info-sakahayang.workers.dev/wa/files/index.js -o index.js && bash start.sh`"
+      );
+    }
+    return;
+  }
+
+  // Perbaiki sesi enkripsi WhatsApp (Anti 'Menunggu pesan ini')
+  if (data === "wa_repair_session") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id, "Membersihkan sesi enkripsi...");
+    const config = await getWaGatewayConfig(env);
+    if (!config.url) {
+      await sendText(env, chatId, "URL gateway belum dikonfigurasi.");
+      return;
+    }
+    try {
+      const resp = await fetch(`${config.url.replace(/\/$/, "")}/repair`, {
+        method: "POST",
+        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" }
+      });
+      const resJson = await resp.json();
+      if (resJson.ok) {
+        await sendText(env, chatId,
+          "🛠️ *Sesi Enkripsi WhatsApp Berhasil Disegarkan!*\n\n" +
+          "✅ File session ratchet korup telah dibersihkan secara aman.\n" +
+          "🔒 Kredensial login WhatsApp Anda tetap aman & utuh (tidak perlu scan QR ulang).\n\n" +
+          "Silakan coba tes kirim pesan lagi di WhatsApp sekarang."
+        );
+      } else {
+        await sendText(env, chatId, `⚠️ Gateway merespons: ${resJson.error || "Gagal memperbaiki sesi"}`);
+      }
+    } catch (e) {
+      await sendText(env, chatId,
+        `⚠️ Belum dapat menghubungi gateway: ${e.message}\n\n` +
+        "Pastikan Termux di HP Anda sedang berjalan."
       );
     }
     return;
@@ -8455,6 +8494,39 @@ async function handleMessage(env, message) {
         "Jalankan 1 perintah ini di Termux HP Anda:\n" +
         "`cd ~/wa-gateway && curl -sL https://multimedia-ai-bot.info-sakahayang.workers.dev/wa/files/index.js -o index.js && bash start.sh`"
       );
+    }
+    return;
+  }
+
+  if (text.startsWith("/warepair")) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
+      return;
+    }
+    const config = await getWaGatewayConfig(env);
+    if (!config.url) {
+      await sendText(env, chatId, "URL gateway belum dikonfigurasi.");
+      return;
+    }
+    await sendText(env, chatId, "⏳ Mengirim perintah penyegaran sesi enkripsi ke WhatsApp Gateway di Termux...");
+    try {
+      const resp = await fetch(`${config.url.replace(/\/$/, "")}/repair`, {
+        method: "POST",
+        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" }
+      });
+      const resJson = await resp.json();
+      if (resJson.ok) {
+        await sendText(env, chatId,
+          "🛠️ *Sesi Enkripsi WhatsApp Berhasil Disegarkan!*\n\n" +
+          "✅ File session ratchet korup telah dibersihkan secara aman.\n" +
+          "🔒 Kredensial login WhatsApp Anda tetap aman & utuh (tidak perlu scan QR ulang).\n\n" +
+          "Silakan coba tes kirim pesan lagi di WhatsApp sekarang."
+        );
+      } else {
+        await sendText(env, chatId, `⚠️ Gateway merespons: ${resJson.error || "Gagal memperbaiki sesi"}`);
+      }
+    } catch (e) {
+      await sendText(env, chatId, `⚠️ Belum dapat menghubungi gateway: ${e.message}`);
     }
     return;
   }
