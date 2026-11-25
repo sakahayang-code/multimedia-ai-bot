@@ -32,6 +32,17 @@ const WORKER_WEBHOOK_URL = process.env.WORKER_WEBHOOK_URL || "https://multimedia
 
 const logger = pino({ level: process.env.LOG_LEVEL || "info" });
 
+// In-memory cache pesan untuk menjawab retry request enkripsi (mencegah "Menunggu pesan ini / Waiting for this message")
+const messageCache = new Map();
+function saveMessageToCache(keyId, message) {
+  if (!keyId || !message) return;
+  messageCache.set(keyId, message);
+  if (messageCache.size > 2000) {
+    const oldestKey = messageCache.keys().next().value;
+    messageCache.delete(oldestKey);
+  }
+}
+
 /**
  * Notifikasi event ke Cloudflare Worker Webhook
  */
@@ -192,8 +203,12 @@ class WhatsAppSession {
         retryRequestDelayMs: 500,
         generateHighQualityLinkPreview: false,
         emitOwnEvents: false,
-        fireInitQueries: true,
-        getMessage: async () => undefined
+        getMessage: async (key) => {
+          if (key?.id && messageCache.has(key.id)) {
+            return messageCache.get(key.id);
+          }
+          return undefined;
+        }
       });
 
       this.sock.ev.on("creds.update", async () => {
@@ -354,6 +369,7 @@ class WhatsAppSession {
 
         for (const m of messages) {
           if (m.key.fromMe) continue;
+          if (m.key?.id && m.message) saveMessageToCache(m.key.id, m.message);
           const jid = m.key.remoteJid;
           if (!jid || jid.endsWith("@g.us") || jid.endsWith("@broadcast")) continue;
 
@@ -468,6 +484,9 @@ class WhatsAppSession {
             await this.sock.sendPresenceUpdate("paused", jid);
           } catch {}
 
+          // Hindari quote pada pesanan katalog (orderMessage) agar tidak terjadi konflik stanza enkripsi
+          const quoteOption = orderData ? undefined : { quoted: m };
+
           // Jika worker mengembalikan berkas dokumen fisik:
           if (workerRes?.file) {
             try {
@@ -490,27 +509,31 @@ class WhatsAppSession {
                 const name = fileInfo.fileName || fileInfo.filename || "dokumen";
                 const caption = fileInfo.caption || workerRes.reply || "";
 
-                await this.sock.sendMessage(jid, {
+                const sentFile = await this.sock.sendMessage(jid, {
                   document: fileBuffer,
                   mimetype: mime,
                   fileName: name,
                   caption: caption
-                }, { quoted: m });
+                }, quoteOption);
+                if (sentFile?.key?.id && sentFile.message) saveMessageToCache(sentFile.key.id, sentFile.message);
                 logger.info({ session: this.id, to: phone, file: name, bytes: fileBuffer.length }, `🎉 [${this.name}] Berkas fisik dokumen berhasil dikirim ke WhatsApp!`);
               } else if (workerRes.reply) {
-                await this.sock.sendMessage(jid, { text: workerRes.reply }, { quoted: m });
+                const sentMsg = await this.sock.sendMessage(jid, { text: workerRes.reply }, quoteOption);
+                if (sentMsg?.key?.id && sentMsg.message) saveMessageToCache(sentMsg.key.id, sentMsg.message);
               }
             } catch (fileErr) {
               logger.error({ session: this.id, err: fileErr.message, to: phone }, `[${this.name}] Gagal mengirim berkas fisik ke WhatsApp`);
               if (workerRes.reply) {
                 try {
-                  await this.sock.sendMessage(jid, { text: workerRes.reply }, { quoted: m });
+                  const sentFallback = await this.sock.sendMessage(jid, { text: workerRes.reply }, quoteOption);
+                  if (sentFallback?.key?.id && sentFallback.message) saveMessageToCache(sentFallback.key.id, sentFallback.message);
                 } catch {}
               }
             }
           } else if (workerRes?.reply) {
             try {
-              await this.sock.sendMessage(jid, { text: workerRes.reply }, { quoted: m });
+              const sentMsg = await this.sock.sendMessage(jid, { text: workerRes.reply }, quoteOption);
+              if (sentMsg?.key?.id && sentMsg.message) saveMessageToCache(sentMsg.key.id, sentMsg.message);
               logger.info({ session: this.id, to: phone }, `[${this.name}] Jawaban AI berhasil dikirim ke WhatsApp`);
             } catch (sendErr) {
               logger.error({ session: this.id, sendErr: sendErr.message, to: phone }, `[${this.name}] Gagal mengirim balasan ke WhatsApp`);
@@ -779,6 +802,7 @@ app.post("/send", requireSecret, async (req, res) => {
 
   try {
     const result = await sess.sock.sendMessage(jid, { text: String(text) });
+    if (result?.key?.id && result.message) saveMessageToCache(result.key.id, result.message);
     res.json({ ok: true, session: sess.id, messageId: result.key.id, to: cleanTo });
   } catch (err) {
     logger.error({ session: sess.id, err: err.message, to }, "Gagal mengirim pesan via API /send");
@@ -824,6 +848,7 @@ app.post("/send-file", requireSecret, async (req, res) => {
       fileName: fileName || "dokumen",
       caption: caption || ""
     });
+    if (result?.key?.id && result.message) saveMessageToCache(result.key.id, result.message);
     res.json({ ok: true, session: sess.id, messageId: result.key.id, to: cleanTo });
   } catch (err) {
     logger.error({ session: sess.id, err: err.message, to }, "Gagal mengirim file via API /send-file");

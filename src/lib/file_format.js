@@ -323,10 +323,13 @@ export function normalizeFileMeta({
  * Menjamin file yang diunduh mempertahankan nama dan ekstensi asli.
  */
 export function buildContentDisposition(fileName) {
-  const safeAscii = String(fileName || "dokumen")
+  const clean = String(fileName || "dokumen")
+    .replace(/[\u2010-\u2015]/g, "-")
+    .trim();
+  const safeAscii = clean
     .replace(/["\r\n\\]/g, "_")
     .replace(/[^\x20-\x7E]/g, "_");
-  const encoded = encodeURIComponent(fileName || "dokumen")
+  const encoded = encodeURIComponent(clean)
     .replace(/['()]/g, escape)
     .replace(/\*/g, "%2A");
   return `attachment; filename="${safeAscii}"; filename*=UTF-8''${encoded}`;

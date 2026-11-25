@@ -1973,7 +1973,7 @@ function renderSuccessHtml(trans, matchedProduct = null) {
       <p class="text-xs text-emerald-700 mb-3">
         Berkas produk Anda telah siap. Klik tombol di bawah ini untuk langsung mengunduh ke perangkat Anda:
       </p>
-      <a href="${dlUrl}" target="_blank" rel="noopener noreferrer" class="block w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm rounded-lg text-center shadow-md shadow-emerald-600/20 transition">
+      <a href="${dlUrl}" download="${(matchedProduct.file_name || 'produk.zip').replace(/["\r\n\\]/g, '')}" target="_blank" rel="noopener noreferrer" class="block w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm rounded-lg text-center shadow-md shadow-emerald-600/20 transition">
         📥 Unduh Berkas Sekarang ${matchedProduct.file_name ? `(${matchedProduct.file_name})` : ""}
       </a>
       ${matchedProduct.message_template ? `
@@ -10362,50 +10362,76 @@ export default {
       let fileName = product.file_name || `${product.product_code}.zip`;
       let mimeType = product.mime_type || "application/octet-stream";
 
-      // 1. Jika ada data BLOB di database
-      if (product.file_data) {
-        return new Response(product.file_data, {
-          headers: {
-            "Content-Type": mimeType,
-            "Content-Disposition": buildContentDisposition(fileName),
-            "Cache-Control": "public, max-age=86400"
-          }
-        });
-      }
-
-      // 2. Jika ada file_id dari Telegram
+      // 1. Jika ada file_id dari Telegram (Stream langsung via CDN Telegram - nol CPU, nol RAM, anti error 1102)
       if (product.file_id) {
         try {
-          const tgFile = await getTelegramFile(env, product.file_id);
-          if (tgFile?.bytes) {
-            return new Response(tgFile.bytes, {
-              headers: {
-                "Content-Type": mimeType,
-                "Content-Disposition": buildContentDisposition(fileName),
-                "Cache-Control": "public, max-age=86400"
+          const tgFileMeta = await telegram(env, "getFile", { file_id: product.file_id });
+          if (tgFileMeta?.file_path) {
+            const tgUrl = `https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${tgFileMeta.file_path}`;
+            const upstream = await fetch(tgUrl);
+            if (upstream.ok && upstream.body) {
+              const headers = new Headers();
+              headers.set("Content-Type", mimeType);
+              headers.set("Content-Disposition", buildContentDisposition(fileName));
+              if (upstream.headers.has("Content-Length")) {
+                headers.set("Content-Length", upstream.headers.get("Content-Length"));
+              } else if (tgFileMeta.file_size || product.file_size) {
+                headers.set("Content-Length", String(tgFileMeta.file_size || product.file_size));
               }
-            });
+              headers.set("Cache-Control", "public, max-age=86400");
+              return new Response(upstream.body, { headers });
+            }
           }
         } catch (e) {
-          console.warn("Gagal getTelegramFile untuk produk:", e);
+          console.warn("Gagal streaming file Telegram untuk produk:", e);
         }
       }
 
-      // 3. Jika ada file_url (misal URL direct)
+      // 2. Jika ada data BLOB di database D1 (Konversi aman ke Uint8Array agar V8 tidak crash 1102)
+      if (product.file_data) {
+        try {
+          let u8 = null;
+          if (product.file_data instanceof ArrayBuffer) {
+            u8 = new Uint8Array(product.file_data);
+          } else if (ArrayBuffer.isView(product.file_data)) {
+            u8 = new Uint8Array(product.file_data.buffer, product.file_data.byteOffset, product.file_data.byteLength);
+          } else if (Array.isArray(product.file_data)) {
+            u8 = new Uint8Array(product.file_data);
+          } else if (typeof product.file_data === "string") {
+            const binStr = atob(product.file_data);
+            u8 = new Uint8Array(binStr.length);
+            for (let i = 0; i < binStr.length; i++) u8[i] = binStr.charCodeAt(i);
+          }
+
+          if (u8 && u8.byteLength > 0) {
+            const headers = new Headers();
+            headers.set("Content-Type", mimeType);
+            headers.set("Content-Disposition", buildContentDisposition(fileName));
+            headers.set("Content-Length", String(u8.byteLength));
+            headers.set("Cache-Control", "public, max-age=86400");
+            return new Response(u8, { headers });
+          }
+        } catch (blobErr) {
+          console.warn("Gagal parse BLOB file_data:", blobErr);
+        }
+      }
+
+      // 3. Jika ada file_url (misal URL direct atau cloud)
       if (product.file_url && !product.file_url.includes("/api/products/file/")) {
         const directUrl = normalizeDownloadUrl(product.file_url);
         try {
           const resp = await fetch(directUrl, {
-            headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
+            headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36" }
           });
-          if (resp.ok) {
-            return new Response(resp.body, {
-              headers: {
-                "Content-Type": mimeType,
-                "Content-Disposition": buildContentDisposition(fileName),
-                "Cache-Control": "public, max-age=86400"
-              }
-            });
+          if (resp.ok && resp.body) {
+            const headers = new Headers();
+            headers.set("Content-Type", mimeType);
+            headers.set("Content-Disposition", buildContentDisposition(fileName));
+            if (resp.headers.has("Content-Length")) {
+              headers.set("Content-Length", resp.headers.get("Content-Length"));
+            }
+            headers.set("Cache-Control", "public, max-age=86400");
+            return new Response(resp.body, { headers });
           }
         } catch (err) {
           console.warn("Gagal fetch file_url produk:", err);
