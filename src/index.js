@@ -2771,15 +2771,25 @@ async function handleWhatsAppMessage(env, payload, origin) {
     const lowerText = text.toLowerCase();
 
     // Trigger pembelian kuota lewat chat WhatsApp
-    if (["beli kuota", "topup kuota", "topup", "beli paket", "paket kuota"].includes(lowerText)) {
+    if (["beli kuota", "topup kuota", "topup", "beli paket", "paket kuota"].includes(lowerText) || lowerText.startsWith("beli kuota ") || lowerText.startsWith("topup ")) {
+      const packages = await getQuotaPackages(env);
+      let selected = packages[0] || { id: "50", name: "Paket Hemat", quota: 50, price: 10000 };
+      const words = lowerText.split(/\s+/);
+      if (words.length > 1) {
+        const queryQuota = words[words.length - 1];
+        const match = packages.find(p => String(p.id) === queryQuota || String(p.quota) === queryQuota);
+        if (match) selected = match;
+      }
+      const amount = selected.price;
+      const quotaNum = selected.quota;
+      const label = `${selected.name} (${quotaNum} Kuota AI)`;
       const invoiceNumber = `INV-Q-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
-      const amount = 10000;
       const dokuResult = await createDokuPaymentInvoice(env, {
         invoiceNumber,
         amount,
         customerName: pushName,
         customerPhone: fromPhone || effectivePhone,
-        description: "Topup 100 Kuota AI Gemini",
+        description: `Topup ${label}`,
         callbackUrl: `${workerOrigin}/payment/success?inv=${encodeURIComponent(invoiceNumber)}`
       }, workerOrigin);
 
@@ -2793,17 +2803,23 @@ async function handleWhatsAppMessage(env, payload, origin) {
         pushName,
         fromPhone || effectivePhone,
         amount,
-        JSON.stringify({ package: "100 Kuota AI", amount }),
+        JSON.stringify({ package: label, amount, quota: quotaNum }),
         dokuResult.paymentUrl
       ).run();
 
+      let pkgListMsg = "";
+      if (packages.length > 1) {
+        pkgListMsg = `\n_Pilihan paket lain:_\n` + packages.map(p => `• Ketik *topup ${p.quota}* untuk ${p.name} (Rp ${Number(p.price).toLocaleString("id-ID")})`).join("\n") + "\n\n";
+      }
+
       return (
         `💎 *Top Up Kuota Chat AI Multimediatama* 💎\n\n` +
-        `• *Paket:* 100 Kuota Chat AI Gemini\n` +
-        `• *Harga:* *Rp 10.000*\n` +
+        `• *Paket:* ${selected.name} (${quotaNum} Kuota Pesan AI)\n` +
+        `• *Harga:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
         `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
         `💳 *Bayar Sekarang via QRIS / VA / DOKU:*\n` +
         `👉 ${dokuResult.paymentUrl}\n\n` +
+        pkgListMsg +
         `_Kuota akan langsung ditambahkan otomatis begitu pembayaran berhasil._`
       );
     }
@@ -4191,21 +4207,129 @@ async function sendAdminDigitalProductsMenu(env, chatId) {
   });
 }
 
-async function sendUserBuyQuotaMenu(env, chatId) {
-  const text =
-    `💎 *Pilihan Paket Kuota Chat AI Gemini* 💎\n\n` +
-    `Tingkatkan kuota pesan AI bot Anda tanpa batas harian. Pembayaran didukung otomatis via QRIS (BCA, Mandiri, BRI, BNI, GoPay, OVO, Dana, ShopeePay), Virtual Account, & Retail:\n\n` +
-    `1️⃣ *Paket Hemat:* 50 Kuota Pesan — *Rp 10.000*\n` +
-    `2️⃣ *Paket Populer:* 150 Kuota Pesan — *Rp 25.000*\n` +
-    `3️⃣ *Paket Sultan:* 500 Kuota Pesan — *Rp 60.000*\n\n` +
-    `Silakan pilih paket di bawah untuk langsung membayar:`;
+const DEFAULT_QUOTA_PACKAGES = [
+  { id: "50", name: "Paket Hemat", quota: 50, price: 10000, emoji: "📦" },
+  { id: "150", name: "Paket Populer", quota: 150, price: 25000, emoji: "🚀" },
+  { id: "500", name: "Paket Sultan", quota: 500, price: 60000, emoji: "👑" }
+];
 
-  const buttons = [
-    [{ text: "📦 Paket Hemat (50 Pesan) - Rp 10.000", callback_data: "buy_quota_50" }],
-    [{ text: "🚀 Paket Populer (150 Pesan) - Rp 25.000", callback_data: "buy_quota_150" }],
-    [{ text: "👑 Paket Sultan (500 Pesan) - Rp 60.000", callback_data: "buy_quota_500" }],
-    [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
-  ];
+async function getQuotaPackages(env) {
+  try {
+    if (env.DB) {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key='quota_packages'").first();
+      if (row?.value) {
+        const parsed = JSON.parse(row.value);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed;
+        }
+      }
+    }
+  } catch (e) {
+    console.error("Gagal mengambil quota_packages:", e);
+  }
+  return DEFAULT_QUOTA_PACKAGES;
+}
+
+async function saveQuotaPackages(env, packages) {
+  try {
+    if (env.DB) {
+      await env.DB.prepare(`
+        INSERT INTO settings(key, value) VALUES('quota_packages', ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+      `).bind(JSON.stringify(packages)).run();
+    }
+    return true;
+  } catch (e) {
+    console.error("Gagal menyimpan quota_packages:", e);
+    return false;
+  }
+}
+
+async function resetQuotaPackages(env) {
+  try {
+    if (env.DB) {
+      await env.DB.prepare("DELETE FROM settings WHERE key='quota_packages'").run();
+    }
+    return true;
+  } catch (e) {
+    console.error("Gagal mereset quota_packages:", e);
+    return false;
+  }
+}
+
+async function sendUserBuyQuotaMenu(env, chatId) {
+  const packages = await getQuotaPackages(env);
+  let text =
+    `💎 *Pilihan Paket Kuota Chat AI Gemini* 💎\n\n` +
+    `Tingkatkan kuota pesan AI bot Anda tanpa batas harian. Pembayaran didukung otomatis via QRIS (BCA, Mandiri, BRI, BNI, GoPay, OVO, Dana, ShopeePay), Virtual Account, & Retail:\n\n`;
+
+  const numberEmojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
+  packages.forEach((pkg, index) => {
+    const num = numberEmojis[index] || "🔹";
+    text += `${num} *${pkg.name}:* ${pkg.quota} Kuota Pesan — *Rp ${Number(pkg.price).toLocaleString("id-ID")}*\n`;
+  });
+  text += `\nSilakan pilih paket di bawah untuk langsung membayar:`;
+
+  const buttons = packages.map(pkg => [
+    {
+      text: `${pkg.emoji || "💎"} ${pkg.name} (${pkg.quota} Pesan) - Rp ${Number(pkg.price).toLocaleString("id-ID")}`,
+      callback_data: `buy_quota_${pkg.id}`
+    }
+  ]);
+  buttons.push([{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]);
+
+  await sendText(env, chatId, text, {
+    parse_mode: "Markdown",
+    reply_markup: { inline_keyboard: buttons }
+  });
+}
+
+async function sendAdminQuotaPricesMenu(env, chatId) {
+  const packages = await getQuotaPackages(env);
+  let text =
+    `💎 *Pengaturan Daftar Harga Paket Kuota AI*\n\n` +
+    `Berikut adalah daftar harga paket kuota pesan AI yang saat ini aktif dan ditampilkan kepada pembeli:\n\n`;
+
+  const numberEmojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
+  packages.forEach((pkg, idx) => {
+    const num = numberEmojis[idx] || "🔹";
+    text += `${num} *${pkg.name}* (ID: \`${pkg.id}\`)\n` +
+      `   • Kuota: *${pkg.quota} Pesan*\n` +
+      `   • Harga: *Rp ${Number(pkg.price).toLocaleString("id-ID")}*\n\n`;
+  });
+
+  text +=
+    `*Perintah Cepat via Chat:*\n` +
+    `• \`/sethargakuota <ID> <HARGA_BARU>\`\n` +
+    `  _Contoh:_ \`/sethargakuota 50 15000\`\n` +
+    `• \`/tambahpaketkuota <KUOTA> <HARGA> <NAMA>\`\n` +
+    `  _Contoh:_ \`/tambahpaketkuota 1000 100000 Paket Bisnis\`\n` +
+    `• \`/hapuspaketkuota <ID>\`\n` +
+    `  _Contoh:_ \`/hapuspaketkuota 500\`\n` +
+    `• \`/resethargakuota\` - Kembalikan ke standar\n\n` +
+    `_Silakan pilih tombol aksi di bawah ini untuk mengedit langsung:_`;
+
+  const buttons = [];
+  for (const pkg of packages) {
+    buttons.push([
+      {
+        text: `✏️ Ubah ${pkg.name} (Rp ${Number(pkg.price).toLocaleString("id-ID")})`,
+        callback_data: `edit_qprice_${pkg.id}`
+      }
+    ]);
+  }
+  buttons.push([
+    { text: "➕ Tambah Paket Baru", callback_data: "add_qpkg_prompt" },
+    { text: "🗑️ Hapus Paket", callback_data: "del_qpkg_menu" }
+  ]);
+  buttons.push([
+    { text: "🔄 Reset Harga Standar", callback_data: "reset_qprices" },
+    { text: "👁️ Preview Menu Pembeli", callback_data: "user_buy_quota" }
+  ]);
+  buttons.push([
+    { text: "👑 Panel Admin", callback_data: "menu_admin" },
+    { text: "🏠 Menu Utama", callback_data: "menu_home" }
+  ]);
 
   await sendText(env, chatId, text, {
     parse_mode: "Markdown",
@@ -4306,14 +4430,15 @@ async function sendAdminMenu(env, chatId) {
             { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" }
           ],
           [
+            { text: "💎 Kelola Harga Kuota", callback_data: "menu_manage_quota_prices" },
+            { text: "📦 Produk Digital & File", callback_data: "menu_digital_products" }
+          ],
+          [
             { text: "🔑 Ganti API Key Gemini", callback_data: "edit_key" },
             { text: "🔐 Sandi Dashboard", callback_data: "info_password" }
           ],
           [
             { text: "💳 Pembayaran DOKU", callback_data: "menu_payment" },
-            { text: "📦 Produk Digital & File", callback_data: "menu_digital_products" }
-          ],
-          [
             { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
           ]
         ]
@@ -6225,6 +6350,115 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // --- PENGATURAN KELOLA DAFTAR HARGA KUOTA OLEH ADMIN ---
+  if (data === "menu_manage_quota_prices") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await sendAdminQuotaPricesMenu(env, chatId);
+    return;
+  }
+
+  if (data.startsWith("edit_qprice_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const pkgId = data.replace("edit_qprice_", "");
+    const packages = await getQuotaPackages(env);
+    const pkg = packages.find(p => String(p.id) === String(pkgId));
+    if (!pkg) {
+      await sendText(env, chatId, "❌ Paket tidak ditemukan.");
+      return;
+    }
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(`admin_state_${userId}`, `awaiting_qprice_${pkgId}`).run();
+
+    await sendText(env, chatId,
+      `✏️ *Ubah Harga ${pkg.name}*\n\n` +
+      `• Kuota: *${pkg.quota} Pesan*\n` +
+      `• Harga saat ini: *Rp ${Number(pkg.price).toLocaleString("id-ID")}*\n\n` +
+      `Silakan ketik harga baru yang diinginkan (hanya angka, misal: \`15000\`):\n\n` +
+      `_Ketik /cancel untuk membatalkan._`
+    );
+    return;
+  }
+
+  if (data === "add_qpkg_prompt") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_add_qpkg')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_add_qpkg'
+    `).bind(`admin_state_${userId}`).run();
+
+    await sendText(env, chatId,
+      `➕ *Tambah Paket Kuota AI Baru*\n\n` +
+      `Silakan ketik data paket baru dengan format:\n` +
+      `\`<JUMLAH_KUOTA> | <HARGA> | <NAMA_PAKET>\`\n\n` +
+      `*Contoh:*\n` +
+      `\`1000 | 100000 | Paket Bisnis 1000\`\n\n` +
+      `_Ketik /cancel untuk membatalkan._`
+    );
+    return;
+  }
+
+  if (data === "del_qpkg_menu") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const packages = await getQuotaPackages(env);
+    const delButtons = packages.map(pkg => [
+      { text: `🗑️ Hapus ${pkg.name} (${pkg.quota} Pesan - Rp ${Number(pkg.price).toLocaleString("id-ID")})`, callback_data: `del_qpkg_do_${pkg.id}` }
+    ]);
+    delButtons.push([{ text: "🔙 Kembali", callback_data: "menu_manage_quota_prices" }]);
+
+    await sendText(env, chatId,
+      "🗑️ *Pilih Paket Kuota yang Ingin Dihapus:*",
+      { reply_markup: { inline_keyboard: delButtons } }
+    );
+    return;
+  }
+
+  if (data.startsWith("del_qpkg_do_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const pkgId = data.replace("del_qpkg_do_", "");
+    const packages = await getQuotaPackages(env);
+    if (packages.length <= 1) {
+      await answerCallback(env, query.id, "Minimal harus ada 1 paket kuota aktif!", true);
+      return;
+    }
+    const filtered = packages.filter(p => String(p.id) !== String(pkgId));
+    await saveQuotaPackages(env, filtered);
+    await answerCallback(env, query.id, "Paket kuota berhasil dihapus!");
+    await sendAdminQuotaPricesMenu(env, chatId);
+    return;
+  }
+
+  if (data === "reset_qprices") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await resetQuotaPackages(env);
+    await answerCallback(env, query.id, "Daftar harga kuota berhasil direset!");
+    await sendAdminQuotaPricesMenu(env, chatId);
+    return;
+  }
+
   // --- MENU PEMBELIAN KUOTA OLEH PENGGUNA ---
   if (data === "user_buy_quota") {
     await answerCallback(env, query.id);
@@ -6234,15 +6468,20 @@ async function handleCallbackQuery(env, query) {
 
   if (data.startsWith("buy_quota_")) {
     const quotaStr = data.replace("buy_quota_", "");
-    let amount = 10000;
-    let label = "50 Kuota Pesan AI";
-    if (quotaStr === "150") {
-      amount = 25000;
-      label = "150 Kuota Pesan AI";
-    } else if (quotaStr === "500") {
-      amount = 60000;
-      label = "500 Kuota Pesan AI";
+    const packages = await getQuotaPackages(env);
+    let matched = packages.find(p => String(p.id) === String(quotaStr) || String(p.quota) === String(quotaStr));
+    if (!matched) {
+      const quotaNum = Number(quotaStr) || 50;
+      let price = 10000;
+      if (quotaNum === 150) price = 25000;
+      else if (quotaNum === 500) price = 60000;
+      else price = quotaNum * 200;
+      matched = { id: quotaStr, name: `Paket ${quotaNum} Kuota`, quota: quotaNum, price };
     }
+
+    const amount = matched.price;
+    const quotaToAdd = matched.quota;
+    const label = `${matched.name} (${quotaToAdd} Kuota Pesan AI)`;
 
     await answerCallback(env, query.id, "Menyiapkan invoice...");
     const invoiceNumber = `INV-TG-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
@@ -6268,7 +6507,7 @@ async function handleCallbackQuery(env, query) {
       userFirstName,
       userId,
       amount,
-      JSON.stringify({ package: label, amount, quota: Number(quotaStr) || 50 }),
+      JSON.stringify({ package: label, amount, quota: quotaToAdd }),
       dokuResult.paymentUrl
     ).run();
 
@@ -6343,6 +6582,69 @@ async function handleMessage(env, message) {
         await sendText(env, chatId, "Operasi admin telah dibatalkan.");
         return;
       }
+    }
+
+    if (adminState && adminState.startsWith("awaiting_qprice_")) {
+      const pkgId = adminState.replace("awaiting_qprice_", "");
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (text.startsWith("/cancel")) {
+        await sendText(env, chatId, "Pengubahan harga paket kuota dibatalkan.");
+        await sendAdminQuotaPricesMenu(env, chatId);
+        return;
+      }
+      const newPrice = parseInt(text.replace(/\D/g, ""), 10);
+      if (isNaN(newPrice) || newPrice < 0) {
+        await sendText(env, chatId, "❌ Masukkan angka nominal harga yang valid (contoh: 15000).");
+        await sendAdminQuotaPricesMenu(env, chatId);
+        return;
+      }
+      const packages = await getQuotaPackages(env);
+      const pkg = packages.find(p => String(p.id) === String(pkgId));
+      if (!pkg) {
+        await sendText(env, chatId, "❌ Paket tidak ditemukan.");
+        await sendAdminQuotaPricesMenu(env, chatId);
+        return;
+      }
+      pkg.price = newPrice;
+      await saveQuotaPackages(env, packages);
+      await sendText(env, chatId, `✅ *Harga Paket Berhasil Diperbarui!*\n\n• Paket: *${pkg.name}*\n• Kuota: *${pkg.quota} Pesan*\n• Harga Baru: *Rp ${newPrice.toLocaleString("id-ID")}*`);
+      await sendAdminQuotaPricesMenu(env, chatId);
+      return;
+    }
+
+    if (adminState === "awaiting_add_qpkg") {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (text.startsWith("/cancel")) {
+        await sendText(env, chatId, "Penambahan paket kuota dibatalkan.");
+        await sendAdminQuotaPricesMenu(env, chatId);
+        return;
+      }
+      const parts = text.split("|").map(s => s.trim());
+      if (parts.length >= 3) {
+        const quotaNum = parseInt(parts[0].replace(/\D/g, ""), 10);
+        const priceNum = parseInt(parts[1].replace(/\D/g, ""), 10);
+        const pkgName = parts[2];
+        const emoji = parts[3] || "💎";
+        if (quotaNum > 0 && priceNum >= 0 && pkgName) {
+          const packages = await getQuotaPackages(env);
+          const newId = String(quotaNum);
+          const existingIdx = packages.findIndex(p => String(p.id) === newId);
+          const newPkg = { id: newId, name: pkgName, quota: quotaNum, price: priceNum, emoji };
+          if (existingIdx >= 0) {
+            packages[existingIdx] = newPkg;
+          } else {
+            packages.push(newPkg);
+            packages.sort((a, b) => a.quota - b.quota);
+          }
+          await saveQuotaPackages(env, packages);
+          await sendText(env, chatId, `✅ *Paket Kuota Baru Berhasil Disimpan!*\n\n• Nama: *${pkgName}*\n• Kuota: *${quotaNum} Pesan*\n• Harga: *Rp ${priceNum.toLocaleString("id-ID")}*`);
+          await sendAdminQuotaPricesMenu(env, chatId);
+          return;
+        }
+      }
+      await sendText(env, chatId, "❌ Format salah. Gunakan format:\n`<JUMLAH_KUOTA> | <HARGA> | <NAMA_PAKET>`\nContoh:\n`1000 | 100000 | Paket Bisnis 1000`");
+      await sendAdminQuotaPricesMenu(env, chatId);
+      return;
     }
 
     if (adminState === "awaiting_gemini_key") {
@@ -8034,6 +8336,115 @@ async function handleMessage(env, message) {
     return;
   }
 
+  // Pengaturan Daftar Harga Paket Kuota AI oleh Admin
+  if (
+    text.startsWith("/hargakuota") ||
+    text.startsWith("/kelolaharga") ||
+    text.startsWith("/kelolakuota") ||
+    lowerText === "kelola harga kuota" ||
+    lowerText === "daftar harga kuota"
+  ) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    await sendAdminQuotaPricesMenu(env, chatId);
+    return;
+  }
+
+  if (text.startsWith("/sethargakuota")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length >= 3) {
+      const targetId = parts[1].trim();
+      const newPrice = parseInt(parts[2].replace(/\D/g, ""), 10);
+      if (!isNaN(newPrice) && newPrice >= 0) {
+        const packages = await getQuotaPackages(env);
+        const pkg = packages.find(p => String(p.id) === targetId || String(p.quota) === targetId);
+        if (pkg) {
+          pkg.price = newPrice;
+          await saveQuotaPackages(env, packages);
+          await sendText(env, chatId, `✅ Harga paket *${pkg.name}* (${pkg.quota} Pesan) berhasil diubah menjadi *Rp ${newPrice.toLocaleString("id-ID")}*.`);
+          return;
+        } else {
+          await sendText(env, chatId, `❌ Paket dengan ID/Kuota \`${targetId}\` tidak ditemukan. Ketik /hargakuota untuk melihat daftar paket.`);
+          return;
+        }
+      }
+    }
+    await sendText(env, chatId, "❌ Format salah. Gunakan:\n`/sethargakuota <ID/KUOTA> <HARGA_BARU>`\nContoh:\n`/sethargakuota 50 15000`");
+    return;
+  }
+
+  if (text.startsWith("/tambahpaketkuota")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length >= 4) {
+      const quotaNum = parseInt(parts[1].replace(/\D/g, ""), 10);
+      const priceNum = parseInt(parts[2].replace(/\D/g, ""), 10);
+      const pkgName = parts.slice(3).join(" ").trim();
+      if (quotaNum > 0 && priceNum >= 0 && pkgName) {
+        const packages = await getQuotaPackages(env);
+        const newId = String(quotaNum);
+        const existingIdx = packages.findIndex(p => String(p.id) === newId);
+        const newPkg = { id: newId, name: pkgName, quota: quotaNum, price: priceNum, emoji: "💎" };
+        if (existingIdx >= 0) {
+          packages[existingIdx] = newPkg;
+        } else {
+          packages.push(newPkg);
+          packages.sort((a, b) => a.quota - b.quota);
+        }
+        await saveQuotaPackages(env, packages);
+        await sendText(env, chatId, `✅ Paket baru *${pkgName}* (${quotaNum} Pesan - Rp ${priceNum.toLocaleString("id-ID")}) berhasil disimpan!`);
+        return;
+      }
+    }
+    await sendText(env, chatId, "❌ Format salah. Gunakan:\n`/tambahpaketkuota <JUMLAH_KUOTA> <HARGA> <NAMA_PAKET>`\nContoh:\n`/tambahpaketkuota 1000 100000 Paket Bisnis`");
+    return;
+  }
+
+  if (text.startsWith("/hapuspaketkuota")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length >= 2) {
+      const targetId = parts[1].trim();
+      const packages = await getQuotaPackages(env);
+      const filtered = packages.filter(p => String(p.id) !== targetId && String(p.quota) !== targetId);
+      if (filtered.length === packages.length) {
+        await sendText(env, chatId, `❌ Paket dengan ID/Kuota \`${targetId}\` tidak ditemukan.`);
+        return;
+      }
+      if (filtered.length === 0) {
+        await sendText(env, chatId, "❌ Minimal harus ada 1 paket kuota aktif dalam sistem.");
+        return;
+      }
+      await saveQuotaPackages(env, filtered);
+      await sendText(env, chatId, `✅ Paket kuota berhasil dihapus dari daftar.`);
+      return;
+    }
+    await sendText(env, chatId, "❌ Format salah. Gunakan:\n`/hapuspaketkuota <ID/KUOTA>`\nContoh:\n`/hapuspaketkuota 500`");
+    return;
+  }
+
+  if (text.startsWith("/resethargakuota")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    await resetQuotaPackages(env);
+    await sendText(env, chatId, "✅ Daftar paket dan harga kuota AI berhasil direset ke standar:\n• 50 Pesan: Rp 10.000\n• 150 Pesan: Rp 25.000\n• 500 Pesan: Rp 60.000");
+    return;
+  }
+
   // Pengaturan API Key oleh Admin
   if (text.startsWith("/setkey") || text.startsWith("/apikey")) {
     if (!admin) {
@@ -9256,6 +9667,38 @@ small{color:#94a3b8}
   </div>
 
   <div class="panel">
+    <h3>💎 Pengaturan Daftar Harga Paket Kuota AI</h3>
+    <p class="muted">Kelola paket kuota pesan AI yang dapat dibeli oleh pengguna via Telegram dan WhatsApp.</p>
+    <div style="overflow-x:auto;margin-top:10px">
+      <table style="width:100%;border-collapse:collapse;font-size:13px">
+        <thead>
+          <tr style="border-bottom:1px solid #334155;color:#94a3b8;text-align:left">
+            <th style="padding:8px">Nama Paket</th>
+            <th style="padding:8px">Jumlah Kuota</th>
+            <th style="padding:8px">Harga (Rp)</th>
+            <th style="padding:8px">Aksi</th>
+          </tr>
+        </thead>
+        <tbody id="quotaPackagesTable">
+          <tr><td colspan="4" class="muted" style="text-align:center;padding:12px">Memuat paket...</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div style="margin-top:16px;padding-top:12px;border-top:1px solid #334155">
+      <h4 style="margin:0 0 8px 0;font-size:14px;color:#e2e8f0">Tambah / Perbarui Paket Kuota</h4>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px">
+        <input id="pkgName" placeholder="Nama Paket (misal: Paket Hemat)" />
+        <input id="pkgQuota" type="number" placeholder="Jumlah Kuota (misal: 50)" />
+        <input id="pkgPrice" type="number" placeholder="Harga (misal: 10000)" />
+      </div>
+      <button onclick="saveQuotaPackage()" style="margin-top:8px">💾 Simpan Paket</button>
+      <button onclick="resetQuotaPackagesDefault()" style="background:#475569;margin-top:8px;margin-left:6px">🔄 Reset ke Standar</button>
+      <p id="pkgMsg" class="muted"></p>
+    </div>
+  </div>
+
+  <div class="panel">
     <h3>Pengaturan API Key Gemini</h3>
     <p class="muted">Key aktif: <strong id="activeKey" style="color:#60a5fa">—</strong> (<span id="keySource">—</span>) &bull; Model: <span id="activeModel">—</span></p>
     <p class="muted">Dapatkan API Key di <a href="https://aistudio.google.com/" target="_blank" style="color:#60a5fa;text-decoration:underline">Google AI Studio (https://aistudio.google.com/)</a></p>
@@ -9422,6 +9865,7 @@ function showDashboard(stats) {
   loadUsers();
   loadWebsites();
   loadQuota();
+  loadQuotaPackages();
   loadKey();
   loadPassword();
   loadArchives();
@@ -9735,6 +10179,102 @@ async function resetQuota() {
     await loadQuota();
   } catch(e) {
     msg.textContent = e.message;
+  }
+}
+
+async function loadQuotaPackages() {
+  try {
+    const pkgs = await api("/admin/api/quota-packages");
+    const tbody = document.getElementById("quotaPackagesTable");
+    if (!tbody) return;
+    if (!pkgs || pkgs.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="4" class="muted" style="text-align:center;padding:12px">Belum ada paket kuota.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = pkgs.map(p => {
+      const priceStr = Number(p.price || 0).toLocaleString('id-ID');
+      return '<tr style="border-bottom:1px solid #1e293b">' +
+        '<td style="padding:8px;font-weight:600">' + esc(p.name) + '</td>' +
+        '<td style="padding:8px">' + p.quota + ' Pesan</td>' +
+        '<td style="padding:8px;color:#38bdf8">Rp ' + priceStr + '</td>' +
+        '<td style="padding:8px">' +
+          '<button data-id="' + esc(p.id) + '" data-name="' + esc(p.name) + '" data-quota="' + p.quota + '" data-price="' + p.price + '" onclick="editPkg(this.dataset.id, this.dataset.name, this.dataset.quota, this.dataset.price)" style="padding:4px 9px;font-size:11px;background:#0284c7;margin-right:4px;border-radius:5px">Edit</button>' +
+          '<button data-id="' + esc(p.id) + '" onclick="deletePkg(this.dataset.id)" style="padding:4px 9px;font-size:11px;background:#ef4444;border-radius:5px">Hapus</button>' +
+        '</td>' +
+      '</tr>';
+    }).join("");
+  } catch(e) {
+    const tbody = document.getElementById("quotaPackagesTable");
+    if (tbody) tbody.innerHTML = '<tr><td colspan="4" class="muted" style="text-align:center;color:#f87171;padding:12px">Gagal memuat: ' + esc(e.message) + '</td></tr>';
+  }
+}
+
+function editPkg(id, name, quota, price) {
+  document.getElementById("pkgName").value = name;
+  document.getElementById("pkgQuota").value = quota;
+  document.getElementById("pkgPrice").value = price;
+  window._editingPkgId = id;
+  const msg = document.getElementById("pkgMsg");
+  if (msg) msg.textContent = "Mode edit paket: " + name + ". Ubah nilai lalu klik Simpan Paket.";
+}
+
+async function saveQuotaPackage() {
+  const name = document.getElementById("pkgName").value.trim();
+  const quota = parseInt(document.getElementById("pkgQuota").value, 10);
+  const price = parseInt(document.getElementById("pkgPrice").value, 10);
+  const msg = document.getElementById("pkgMsg");
+  if (!name || isNaN(quota) || isNaN(price) || quota <= 0 || price < 0) {
+    if (msg) msg.textContent = "Mohon lengkapi Nama, Jumlah Kuota (>0), dan Harga (>=0).";
+    return;
+  }
+  if (msg) msg.textContent = "Menyimpan...";
+  try {
+    await api("/admin/api/quota-packages", {
+      method: "POST",
+      body: JSON.stringify({
+        id: window._editingPkgId || String(quota),
+        name,
+        quota,
+        price
+      })
+    });
+    if (msg) msg.textContent = "Paket kuota berhasil disimpan!";
+    document.getElementById("pkgName").value = "";
+    document.getElementById("pkgQuota").value = "";
+    document.getElementById("pkgPrice").value = "";
+    window._editingPkgId = null;
+    await loadQuotaPackages();
+  } catch(e) {
+    if (msg) msg.textContent = e.message;
+  }
+}
+
+async function deletePkg(id) {
+  if (!confirm("Hapus paket kuota ini dari daftar?")) return;
+  const msg = document.getElementById("pkgMsg");
+  if (msg) msg.textContent = "Menghapus...";
+  try {
+    await api("/admin/api/quota-packages/delete", {
+      method: "POST",
+      body: JSON.stringify({ id })
+    });
+    if (msg) msg.textContent = "Paket berhasil dihapus!";
+    await loadQuotaPackages();
+  } catch(e) {
+    if (msg) msg.textContent = e.message;
+  }
+}
+
+async function resetQuotaPackagesDefault() {
+  if (!confirm("Reset daftar harga paket kuota ke pengaturan standar?")) return;
+  const msg = document.getElementById("pkgMsg");
+  if (msg) msg.textContent = "Mereset...";
+  try {
+    await api("/admin/api/quota-packages/reset", { method: "POST" });
+    if (msg) msg.textContent = "Daftar harga paket kuota berhasil direset ke standar!";
+    await loadQuotaPackages();
+  } catch(e) {
+    if (msg) msg.textContent = e.message;
   }
 }
 
@@ -10618,6 +11158,48 @@ async function adminApi(request, env, pathname, url) {
       ON CONFLICT(key) DO UPDATE SET value=excluded.value
     `).bind(String(num)).run();
     return json({ ok: true, limit: num, isCustom: true });
+  }
+  if (pathname === "/admin/api/quota-packages" && request.method === "GET") {
+    const packages = await getQuotaPackages(env);
+    return json(packages);
+  }
+  if (pathname === "/admin/api/quota-packages" && request.method === "POST") {
+    const body = await request.json();
+    const quota = parseInt(body.quota, 10);
+    const price = parseInt(body.price, 10);
+    const name = String(body.name || "").trim();
+    const emoji = String(body.emoji || "💎").trim();
+    if (!name || isNaN(quota) || isNaN(price) || quota <= 0 || price < 0) {
+      return json({ ok: false, error: "Data paket tidak lengkap atau tidak valid." }, 400);
+    }
+    const packages = await getQuotaPackages(env);
+    const id = String(body.id || quota);
+    const existingIdx = packages.findIndex(p => String(p.id) === id);
+    const updatedPkg = { id, name, quota, price, emoji };
+    if (existingIdx >= 0) {
+      packages[existingIdx] = updatedPkg;
+    } else {
+      packages.push(updatedPkg);
+      packages.sort((a, b) => a.quota - b.quota);
+    }
+    await saveQuotaPackages(env, packages);
+    return json({ ok: true, packages });
+  }
+  if (pathname === "/admin/api/quota-packages/delete" && request.method === "POST") {
+    const body = await request.json();
+    const id = String(body.id || "").trim();
+    if (!id) return json({ ok: false, error: "ID paket wajib diisi." }, 400);
+    const packages = await getQuotaPackages(env);
+    const filtered = packages.filter(p => String(p.id) !== id);
+    if (filtered.length === 0) {
+      return json({ ok: false, error: "Minimal harus ada 1 paket kuota." }, 400);
+    }
+    await saveQuotaPackages(env, filtered);
+    return json({ ok: true, packages: filtered });
+  }
+  if (pathname === "/admin/api/quota-packages/reset" && request.method === "POST") {
+    await resetQuotaPackages(env);
+    return json({ ok: true, packages: DEFAULT_QUOTA_PACKAGES });
   }
   if (pathname === "/admin/api/key" && request.method === "GET") {
     const currentKey = await getActiveGeminiKey(env);
