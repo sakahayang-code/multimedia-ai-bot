@@ -289,11 +289,41 @@ export async function askGemini(
     });
   }
 
+  const sanitizedHistory = [];
+  for (const item of (history || [])) {
+    const text = String(
+      item.content ||
+      item.text ||
+      (Array.isArray(item.parts) && item.parts[0]?.text) ||
+      ""
+    ).trim();
+    if (!text) continue;
+    const role = (item.role === "model" || item.role === "assistant" || item.role === "bot") ? "model" : "user";
+
+    // Pastikan tidak ada dua role berurutan yang sama (aturan Gemini API)
+    if (sanitizedHistory.length > 0 && sanitizedHistory[sanitizedHistory.length - 1].role === role) {
+      sanitizedHistory[sanitizedHistory.length - 1].parts[0].text += `\n\n${text}`;
+    } else {
+      sanitizedHistory.push({
+        role,
+        parts: [{ text }]
+      });
+    }
+  }
+
+  // Gemini mengharuskan percakapan dimulai dengan 'user'
+  if (sanitizedHistory.length > 0 && sanitizedHistory[0].role === "model") {
+    sanitizedHistory.shift();
+  }
+
+  // Jika item terakhir di riwayat adalah 'user', gabungkan dengan pesan sekarang agar tidak dobel 'user'
+  if (sanitizedHistory.length > 0 && sanitizedHistory[sanitizedHistory.length - 1].role === "user") {
+    const lastUser = sanitizedHistory.pop();
+    parts.unshift({ text: lastUser.parts[0].text });
+  }
+
   const contents = [
-    ...history.map(item => ({
-      role: item.role === "model" ? "model" : "user",
-      parts: [{ text: item.content }]
-    })),
+    ...sanitizedHistory,
     {
       role: "user",
       parts

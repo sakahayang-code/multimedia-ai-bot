@@ -87,10 +87,12 @@ export async function handleWidgetChat(request, env) {
     const formattedHistory = [];
     const recentHistory = clientHistory.slice(-6);
     for (const item of recentHistory) {
-      if (item && item.role && item.text) {
+      const val = item && (item.text || item.content || (item.parts && item.parts[0]?.text));
+      if (item && item.role && val) {
         formattedHistory.push({
           role: item.role === "user" ? "user" : "model",
-          parts: [{ text: String(item.text) }]
+          content: String(val).trim(),
+          parts: [{ text: String(val).trim() }]
         });
       }
     }
