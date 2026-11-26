@@ -2384,7 +2384,6 @@ async function sendAdminWaKeywordsMenu(env, chatId) {
       { text: "🗑️ Hapus Kata Kunci", callback_data: "wa_del_keyword_prompt" }
     ] : [],
     [{ text: "💬 Ubah Keterangan Otomatis", callback_data: "wa_set_disclaimer_prompt" }],
-    [{ text: mode === "keyword_only" ? "🔓 Ubah ke Mode Semua Pesan (AI)" : "🔒 Ubah ke Mode Hanya Kata Kunci", callback_data: "wa_toggle_mode" }],
     [{ text: "🔄 Reset Kata Kunci Bawaan", callback_data: "wa_reset_keywords" }],
     [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }, { text: "👑 Panel Admin", callback_data: "menu_admin" }]
   ].filter(b => b.length > 0);
@@ -3260,7 +3259,7 @@ async function sendAdminWhatsAppMenu(env, chatId) {
       "Server WhatsApp Gateway belum dihubungkan. Jalankan skrip instalasi di Termux HP Anda.";
 
     buttons = [
-      [{ text: "📝 Kelola Kata Kunci & Jawaban", callback_data: "wa_manage_keywords" }, { text: "🔑 Token ABM", callback_data: "wa_abm_menu" }],
+      [{ text: "📝 Kelola Kata Kunci & Jawaban", callback_data: "wa_manage_keywords" }],
       [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "⚙️ Atur URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "📖 Panduan Deploy Gateway", callback_data: "wa_guide" }],
@@ -3282,9 +3281,8 @@ async function sendAdminWhatsAppMenu(env, chatId) {
       [{ text: "🚀 Buka Termux di HP", url: `${workerOrigin}/wa/open` }],
       [{ text: "🔄 Coba Hubungkan Ulang", callback_data: "wa_refresh_status" }],
       [{ text: "⚡ Panduan Auto-Start 24/7", callback_data: "wa_autostart_guide" }],
-      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔑 Token ABM", callback_data: "wa_abm_menu" }],
+      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }],
       [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
-      [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
     ];
   } else if (Array.isArray(status.sessions) && status.sessions.length > 0) {
@@ -3332,12 +3330,10 @@ async function sendAdminWhatsAppMenu(env, chatId) {
 
     buttons = [
       ...actionRows,
-      [{ text: mode === "keyword_only" ? "🔓 Ubah ke Mode Semua Pesan (AI)" : "🔒 Ubah ke Mode Hanya Kata Kunci", callback_data: "wa_toggle_mode" }],
-      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔑 Token ABM", callback_data: "wa_abm_menu" }],
+      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }],
       [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "🛠️ Perbaiki Sesi Pesan", callback_data: "wa_repair_session" }],
       [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }, { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }],
-      [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
     ];
   } else if (status.connected) {
@@ -3357,13 +3353,11 @@ async function sendAdminWhatsAppMenu(env, chatId) {
 
     buttons = [
       [{ text: "📷 Scan QR Bot Kedua", callback_data: "wa_scan_qr_bot2" }],
-      [{ text: mode === "keyword_only" ? "🔓 Ubah ke Mode Semua Pesan (AI)" : "🔒 Ubah ke Mode Hanya Kata Kunci", callback_data: "wa_toggle_mode" }],
-      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔑 Token ABM", callback_data: "wa_abm_menu" }],
+      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }],
       [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "🛠️ Perbaiki Sesi Pesan", callback_data: "wa_repair_session" }],
       [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }, { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }],
       [{ text: "🔌 Logout WhatsApp Utama", callback_data: "wa_disconnect_default" }],
-      [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
     ];
   } else {
@@ -3378,10 +3372,9 @@ async function sendAdminWhatsAppMenu(env, chatId) {
 
     buttons = [
       [{ text: "📷 Minta QR Code WhatsApp", callback_data: "wa_scan_qr_default" }],
-      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔑 Token ABM", callback_data: "wa_abm_menu" }],
+      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }],
       [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "🔄 Cek Status Koneksi", callback_data: "wa_refresh_status" }],
-      [{ text: "⚙️ Ubah URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
     ];
   }
