@@ -2109,7 +2109,9 @@ async function getWaKeywords(env) {
       const row = await env.DB.prepare("SELECT value FROM settings WHERE key='wa_keywords'").first();
       if (row?.value) {
         const parsed = JSON.parse(row.value);
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) {
+          return parsed.filter(item => (item.reply || "").trim().toUpperCase() !== "[TOKEN_ABM]");
+        }
       }
     }
   } catch (e) {
@@ -2853,90 +2855,25 @@ async function handleWhatsAppMessage(env, payload, origin) {
 
     let matchedKeyword = null;
 
-    // 1. Cek kecocokan kata kunci
+    // 1. Cek kecocokan kata kunci (utamakan persis / exact match terlebih dahulu)
+    const cleanLowerText = lowerText.replace(/[?!.,]+$/, "").trim();
     for (const item of keywords) {
       const kw = (item.keyword || "").trim().toLowerCase();
       if (!kw) continue;
-      if (lowerText === kw || lowerText.includes(kw)) {
+      if (cleanLowerText === kw || lowerText === kw) {
         matchedKeyword = item;
         break;
       }
     }
-
-    // Cek apakah pesan WhatsApp meminta Token ABM (Kemendikdasmen)
-    const abmConfig = await getAbmConfig(env);
-    let isRequestingAbmToken = false;
-    if (matchedKeyword && (matchedKeyword.reply || "").trim().toUpperCase() === "[TOKEN_ABM]") {
-      isRequestingAbmToken = true;
-    } else {
-      const cleanNorm = lowerText.replace(/[^a-z0-9]/g, "");
-      const explicitTriggers = ["token", "tokenabm", "mintatoken", "cektoken", "ambiltoken", "nomortoken", "tokenujian", "tokenasesmen", "tokenhariini"];
-      if (explicitTriggers.includes(cleanNorm)) {
-        isRequestingAbmToken = true;
-      } else {
-        const abmKws = (abmConfig.keywords || "").split(",").map(k => k.trim().toLowerCase()).filter(Boolean);
-        if (abmKws.some(k => lowerText === k || (k.length >= 4 && lowerText.includes(k)))) {
-          isRequestingAbmToken = true;
+    if (!matchedKeyword) {
+      for (const item of keywords) {
+        const kw = (item.keyword || "").trim().toLowerCase();
+        if (!kw) continue;
+        if (lowerText.includes(kw)) {
+          matchedKeyword = item;
+          break;
         }
       }
-    }
-
-    if (isRequestingAbmToken) {
-      if (abmConfig.restriction === "whitelist_only" && !isDocPermitted) {
-        let displayId = fromPhone ? (fromPhone.length <= 13 ? `+${fromPhone}` : `ID: ${fromPhone}`) : (incomingLid ? `ID Akun: ${incomingLid}` : "");
-        let msg = `⛔ *Akses Token ABM Dibatasi*\n\n` +
-          `Maaf ${pushName}, nomor WhatsApp Anda (${displayId}) belum terdaftar sebagai guru/pengawas yang diizinkan untuk melihat Token ABM.\n\n` +
-          `Silakan hubungi proktor atau administrator sekolah untuk meminta izin akses.`;
-        const disclaimer = await getWaAiDisclaimer(env);
-        if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
-          msg += `\n\n──────────────────\n${disclaimer.trim()}`;
-        }
-        return msg;
-      }
-
-      const tokenData = await fetchAbmToken(env);
-      if (!tokenData.ok) {
-        if (tokenData.noSchedule) {
-          let msg = `ℹ️ *Token ABM Belum Tersedia*\n\n` +
-            `Saat ini belum terdapat peserta ujian yang terjadwal untuk hari ini di Dashboard ABM Kemendikdasmen.\n\n` +
-            `Token akan otomatis muncul saat pelaksanaan jadwal ujian aktif.`;
-          const disclaimer = await getWaAiDisclaimer(env);
-          if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
-            msg += `\n\n──────────────────\n${disclaimer.trim()}`;
-          }
-          return msg;
-        }
-        return `⚠️ ${tokenData.error}`;
-      }
-
-      const minutes = Math.floor(tokenData.expiresIn / 60);
-      const seconds = tokenData.expiresIn % 60;
-      const timeStr = minutes > 0 ? `${minutes} menit ${seconds} detik` : `${seconds} detik`;
-
-      const nowWib = new Intl.DateTimeFormat("id-ID", {
-        timeZone: "Asia/Jakarta",
-        dateStyle: "medium",
-        timeStyle: "medium"
-      }).format(new Date());
-
-      const digits = tokenData.token.split("").join(" ");
-      let replyText =
-        `🔑 *TOKEN ASESMEN BAKAT MINAT (ABM)*\n` +
-        `🏫 *${tokenData.schoolName}*\n\n` +
-        `Token Aktif:\n` +
-        `┏━━━━━━━━━━━━┓\n` +
-        `┃   *${digits}*   ┃\n` +
-        `┗━━━━━━━━━━━━┛\n\n` +
-        `⏱️ *Masa Berlaku:* ~${timeStr} lagi\n` +
-        `📅 *Diperbarui:* ${nowWib} WIB\n\n` +
-        `──────────────────\n` +
-        `💡 _Token ini berganti secara berkala. Ketik *token* lagi jika token sudah kedaluwarsa._`;
-
-      const disclaimer = await getWaAiDisclaimer(env);
-      if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
-        replyText += `\n\n──────────────────\n${disclaimer.trim()}`;
-      }
-      return replyText;
     }
 
     // 2. Cek apakah ada permintaan eksplisit dokumen (contoh: "minta file laporan", "kirim dokumen brosur", dll)
