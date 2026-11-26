@@ -4641,6 +4641,7 @@ async function sendSettingsMenu(env, chatId, userId, admin = false) {
 
 async function handleCallbackQuery(env, query) {
   if (!query?.from) return;
+  const chatId = query.message?.chat?.id || query.from.id;
   const rawUserId = String(query.from.id);
   const userId = env.BOT_ID && env.BOT_ID !== "main" ? `${env.BOT_ID}:${rawUserId}` : rawUserId;
   const admin = !env.IS_CHILD_BOT && (isAdmin(env, rawUserId) || (await isUserAdmin(env, rawUserId)));
