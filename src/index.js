@@ -2771,7 +2771,12 @@ async function handleWhatsAppMessage(env, payload, origin) {
     const lowerText = text.toLowerCase();
 
     // Trigger pembelian kuota lewat chat WhatsApp
-    if (["beli kuota", "topup kuota", "topup", "beli paket", "paket kuota"].includes(lowerText) || lowerText.startsWith("beli kuota ") || lowerText.startsWith("topup ")) {
+    if (
+      ["beli kuota pesan", "beli kuota", "topup kuota", "topup", "beli paket", "paket kuota"].includes(lowerText) ||
+      lowerText.startsWith("beli kuota pesan") ||
+      lowerText.startsWith("beli kuota ") ||
+      lowerText.startsWith("topup ")
+    ) {
       const packages = await getQuotaPackages(env);
       let selected = packages[0] || { id: "50", name: "Paket Hemat", quota: 50, price: 10000 };
       const words = lowerText.split(/\s+/);
@@ -3888,7 +3893,7 @@ async function sendStaffMenu(env, chatId, activeRole = "general", admin = false)
 function getPersistentReplyKeyboard(admin = false) {
   const keyboard = [
     [{ text: "🏠 Menu Utama" }, { text: "👥 Karyawan AI" }],
-    [{ text: "🌐 Website & Katalog" }, { text: "💎 Beli Kuota" }],
+    [{ text: "🌐 Website & Katalog" }, { text: "💎 Beli Kuota Pesan" }],
     [{ text: "📊 Cek Kuota" }, { text: "💬 Chat AI" }]
   ];
   if (admin) {
@@ -3923,7 +3928,7 @@ async function sendStartMenu(env, chatId, user, admin) {
       { text: "📖 Panduan", callback_data: "menu_guide" }
     ],
     [
-      { text: "💎 Beli Kuota / Langganan", callback_data: "user_buy_quota" },
+      { text: "💎 Beli Kuota Pesan", callback_data: "user_buy_quota" },
       { text: "⚙️ Pengaturan", callback_data: "menu_settings" }
     ],
     [
@@ -4400,7 +4405,7 @@ async function sendUserQuotaStatus(env, chatId, userId, admin) {
       reply_markup: {
         inline_keyboard: [
           [
-            { text: "💎 Beli Kuota", callback_data: "user_buy_quota" },
+            { text: "💎 Beli Kuota Pesan", callback_data: "user_buy_quota" },
             { text: "🏠 Menu Utama", callback_data: "menu_home" }
           ]
         ]
@@ -4464,7 +4469,7 @@ async function sendChatAiMenu(env, chatId, userId, admin) {
         inline_keyboard: [
           [
             { text: "👥 Divisi Karyawan AI", callback_data: "menu_staff" },
-            { text: "💎 Beli Kuota", callback_data: "user_buy_quota" }
+            { text: "💎 Beli Kuota Pesan", callback_data: "user_buy_quota" }
           ],
           [
             { text: "🔄 Reset Obrolan", callback_data: "action_reset" },
@@ -4494,7 +4499,7 @@ async function sendGuideSubmenu(env, chatId, admin = false) {
     "• Gunakan menu **👥 Karyawan AI** untuk memilih spesialis yang sesuai dengan tugas Anda (TikTok, Shopee, Facebook, IT, Sekretaris, Keuangan).\n" +
     "• Gunakan menu **💬 Chat AI** untuk langsung mengobrol dengan asisten umum (Mode Default).\n" +
     "• Lampirkan file foto, dokumen PDF, atau pesan suara untuk analisis otomatis.\n" +
-    "• Gunakan menu **💎 Beli Kuota** untuk menambah kuota pesan tanpa batas kedaluwarsa.\n" +
+    "• Gunakan menu **💎 Beli Kuota Pesan** untuk menambah kuota pesan tanpa batas kedaluwarsa.\n" +
     "• Tombol **🏠 Menu Utama** selalu aktif di keyboard bawah layar dan di bawah balasan bot untuk navigasi instan.\n\n" +
     "*Daftar Perintah Cepat:*\n" +
     "• /start atau /menu - Menampilkan menu utama bot modern\n" +
@@ -7365,10 +7370,13 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // 4. Tombol Beli Kuota dari keyboard bawah
+  // 4. Tombol Beli Kuota Pesan dari keyboard bawah
   if (
     text.startsWith("/beli") ||
     text.startsWith("/topup") ||
+    lowerText === "💎 beli kuota pesan" ||
+    lowerText === "beli kuota pesan" ||
+    lowerText.includes("beli kuota pesan") ||
     lowerText === "💎 beli kuota" ||
     lowerText === "beli kuota" ||
     lowerText.includes("beli kuota") ||
@@ -7696,7 +7704,7 @@ async function handleMessage(env, message) {
   }
 
   // Perintah Beli Kuota (/beli)
-  if (text.startsWith("/beli") || lowerText === "beli kuota" || lowerText === "topup") {
+  if (text.startsWith("/beli") || lowerText === "beli kuota pesan" || lowerText === "beli kuota" || lowerText === "topup") {
     await sendUserBuyQuotaMenu(env, chatId);
     return;
   }
@@ -9372,7 +9380,7 @@ async function handleMessage(env, message) {
           ],
           [
             { text: "🌐 Website & Katalog", callback_data: "menu_websites" },
-            { text: "💎 Beli Kuota", callback_data: "user_buy_quota" }
+            { text: "💎 Beli Kuota Pesan", callback_data: "user_buy_quota" }
           ]
         ]
       }
