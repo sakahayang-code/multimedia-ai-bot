@@ -177,6 +177,13 @@ const WIDGET_SCRIPT_TEMPLATE = `(function() {
   var themeColor = (currentScript && currentScript.getAttribute('data-color')) || '#0284c7';
   var customTitle = (currentScript && currentScript.getAttribute('data-title')) || '';
   var customGreeting = (currentScript && currentScript.getAttribute('data-greeting')) || '';
+  var customPosition = (currentScript && currentScript.getAttribute('data-position')) || 'right';
+  var customBottom = (currentScript && currentScript.getAttribute('data-bottom')) || '24px';
+  var customMobileBottom = (currentScript && currentScript.getAttribute('data-mobile-bottom')) || '85px';
+  var isLeft = customPosition === 'left';
+  var horizDesktop = isLeft ? 'left: 24px; right: auto;' : 'right: 24px; left: auto;';
+  var horizMobile = isLeft ? 'left: 16px; right: auto;' : 'right: 16px; left: auto;';
+  var windowAlign = isLeft ? 'left: 0; right: auto;' : 'right: 0; left: auto;';
   var apiUrl = '{{ORIGIN}}/api/widget/chat';
   var configUrl = '{{ORIGIN}}/api/widget/config?botId=' + encodeURIComponent(botId);
 
@@ -205,13 +212,13 @@ const WIDGET_SCRIPT_TEMPLATE = `(function() {
   var isSending = false;
 
   var cssText = [
-    '.mma-widget-root { position: fixed; bottom: 24px; right: 24px; z-index: 9999999; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 14px; line-height: 1.5; box-sizing: border-box; }',
+    '.mma-widget-root { position: fixed; bottom: ' + customBottom + '; ' + horizDesktop + ' z-index: 9999999; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 14px; line-height: 1.5; box-sizing: border-box; touch-action: none; transition: bottom 0.2s ease; }',
     '.mma-widget-root * { box-sizing: border-box; }',
-    '.mma-launcher-btn { width: 60px; height: 60px; border-radius: 50%; background: linear-gradient(135deg, ' + themeColor + ', #0f172a); color: #ffffff; border: none; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.25), 0 2px 6px rgba(0,0,0,0.15); display: flex; align-items: center; justify-content: center; transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.2s ease; position: relative; }',
+    '.mma-launcher-btn { width: 56px; height: 56px; border-radius: 50%; background: linear-gradient(135deg, ' + themeColor + ', #0f172a); color: #ffffff; border: none; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.25), 0 2px 6px rgba(0,0,0,0.15); display: flex; align-items: center; justify-content: center; transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.2s ease; position: relative; user-select: none; -webkit-user-select: none; }',
     '.mma-launcher-btn:hover { transform: scale(1.08); box-shadow: 0 12px 30px rgba(0,0,0,0.32); }',
     '.mma-launcher-btn:active { transform: scale(0.95); }',
     '.mma-launcher-badge { position: absolute; top: -2px; right: -2px; width: 14px; height: 14px; background: #10b981; border: 2.5px solid #ffffff; border-radius: 50%; }',
-    '.mma-chat-window { position: absolute; bottom: 75px; right: 0; width: 380px; max-width: calc(100vw - 32px); height: 580px; max-height: calc(100vh - 120px); background: #ffffff; border-radius: 20px; box-shadow: 0 20px 40px -8px rgba(15,23,42,0.3), 0 0 0 1px rgba(15,23,42,0.06); display: flex; flex-direction: column; overflow: hidden; opacity: 0; transform: translateY(20px) scale(0.95); pointer-events: none; transition: opacity 0.25s ease, transform 0.25s cubic-bezier(0.16, 1, 0.3, 1); }',
+    '.mma-chat-window { position: absolute; bottom: 70px; ' + windowAlign + ' width: 380px; max-width: calc(100vw - 32px); height: 580px; max-height: calc(100vh - 120px); background: #ffffff; border-radius: 20px; box-shadow: 0 20px 40px -8px rgba(15,23,42,0.3), 0 0 0 1px rgba(15,23,42,0.06); display: flex; flex-direction: column; overflow: hidden; opacity: 0; transform: translateY(20px) scale(0.95); pointer-events: none; transition: opacity 0.25s ease, transform 0.25s cubic-bezier(0.16, 1, 0.3, 1); }',
     '.mma-chat-window.mma-open { opacity: 1; transform: translateY(0) scale(1); pointer-events: auto; }',
     '.mma-header { background: linear-gradient(135deg, ' + themeColor + ', #0f172a); color: #ffffff; padding: 16px 18px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid rgba(255,255,255,0.1); }',
     '.mma-header-left { display: flex; align-items: center; gap: 12px; }',
@@ -255,7 +262,11 @@ const WIDGET_SCRIPT_TEMPLATE = `(function() {
     '.mma-branding { text-align: center; font-size: 10px; color: #94a3b8; display: flex; align-items: center; justify-content: center; gap: 4px; }',
     '.mma-branding a { color: #64748b; text-decoration: none; font-weight: 500; }',
     '.mma-branding a:hover { text-decoration: underline; }',
-    '@media (max-width: 480px) { .mma-chat-window { bottom: 0; right: 0; width: 100vw; max-width: 100vw; height: 100vh; max-height: 100vh; border-radius: 0; } .mma-widget-root { bottom: 16px; right: 16px; } }'
+    '@media (max-width: 768px) { ' +
+      '.mma-widget-root { bottom: ' + customMobileBottom + '; ' + horizMobile + ' } ' +
+      '.mma-launcher-btn { width: 54px; height: 54px; box-shadow: 0 6px 20px rgba(0,0,0,0.28); } ' +
+      '.mma-chat-window { position: fixed; bottom: 0; right: 0; left: 0; width: 100vw; max-width: 100vw; height: 100vh; max-height: 100vh; border-radius: 0; } ' +
+    '}'
   ].join(' ');
 
   var style = document.createElement('style');
@@ -453,7 +464,46 @@ const WIDGET_SCRIPT_TEMPLATE = `(function() {
     }
   }
 
-  launcherBtn.onclick = function() { toggleChat(); };
+  var isDragging = false;
+  var hasDragged = false;
+  var dragStartY = 0;
+  var initialBottom = 0;
+
+  launcherBtn.addEventListener('touchstart', function(e) {
+    if (isOpen) return;
+    var t = e.touches[0];
+    isDragging = true;
+    hasDragged = false;
+    dragStartY = t.clientY;
+    var rect = root.getBoundingClientRect();
+    initialBottom = window.innerHeight - rect.bottom;
+  }, { passive: true });
+
+  window.addEventListener('touchmove', function(e) {
+    if (!isDragging || isOpen) return;
+    var t = e.touches[0];
+    var deltaY = dragStartY - t.clientY;
+    if (Math.abs(deltaY) > 8) {
+      hasDragged = true;
+      var newBottom = initialBottom + deltaY;
+      var maxBottom = window.innerHeight - 80;
+      var minBottom = 65;
+      if (newBottom < minBottom) newBottom = minBottom;
+      if (newBottom > maxBottom) newBottom = maxBottom;
+      root.style.bottom = newBottom + 'px';
+    }
+  }, { passive: true });
+
+  window.addEventListener('touchend', function() {
+    isDragging = false;
+  });
+
+  launcherBtn.onclick = function() {
+    if (!hasDragged) {
+      toggleChat();
+    }
+    hasDragged = false;
+  };
   closeBtn.onclick = function() { toggleChat(false); };
 
   resetBtn.onclick = function() {
