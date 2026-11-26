@@ -28,6 +28,21 @@ import {
   maskKey,
   ROLE_CONFIG
 } from "./lib/gemini.js";
+import {
+  initManagedBotsTable,
+  verifyTelegramBotToken,
+  setTelegramBotWebhook,
+  deleteTelegramBotWebhook,
+  getManagedBots,
+  getManagedBotById,
+  registerManagedBot,
+  updateManagedBot,
+  toggleManagedBot,
+  deleteManagedBot,
+  relinkManagedBotWebhook,
+  createChildBotEnv,
+  maskBotToken
+} from "./lib/bot_factory.js";
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -3914,9 +3929,10 @@ async function sendStartMenu(env, chatId, user, admin) {
   const userId = String(user?.telegram_id || chatId);
   const userTz = await getUserTimezone(env, userId);
   const greeting = getGreeting(userTz);
-  const caption =
-    `${greeting}, *Selamat datang di Multimediatama Ai Bot*${firstName ? `, ${firstName}` : ""}!\n\n` +
-    `Saya adalah asisten AI cerdas yang siap membantu Anda kapan saja. Silakan pilih menu di bawah ini:`;
+  const botTitle = env.BOT_NAME || "Multimediatama Ai Bot";
+  const caption = env.GREETING_MESSAGE ||
+    (`${greeting}, *Selamat datang di ${botTitle}*${firstName ? `, ${firstName}` : ""}!\n\n` +
+    `Saya adalah asisten AI cerdas yang siap membantu Anda kapan saja. Silakan pilih menu di bawah ini:`);
 
   const inlineKeyboard = [
     [
@@ -4443,13 +4459,70 @@ async function sendAdminMenu(env, chatId) {
             { text: "🔐 Sandi Dashboard", callback_data: "info_password" }
           ],
           [
-            { text: "💳 Pembayaran DOKU", callback_data: "menu_payment" },
+            { text: "🤖 Pabrik Bot AI (Multi-Bot)", callback_data: "menu_bot_factory" },
+            { text: "💳 Pembayaran DOKU", callback_data: "menu_payment" }
+          ],
+          [
             { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
           ]
         ]
       }
     }
   );
+}
+
+async function sendAdminBotFactoryMenu(env, chatId) {
+  const bots = await getManagedBots(env);
+  let text =
+    `🤖 *Pabrik Bot AI (Multi-Bot Platform)* 🏭\n\n` +
+    `Fitur ini memungkinkan Anda memproduksi dan menjalankan banyak bot Telegram sekaligus dalam satu server ini. Setiap bot anak memiliki token, persona/prompt AI, dan kuota terpisah!\n\n` +
+    `📊 *Total Bot Diproduksi:* *${bots.length} Bot*\n\n`;
+
+  if (bots.length === 0) {
+    text += `_Belum ada bot anak yang didaftarkan._\n\n` +
+      `💡 *Cara membuat bot baru:*\n` +
+      `1. Buka @BotFather di Telegram lalu buat bot baru (\`/newbot\`).\n` +
+      `2. Salin *API Token* bot yang diberikan BotFather.\n` +
+      `3. Klik tombol *➕ Daftarkan Bot Baru* di bawah ini atau ketik:\n` +
+      `   \`/daftarkanbot <TOKEN>\`\n\n`;
+  } else {
+    text += `*Daftar Bot Anak:*\n`;
+    bots.forEach((b, idx) => {
+      const status = b.is_active ? "🟢 Aktif" : "🔴 Nonaktif";
+      const u = b.bot_username ? `@${b.bot_username}` : b.id;
+      text += `${idx + 1}. *${b.bot_title || u}* (${status})\n` +
+        `   • Akun: ${b.bot_username ? `[${u}](https://t.me/${b.bot_username})` : "-"}\n` +
+        `   • ID: \`${b.id}\` | Kuota: ${b.daily_quota}/hari\n\n`;
+    });
+  }
+
+  text += `*Perintah Cepat Admin:*\n` +
+    `• \`/daftarkanbot <TOKEN>\` — Daftarkan bot baru otomatis\n` +
+    `• \`/daftarbot\` — Lihat status semua bot anak\n` +
+    `• \`/hapusbot <ID>\` — Hapus bot anak dari sistem\n\n` +
+    `_Pilih tombol di bawah untuk tindakan cepat:_`;
+
+  const buttons = [
+    [{ text: "➕ Daftarkan Bot Baru", callback_data: "factory_add_bot_prompt" }]
+  ];
+
+  if (bots.length > 0) {
+    for (const b of bots) {
+      const u = b.bot_username ? `@${b.bot_username}` : b.id;
+      const toggleLabel = b.is_active ? "⏸️ Matikan" : "▶️ Aktifkan";
+      buttons.push([
+        { text: `${toggleLabel} ${u}`, callback_data: `factory_toggle_${b.id}_${b.is_active ? 0 : 1}` },
+        { text: `🗑️ Hapus`, callback_data: `factory_del_${b.id}` }
+      ]);
+    }
+  }
+
+  buttons.push([{ text: "👑 Kembali ke Panel Admin", callback_data: "menu_admin" }]);
+
+  await sendText(env, chatId, text, {
+    parse_mode: "Markdown",
+    reply_markup: { inline_keyboard: buttons }
+  });
 }
 
 async function sendChatAiMenu(env, chatId, userId, admin) {
@@ -4568,10 +4641,77 @@ async function sendSettingsMenu(env, chatId, userId, admin = false) {
 
 async function handleCallbackQuery(env, query) {
   if (!query?.from) return;
-  const chatId = query.message?.chat?.id;
-  const userId = String(query.from.id);
-  const admin = isAdmin(env, userId) || (await isUserAdmin(env, userId));
+  const rawUserId = String(query.from.id);
+  const userId = env.BOT_ID && env.BOT_ID !== "main" ? `${env.BOT_ID}:${rawUserId}` : rawUserId;
+  const admin = !env.IS_CHILD_BOT && (isAdmin(env, rawUserId) || (await isUserAdmin(env, rawUserId)));
   const data = query.data;
+
+  // --- SUBMENU: PABRIK BOT AI (MULTI-BOT) ---
+  if (data === "menu_bot_factory") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await sendAdminBotFactoryMenu(env, chatId);
+    return;
+  }
+
+  if (data === "factory_add_bot_prompt") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES(?, 'awaiting_factory_bot_token')
+      ON CONFLICT(key) DO UPDATE SET value='awaiting_factory_bot_token'
+    `).bind(`admin_state_${rawUserId}`).run();
+
+    await sendText(env, chatId,
+      `🤖 *Pendaftaran Bot Anak Baru (Pabrik Bot AI)*\n\n` +
+      `Silakan kirimkan *Bot Token* yang Anda dapatkan dari @BotFather di chat ini.\n\n` +
+      `*Format yang didukung:*\n` +
+      `1️⃣ *Token Saja:*\n` +
+      `\`123456789:ABCdefGHIjklMNO...\`\n\n` +
+      `2️⃣ *Token + Nama + Instruksi Persona AI:*\n` +
+      `\`<TOKEN> | <NAMA_BOT> | <PROMPT_PERSONA>\`\n\n` +
+      `_Contoh:_\n` +
+      `\`123456789:ABC... | CS Toko Baju | Anda adalah Customer Service Toko Baju yang ramah dan ceria.\`\n\n` +
+      `Ketik /cancel untuk membatalkan.`
+    );
+    return;
+  }
+
+  if (data.startsWith("factory_toggle_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
+      return;
+    }
+    const parts = data.replace("factory_toggle_", "").split("_");
+    const targetState = parseInt(parts.pop(), 10);
+    const botId = parts.join("_");
+    await toggleManagedBot(env, botId, targetState === 1);
+    await answerCallback(env, query.id, targetState === 1 ? "Bot diaktifkan!" : "Bot dimatikan!");
+    await sendAdminBotFactoryMenu(env, chatId);
+    return;
+  }
+
+  if (data.startsWith("factory_del_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
+      return;
+    }
+    const botId = data.replace("factory_del_", "");
+    try {
+      await deleteManagedBot(env, botId);
+      await answerCallback(env, query.id, "Bot anak berhasil dihapus!");
+    } catch (e) {
+      await answerCallback(env, query.id, `Gagal: ${e.message}`, true);
+    }
+    await sendAdminBotFactoryMenu(env, chatId);
+    return;
+  }
 
   // Submenu: Arsip Dokumen Admin
   if (data === "menu_archives") {
@@ -6542,9 +6682,10 @@ async function handleCallbackQuery(env, query) {
 async function handleMessage(env, message) {
   if (!message?.from || message.from.is_bot) return;
   const chatId = message.chat.id;
-  const userId = String(message.from.id);
-  const user = await ensureUser(env, message.from);
-  const admin = isAdmin(env, userId) || (await isUserAdmin(env, userId));
+  const rawUserId = String(message.from.id);
+  const userId = env.BOT_ID && env.BOT_ID !== "main" ? `${env.BOT_ID}:${rawUserId}` : rawUserId;
+  const user = await ensureUser(env, { ...message.from, id: userId });
+  const admin = !env.IS_CHILD_BOT && (isAdmin(env, rawUserId) || (await isUserAdmin(env, rawUserId)));
   const text = (message.text || "").trim();
 
   // Handle pengiriman lokasi GPS untuk penentuan zona waktu otomatis
@@ -6587,6 +6728,56 @@ async function handleMessage(env, message) {
         await sendText(env, chatId, "Operasi admin telah dibatalkan.");
         return;
       }
+    }
+
+    if (adminState === "awaiting_factory_bot_token") {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (text.startsWith("/cancel")) {
+        await sendText(env, chatId, "Pendaftaran bot anak dibatalkan.");
+        await sendAdminBotFactoryMenu(env, chatId);
+        return;
+      }
+
+      const parts = text.split("|").map(s => s.trim());
+      const token = parts[0];
+      const botTitle = parts[1] || "";
+      const systemPrompt = parts[2] || "";
+
+      await sendText(env, chatId, "⏳ Sedang memverifikasi token dan memasang webhook Telegram...");
+      try {
+        const workerOrigin = "https://multimedia-ai-bot.info-sakahayang.workers.dev";
+        const result = await registerManagedBot(env, {
+          botToken: token,
+          botTitle,
+          systemPrompt,
+          ownerId: rawUserId
+        }, workerOrigin);
+
+        await sendText(env, chatId,
+          `🎉 *BOT ANAK BERHASIL DIPRODUKSI & AKTIF!* 🚀\n\n` +
+          `• *Nama Bot:* ${result.title}\n` +
+          `• *Username:* [@${result.username}](https://t.me/${result.username})\n` +
+          `• *Bot ID:* \`${result.id}\`\n` +
+          `• *Webhook URL:* \`${result.webhookUrl}\`\n` +
+          `• *Status:* 🟢 Aktif 100% di Cloudflare Workers\n\n` +
+          `_Bot sudah langsung siap digunakan! Silakan buka [@${result.username}](https://t.me/${result.username}) dan klik Start untuk mencoba._`,
+          {
+            parse_mode: "Markdown",
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: `🤖 Buka @${result.username}`, url: `https://t.me/${result.username}` }],
+                [{ text: "⚙️ Kelola Pabrik Bot", callback_data: "menu_bot_factory" }]
+              ]
+            }
+          }
+        );
+      } catch (e) {
+        await sendText(env, chatId,
+          `❌ Gagal memproduksi bot:\n${e.message}\n\nPastikan token dari @BotFather benar dan belum terdaftar.`
+        );
+        await sendAdminBotFactoryMenu(env, chatId);
+      }
+      return;
     }
 
     if (adminState && adminState.startsWith("awaiting_qprice_")) {
@@ -8453,6 +8644,85 @@ async function handleMessage(env, message) {
     return;
   }
 
+  // Perintah Pabrik Bot AI (Multi-Bot Platform)
+  if (text.startsWith("/daftarkanbot") || text.startsWith("/buatbot")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length < 2) {
+      await sendText(env, chatId,
+        "🤖 *Format Perintah /daftarkanbot*\n\n" +
+        "Gunakan:\n" +
+        "`/daftarkanbot <TOKEN_BOTFATHER>`\n\n" +
+        "Contoh:\n" +
+        "`/daftarkanbot 123456789:ABCdefGHI...`\n\n" +
+        "_Atau buka menu *Pabrik Bot AI* di Panel Admin untuk formulir lengkap._"
+      );
+      return;
+    }
+    const token = parts[1].trim();
+    await sendText(env, chatId, "⏳ Sedang memverifikasi token dan memasang webhook Telegram...");
+    try {
+      const workerOrigin = "https://multimedia-ai-bot.info-sakahayang.workers.dev";
+      const result = await registerManagedBot(env, {
+        botToken: token,
+        ownerId: rawUserId
+      }, workerOrigin);
+
+      await sendText(env, chatId,
+        `🎉 *BOT ANAK BERHASIL DIPRODUKSI & AKTIF!* 🚀\n\n` +
+        `• *Nama Bot:* ${result.title}\n` +
+        `• *Username:* [@${result.username}](https://t.me/${result.username})\n` +
+        `• *Bot ID:* \`${result.id}\`\n` +
+        `• *Webhook:* \`${result.webhookUrl}\`\n\n` +
+        `_Bot sudah langsung aktif! Buka [@${result.username}](https://t.me/${result.username}) dan klik Start untuk mencoba._`,
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: `🤖 Buka @${result.username}`, url: `https://t.me/${result.username}` }],
+              [{ text: "⚙️ Kelola Pabrik Bot", callback_data: "menu_bot_factory" }]
+            ]
+          }
+        }
+      );
+    } catch (e) {
+      await sendText(env, chatId, `❌ Gagal: ${e.message}`);
+    }
+    return;
+  }
+
+  if (text.startsWith("/daftarbot") || text.startsWith("/listbot") || lowerText === "pabrik bot" || lowerText === "daftar bot") {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    await sendAdminBotFactoryMenu(env, chatId);
+    return;
+  }
+
+  if (text.startsWith("/hapusbot")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length < 2) {
+      await sendText(env, chatId, "Gunakan: `/hapusbot <ID_BOT>` (lihat ID di /daftarbot)");
+      return;
+    }
+    const botId = parts[1].trim();
+    try {
+      await deleteManagedBot(env, botId);
+      await sendText(env, chatId, `✅ Bot \`${botId}\` berhasil dihapus dan webhook Telegram telah dicopot.`);
+    } catch (e) {
+      await sendText(env, chatId, `❌ Gagal menghapus: ${e.message}`);
+    }
+    return;
+  }
+
   // Pengaturan API Key oleh Admin
   if (text.startsWith("/setkey") || text.startsWith("/apikey")) {
     if (!admin) {
@@ -9707,6 +9977,68 @@ small{color:#94a3b8}
   </div>
 
   <div class="panel">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
+      <div>
+        <h3 style="margin:0 0 4px">🤖 Pabrik Bot AI (Multi-Bot Generator)</h3>
+        <p class="muted" style="margin:0;font-size:13px">Daftarkan dan produksi bot Telegram baru secara mandiri. Masing-masing bot memiliki persona AI, token, dan kuota terpisah.</p>
+      </div>
+      <div id="botStatsBadge" class="badge badge-blue">Memuat...</div>
+    </div>
+
+    <!-- TABEL BOT ANAK -->
+    <div style="overflow-x:auto;margin-top:10px">
+      <table style="width:100%;border-collapse:collapse;font-size:13px">
+        <thead>
+          <tr style="border-bottom:1px solid #334155;color:#94a3b8;text-align:left">
+            <th style="padding:8px">Nama &amp; Akun</th>
+            <th style="padding:8px">Token</th>
+            <th style="padding:8px">Kuota/Hari</th>
+            <th style="padding:8px">Status</th>
+            <th style="padding:8px;text-align:center">Aksi</th>
+          </tr>
+        </thead>
+        <tbody id="botsTableBody">
+          <tr><td colspan="5" class="muted" style="text-align:center;padding:12px">Memuat bot anak...</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- FORM DAFTARKAN BOT BARU -->
+    <div style="margin-top:16px;padding:14px;background:#0f172a;border:1px solid #263451;border-radius:10px">
+      <h4 style="margin:0 0 8px;font-size:14px;color:#60a5fa">➕ Daftarkan Bot Telegram Baru</h4>
+      <p class="muted" style="font-size:12px;margin:0 0 10px">
+        Buat bot baru di <a href="https://t.me/BotFather" target="_blank" style="color:#60a5fa;text-decoration:underline">@BotFather</a> di Telegram, lalu tempel tokennya di bawah ini:
+      </p>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:10px">
+        <div>
+          <label style="display:block;margin-bottom:4px;font-size:12px;color:#94a3b8">Bot Token (@BotFather) *</label>
+          <input id="newBotToken" placeholder="Contoh: 123456789:ABCdefGHI..." style="margin:0" />
+        </div>
+        <div>
+          <label style="display:block;margin-bottom:4px;font-size:12px;color:#94a3b8">Nama / Judul Bot (Opsional)</label>
+          <input id="newBotTitle" placeholder="Contoh: CS Toko Baju Online" style="margin:0" />
+        </div>
+        <div>
+          <label style="display:block;margin-bottom:4px;font-size:12px;color:#94a3b8">Kuota Pesan Harian</label>
+          <input id="newBotQuota" type="number" value="30" placeholder="30" style="margin:0" />
+        </div>
+      </div>
+      <div style="margin-bottom:10px">
+        <label style="display:block;margin-bottom:4px;font-size:12px;color:#94a3b8">Instruksi Sistem / Persona AI (Prompt Khusus)</label>
+        <textarea id="newBotPrompt" rows="3" placeholder="Contoh: Anda adalah Asisten Layanan Pelanggan Toko Baju Online. Jawab pertanyaan seputar ukuran, bahan kain, dan pemesanan dengan ramah dan sopan." style="margin:0"></textarea>
+      </div>
+      <div style="margin-bottom:10px">
+        <label style="display:block;margin-bottom:4px;font-size:12px;color:#94a3b8">API Key Gemini Khusus (Opsional, kosongkan untuk memakai default server)</label>
+        <input id="newBotGeminiKey" placeholder="AIzaSy... (Opsional)" style="margin:0" />
+      </div>
+      <button id="btnRegisterBot" onclick="registerNewBot()" style="background:#0284c7;font-weight:600;padding:10px 22px">
+        🚀 Daftarkan &amp; Pasang Webhook Otomatis
+      </button>
+      <p id="botMsg" class="muted" style="margin-top:8px;font-size:13px"></p>
+    </div>
+  </div>
+
+  <div class="panel">
     <h3>Pengaturan API Key Gemini</h3>
     <p class="muted">Key aktif: <strong id="activeKey" style="color:#60a5fa">—</strong> (<span id="keySource">—</span>) &bull; Model: <span id="activeModel">—</span></p>
     <p class="muted">Dapatkan API Key di <a href="https://aistudio.google.com/" target="_blank" style="color:#60a5fa;text-decoration:underline">Google AI Studio (https://aistudio.google.com/)</a></p>
@@ -9879,6 +10211,7 @@ function showDashboard(stats) {
   loadArchives();
   loadGhToken();
   loadWaConfig();
+  loadBots();
 }
 
 async function handleLogin() {
@@ -10283,6 +10616,121 @@ async function resetQuotaPackagesDefault() {
     await loadQuotaPackages();
   } catch(e) {
     if (msg) msg.textContent = e.message;
+  }
+}
+
+async function loadBots() {
+  try {
+    const list = await api("/admin/api/bots");
+    const badge = document.getElementById("botStatsBadge");
+    if (badge) badge.textContent = list.length + " Bot Anak";
+    const tbody = document.getElementById("botsTableBody");
+    if (!tbody) return;
+    if (!list || list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" class="muted" style="text-align:center;padding:14px">Belum ada bot anak yang didaftarkan. Gunakan formulir di bawah untuk menambahkan bot baru.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = list.map(b => {
+      const activeLabel = b.is_active ? '<span style="color:#34d399">🟢 Aktif</span>' : '<span style="color:#f87171">🔴 Nonaktif</span>';
+      const tgLink = b.bot_username ? '<a href="https://t.me/' + esc(b.bot_username) + '" target="_blank" style="color:#60a5fa;text-decoration:none">@' + esc(b.bot_username) + '</a>' : '<span class="muted">-</span>';
+      return '<tr style="border-bottom:1px solid #1e293b">' +
+        '<td style="padding:8px"><strong>' + esc(b.bot_title || b.id) + '</strong><br>' + tgLink + '</td>' +
+        '<td style="padding:8px"><code style="font-size:11px">' + esc(b.bot_token_masked) + '</code></td>' +
+        '<td style="padding:8px">' + b.daily_quota + ' / hari</td>' +
+        '<td style="padding:8px">' + activeLabel + '</td>' +
+        '<td style="padding:8px;text-align:center;white-space:nowrap">' +
+          '<button data-id="' + esc(b.id) + '" data-active="' + (b.is_active ? 0 : 1) + '" onclick="toggleBot(this.dataset.id, this.dataset.active)" style="background:' + (b.is_active ? '#475569' : '#16a34a') + ';padding:4px 8px;font-size:11px;margin:0 2px;border-radius:5px">' + (b.is_active ? 'Matikan' : 'Aktifkan') + '</button>' +
+          '<button data-id="' + esc(b.id) + '" onclick="relinkBotWebhook(this.dataset.id)" style="background:#0284c7;padding:4px 8px;font-size:11px;margin:0 2px;border-radius:5px">🔄 Webhook</button>' +
+          '<button data-id="' + esc(b.id) + '" onclick="deleteBot(this.dataset.id)" style="background:#ef4444;padding:4px 8px;font-size:11px;margin:0 2px;border-radius:5px">🗑️ Hapus</button>' +
+        '</td>' +
+      '</tr>';
+    }).join("");
+  } catch(e) {
+    const tbody = document.getElementById("botsTableBody");
+    if (tbody) tbody.innerHTML = '<tr><td colspan="5" class="muted" style="text-align:center;color:#f87171;padding:14px">Gagal memuat bot: ' + esc(e.message) + '</td></tr>';
+  }
+}
+
+async function registerNewBot() {
+  const token = (document.getElementById("newBotToken").value || "").trim();
+  const title = (document.getElementById("newBotTitle").value || "").trim();
+  const quota = parseInt(document.getElementById("newBotQuota").value || "30", 10);
+  const prompt = (document.getElementById("newBotPrompt").value || "").trim();
+  const geminiKey = (document.getElementById("newBotGeminiKey").value || "").trim();
+  const msg = document.getElementById("botMsg");
+  const btn = document.getElementById("btnRegisterBot");
+
+  if (!token) {
+    msg.style.color = "#f87171";
+    msg.textContent = "Token bot Telegram wajib diisi!";
+    return;
+  }
+  msg.style.color = "#93c5fd";
+  msg.textContent = "Memverifikasi token & memasang webhook...";
+  btn.disabled = true;
+
+  try {
+    const res = await api("/admin/api/bots", {
+      method: "POST",
+      body: JSON.stringify({
+        botToken: token,
+        botTitle: title,
+        dailyQuota: quota,
+        systemPrompt: prompt,
+        customGeminiKey: geminiKey
+      })
+    });
+    msg.style.color = "#34d399";
+    msg.innerHTML = "✅ Berhasil mendaftarkan bot <b>@" + esc(res.username || res.title) + "</b>! Webhook aktif.";
+    document.getElementById("newBotToken").value = "";
+    document.getElementById("newBotTitle").value = "";
+    document.getElementById("newBotPrompt").value = "";
+    document.getElementById("newBotGeminiKey").value = "";
+    await loadBots();
+  } catch(e) {
+    msg.style.color = "#f87171";
+    msg.textContent = "Gagal: " + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function toggleBot(id, targetActive) {
+  try {
+    await api("/admin/api/bots/toggle", {
+      method: "POST",
+      body: JSON.stringify({ id, isActive: targetActive === "1" || targetActive === 1 })
+    });
+    await loadBots();
+  } catch(e) {
+    alert("Gagal mengubah status: " + e.message);
+  }
+}
+
+async function relinkBotWebhook(id) {
+  if (!confirm("Pasang ulang webhook Telegram untuk bot ini?")) return;
+  try {
+    await api("/admin/api/bots/relink", {
+      method: "POST",
+      body: JSON.stringify({ id })
+    });
+    alert("Webhook berhasil dipasang ulang ke Cloudflare Worker!");
+    await loadBots();
+  } catch(e) {
+    alert("Gagal relink webhook: " + e.message);
+  }
+}
+
+async function deleteBot(id) {
+  if (!confirm("Yakin ingin menghapus bot ini? Webhook di Telegram akan dicopot.")) return;
+  try {
+    await api("/admin/api/bots/delete", {
+      method: "POST",
+      body: JSON.stringify({ id })
+    });
+    await loadBots();
+  } catch(e) {
+    alert("Gagal menghapus bot: " + e.message);
   }
 }
 
@@ -11262,6 +11710,51 @@ async function adminApi(request, env, pathname, url) {
     }
     return json({ sent, failed });
   }
+
+  // --- API PABRIK BOT AI (MULTI-BOT) ---
+  if (pathname === "/admin/api/bots" && request.method === "GET") {
+    const bots = await getManagedBots(env);
+    return json(bots);
+  }
+  if (pathname === "/admin/api/bots" && request.method === "POST") {
+    const body = await request.json();
+    try {
+      const result = await registerManagedBot(env, body, url.origin);
+      return json({ ok: true, ...result });
+    } catch (e) {
+      return json({ ok: false, error: e.message }, 400);
+    }
+  }
+  if (pathname === "/admin/api/bots/toggle" && request.method === "POST") {
+    const body = await request.json();
+    const id = String(body.id || "").trim();
+    if (!id) return json({ ok: false, error: "ID bot wajib diisi." }, 400);
+    const res = await toggleManagedBot(env, id, Boolean(body.isActive));
+    return json(res);
+  }
+  if (pathname === "/admin/api/bots/relink" && request.method === "POST") {
+    const body = await request.json();
+    const id = String(body.id || "").trim();
+    if (!id) return json({ ok: false, error: "ID bot wajib diisi." }, 400);
+    try {
+      const res = await relinkManagedBotWebhook(env, id, url.origin);
+      return json(res);
+    } catch (e) {
+      return json({ ok: false, error: e.message }, 400);
+    }
+  }
+  if (pathname === "/admin/api/bots/delete" && request.method === "POST") {
+    const body = await request.json();
+    const id = String(body.id || "").trim();
+    if (!id) return json({ ok: false, error: "ID bot wajib diisi." }, 400);
+    try {
+      await deleteManagedBot(env, id);
+      return json({ ok: true });
+    } catch (e) {
+      return json({ ok: false, error: e.message }, 400);
+    }
+  }
+
   return json({ error: "Not found" }, 404);
 }
 
@@ -11372,6 +11865,28 @@ export default {
         return json({ ok: true });
       } catch (e) {
         console.error("Webhook error", e);
+        return json({ ok: false }, 200);
+      }
+    }
+    // Webhook untuk Bot Anak (Child Bots yang diproduksi oleh Pabrik Bot)
+    if (url.pathname.startsWith("/webhook/bot/") && request.method === "POST") {
+      const botId = url.pathname.replace("/webhook/bot/", "").trim();
+      const childBot = await getManagedBotById(env, botId);
+      if (!childBot || !childBot.is_active) {
+        return new Response("Bot inactive or not found", { status: 404 });
+      }
+      const secret = request.headers.get("x-telegram-bot-api-secret-token");
+      if (childBot.webhook_secret && secret !== childBot.webhook_secret) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      const update = await request.json();
+      try {
+        const childEnv = createChildBotEnv(env, childBot);
+        if (update.message) await handleMessage(childEnv, update.message);
+        if (update.callback_query) await handleCallbackQuery(childEnv, update.callback_query);
+        return json({ ok: true });
+      } catch (e) {
+        console.error(`Child bot webhook error (${botId}):`, e);
         return json({ ok: false }, 200);
       }
     }

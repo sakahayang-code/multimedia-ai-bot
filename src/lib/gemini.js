@@ -139,6 +139,9 @@ export function maskKey(key) {
 }
 
 export async function getActiveGeminiKey(env) {
+  if (env.IS_CHILD_BOT && env.GEMINI_API_KEY) {
+    return env.GEMINI_API_KEY.trim();
+  }
   try {
     if (env.DB) {
       const row = await env.DB.prepare("SELECT value FROM settings WHERE key='gemini_api_key'").first();
@@ -260,8 +263,9 @@ export async function askGemini(
     timeContext = `Waktu UTC saat ini: ${new Date().toISOString()}`;
   }
 
+  const activePrompt = options.systemPrompt || env.SYSTEM_PROMPT || selectedRole.prompt;
   const systemText = [
-    selectedRole.prompt,
+    activePrompt,
     timeContext,
     "Jika tidak yakin, katakan tidak yakin. Jangan mengarang fakta.",
     memory
