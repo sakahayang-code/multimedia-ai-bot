@@ -18,8 +18,8 @@ function sleep(ms) {
 
 function isTemporaryError(error) {
   return (
-    [429, 500, 502, 503, 504].includes(error.status) ||
-    /high demand|overloaded|temporarily unavailable|rate limit/i.test(
+    [429, 500, 502, 503, 504, 524].includes(error.status) ||
+    /high demand|overloaded|temporarily unavailable|rate limit|timeout|batas waktu|524/i.test(
       error.message || ""
     )
   );
@@ -187,44 +187,71 @@ export async function validateGeminiKey(apiKey) {
 }
 
 async function requestGemini(env, model, contents, apiKey) {
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-    {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-goog-api-key": apiKey
-      },
-      body: JSON.stringify({
-        contents,
-        generationConfig: {
-          temperature: 0.7,
-          maxOutputTokens: 1800
-        }
-      })
-    }
-  );
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 25000);
 
-  const data = await response.json();
-
-  if (!response.ok) {
-    const error = new Error(
-      data?.error?.message || `Gemini API error ${response.status}`
+  try {
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-goog-api-key": apiKey
+        },
+        body: JSON.stringify({
+          contents,
+          generationConfig: {
+            temperature: 0.7,
+            maxOutputTokens: 1800
+          }
+        }),
+        signal: controller.signal
+      }
     );
-    error.status = response.status;
-    throw error;
+
+    const rawText = await response.text();
+    let data;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      const error = new Error(
+        response.status >= 500 || rawText.includes("524")
+          ? `Layanan AI Google sedang sibuk (HTTP ${response.status}). Coba beberapa saat lagi.`
+          : `Gagal membaca respon Google: ${rawText.slice(0, 100)}`
+      );
+      error.status = response.status || 502;
+      throw error;
+    }
+
+    if (!response.ok) {
+      const error = new Error(
+        data?.error?.message || `Gemini API error ${response.status}`
+      );
+      error.status = response.status;
+      throw error;
+    }
+
+    const answer = (data.candidates?.[0]?.content?.parts || [])
+      .map(part => part.text || "")
+      .join("\n")
+      .trim();
+
+    if (!answer) {
+      throw new Error("AI tidak mengembalikan jawaban.");
+    }
+
+    return answer;
+  } catch (err) {
+    if (err.name === "AbortError") {
+      const timeoutErr = new Error("Koneksi ke Google Gemini AI melebihi batas waktu (timeout).");
+      timeoutErr.status = 504;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
   }
-
-  const answer = (data.candidates?.[0]?.content?.parts || [])
-    .map(part => part.text || "")
-    .join("\n")
-    .trim();
-
-  if (!answer) {
-    throw new Error("AI tidak mengembalikan jawaban.");
-  }
-
-  return answer;
 }
 
 export async function askGemini(
@@ -331,9 +358,9 @@ export async function askGemini(
   ];
 
   const models = [
-    { name: primaryModel, attempts: 3 },
+    { name: primaryModel, attempts: 2 },
     ...(fallbackModel !== primaryModel
-      ? [{ name: fallbackModel, attempts: 2 }]
+      ? [{ name: fallbackModel, attempts: 1 }]
       : [])
   ];
 
