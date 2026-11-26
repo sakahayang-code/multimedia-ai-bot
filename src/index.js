@@ -1456,12 +1456,6 @@ async function findMatchingDigitalProduct(env, searchTitle) {
       LIMIT 1
     `).bind(q, q, q).first();
     if (p) return p;
-
-    // 3. Jika hanya ada 1 produk digital terdaftar di sistem, cocokkan otomatis
-    const all = await env.DB.prepare("SELECT * FROM digital_products LIMIT 2").all();
-    if (all?.results?.length === 1) {
-      return all.results[0];
-    }
   } catch (err) {
     console.warn("findMatchingDigitalProduct error:", err);
   }
@@ -1646,6 +1640,74 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "DOKU QRIS
     const formattedAmount = `Rp ${Number(trans.amount).toLocaleString("id-ID")}`;
     const appName = env.APP_NAME || "Multimediatama Ai Bot";
 
+    // 1. PRIORITAS UTAMA: Transaksi Pembelian Kuota AI (QUOTA)
+    if (trans.transaction_type === "QUOTA") {
+      let quotaToAdd = 50;
+      let packageLabel = "50 Kuota Pesan AI";
+
+      if (trans.items_json) {
+        try {
+          const itemObj = JSON.parse(trans.items_json);
+          if (itemObj.quota) {
+            quotaToAdd = Number(itemObj.quota);
+          } else if (itemObj.package) {
+            packageLabel = itemObj.package;
+            const match = itemObj.package.match(/(\d+)/);
+            if (match) quotaToAdd = parseInt(match[1], 10);
+          }
+        } catch {}
+      }
+
+      const amt = Number(trans.amount || 0);
+      if (!quotaToAdd || quotaToAdd <= 50) {
+        if (amt >= 55000) {
+          quotaToAdd = 500;
+          packageLabel = "👑 Paket Sultan (500 Pesan AI)";
+        } else if (amt >= 20000) {
+          quotaToAdd = 150;
+          packageLabel = "🚀 Paket Populer (150 Pesan AI)";
+        } else {
+          quotaToAdd = 50;
+          packageLabel = "📦 Paket Hemat (50 Pesan AI)";
+        }
+      }
+
+      await env.DB.prepare(`
+        INSERT INTO settings (key, value)
+        VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(excluded.value AS INTEGER) + CAST(settings.value AS INTEGER) AS TEXT)
+      `).bind(`user_extra_quota_${trans.user_id}`, String(quotaToAdd)).run().catch(() => {});
+
+      const successMsg =
+        `🎉 *PEMBAYARAN KUOTA AI BERHASIL DITERIMA!* 💎\n\n` +
+        `• *No. Invoice:* \`${trans.invoice_number}\`\n` +
+        `• *Paket:* ${packageLabel}\n` +
+        `• *Total:* *${formattedAmount}*\n` +
+        `• *Metode:* ${paymentMethod}\n` +
+        `• *Status:* ✅ *LUNAS*\n\n` +
+        `🚀 *Bonus kuota tambahan sebesar +${quotaToAdd} Pesan AI* telah otomatis diaktifkan di akun Anda!\n` +
+        `Kuota ini tanpa batas kadaluarsa dan otomatis digunakan setiap kali kuota harian gratis Anda habis. Ketik /kuota atau /usage untuk memeriksa sisa kuota. Selamat berkarya! 🙏`;
+
+      if (trans.platform === "whatsapp") {
+        await sendWaText(env, trans.user_id, successMsg);
+      } else {
+        await sendText(env, trans.user_id, successMsg);
+      }
+
+      await broadcastToAdmins(env,
+        `💎 *TOP UP KUOTA AI BERHASIL!* 💎\n\n` +
+        `• *No. Invoice:* \`${trans.invoice_number}\`\n` +
+        `• *User ID:* \`${trans.user_id}\` (${trans.platform})\n` +
+        `• *Nama:* ${trans.customer_name || "-"}\n` +
+        `• *Paket:* ${packageLabel}\n` +
+        `• *Total:* *${formattedAmount}*\n` +
+        `• *Bonus Kuota:* +${quotaToAdd} Pesan\n` +
+        `• *Metode:* ${paymentMethod}`
+      );
+
+      return { ok: true, fulfilled: true, type: "QUOTA", quotaAdded: quotaToAdd };
+    }
+
     await ensureDigitalProductsTable(env);
 
     // Cek apakah transaksi ini merupakan pesanan produk digital yang cocok
@@ -1738,36 +1800,6 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "DOKU QRIS
         `📦 *Rincian Pesanan:* \n${trans.items_json ? trans.items_json : "-"}\n\n` +
         `⚠️ *Pemberitahuan:* Produk ini belum ditautkan dengan file digital otomatis di sistem.\n` +
         `Anda dapat mengirimkan file secara manual atau daftarkan produknya lewat menu /admin > Kelola Produk Digital.`
-      );
-    } else if (trans.transaction_type === "QUOTA") {
-      const quotaToAdd = 100;
-      await env.DB.prepare(`
-        INSERT INTO settings (key, value)
-        VALUES (?, ?)
-        ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(excluded.value AS INTEGER) + CAST(settings.value AS INTEGER) AS TEXT)
-      `).bind(`user_extra_quota_${trans.user_id}`, String(quotaToAdd)).run().catch(() => {});
-
-      const successMsg =
-        `🎉 *PEMBAYARAN BERHASIL DITERIMA!* 🎉\n\n` +
-        `• *No. Invoice:* \`${trans.invoice_number}\`\n` +
-        `• *Total:* *${formattedAmount}*\n` +
-        `• *Metode:* ${paymentMethod}\n` +
-        `• *Status:* ✅ *LUNAS*\n\n` +
-        `🚀 Kuota tambahan sebesar *+${quotaToAdd} Pesan AI* telah otomatis diaktifkan di akun Anda! Selamat menggunakan.`;
-
-      if (trans.platform === "whatsapp") {
-        await sendWaText(env, trans.user_id, successMsg);
-      } else {
-        await sendText(env, trans.user_id, successMsg);
-      }
-
-      await broadcastToAdmins(env,
-        `💎 *TOP UP KUOTA AI BERHASIL!* 💎\n\n` +
-        `• *No. Invoice:* \`${trans.invoice_number}\`\n` +
-        `• *User ID:* \`${trans.user_id}\` (${trans.platform})\n` +
-        `• *Total:* *${formattedAmount}*\n` +
-        `• *Bonus Kuota:* +${quotaToAdd} Pesan\n` +
-        `• *Metode:* ${paymentMethod}`
       );
     } else {
       const invMsg =
@@ -1924,8 +1956,25 @@ function renderCheckoutHtml(trans, dokuConfig, origin) {
 
 function renderSuccessHtml(trans, matchedProduct = null) {
   const amountFormatted = Number(trans?.amount || 0).toLocaleString("id-ID");
-  const dlUrl = matchedProduct?.file_url ? normalizeDownloadUrl(matchedProduct.file_url) : "";
-  const productName = matchedProduct?.product_name || "Produk Digital";
+  const isQuota = trans?.transaction_type === "QUOTA";
+
+  let quotaLabel = "Kuota Pesan AI";
+  if (isQuota) {
+    if (trans.items_json) {
+      try {
+        const itemObj = JSON.parse(trans.items_json);
+        if (itemObj.package) quotaLabel = itemObj.package;
+        else if (itemObj.quota) quotaLabel = `${itemObj.quota} Kuota Pesan AI`;
+      } catch {}
+    }
+    if (quotaLabel === "Kuota Pesan AI") {
+      const amt = Number(trans?.amount || 0);
+      quotaLabel = amt >= 55000 ? "👑 Paket Sultan (500 Pesan AI)" : (amt >= 20000 ? "🚀 Paket Populer (150 Pesan AI)" : "📦 Paket Hemat (50 Pesan AI)");
+    }
+  }
+
+  const dlUrl = (!isQuota && matchedProduct?.file_url) ? normalizeDownloadUrl(matchedProduct.file_url) : "";
+  const productName = isQuota ? quotaLabel : (matchedProduct?.product_name || (trans?.transaction_type === "CATALOG_ORDER" ? "Pesanan Katalog WhatsApp" : "Layanan Digital"));
 
   return `<!DOCTYPE html>
 <html lang="id">
@@ -1939,10 +1988,10 @@ function renderSuccessHtml(trans, matchedProduct = null) {
 </head>
 <body class="bg-slate-50 text-slate-800 min-h-screen flex items-center justify-center p-4">
   <div class="max-w-md w-full bg-white rounded-2xl shadow-xl border border-slate-100 p-8 text-center">
-    <div class="w-20 h-20 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center text-4xl mx-auto mb-4">
-      ✓
+    <div class="w-20 h-20 ${isQuota ? "bg-blue-100 text-blue-600" : "bg-emerald-100 text-emerald-600"} rounded-full flex items-center justify-center text-4xl mx-auto mb-4">
+      ${isQuota ? "💎" : "✓"}
     </div>
-    <h1 class="text-2xl font-bold text-slate-900">Pembayaran Berhasil!</h1>
+    <h1 class="text-2xl font-bold text-slate-900">${isQuota ? "Kuota AI Berhasil Aktif!" : "Pembayaran Berhasil!"}</h1>
     <p class="text-slate-500 text-sm mt-1">Terima kasih, transaksi Anda telah sukses diverifikasi.</p>
 
     <div class="my-6 p-4 bg-slate-50 rounded-xl border border-slate-100 text-left text-sm space-y-2">
@@ -1950,11 +1999,10 @@ function renderSuccessHtml(trans, matchedProduct = null) {
         <span class="text-slate-500">No. Invoice</span>
         <span class="font-mono font-bold text-slate-800">${trans?.invoice_number || "-"}</span>
       </div>
-      ${matchedProduct ? `
       <div class="flex justify-between">
-        <span class="text-slate-500">Produk</span>
+        <span class="text-slate-500">${isQuota ? "Paket Kuota" : "Produk"}</span>
         <span class="font-bold text-slate-800">${productName}</span>
-      </div>` : ""}
+      </div>
       <div class="flex justify-between">
         <span class="text-slate-500">Total Dibayar</span>
         <span class="font-bold text-emerald-600">Rp ${amountFormatted}</span>
@@ -1964,6 +2012,17 @@ function renderSuccessHtml(trans, matchedProduct = null) {
         <span class="font-bold text-emerald-600">✅ LUNAS</span>
       </div>
     </div>
+
+    ${isQuota ? `
+    <div class="mb-6 p-4 bg-blue-50 border border-blue-200 rounded-xl text-left">
+      <h3 class="text-sm font-bold text-blue-900 flex items-center gap-1.5 mb-1">
+        <span>🚀</span> Kuota AI Siap Digunakan
+      </h3>
+      <p class="text-xs text-blue-700 leading-relaxed">
+        Bonus kuota tambahan Anda telah otomatis diaktifkan di akun <b>${trans?.customer_name || "Pengguna"}</b> (${trans?.user_id || "-"}). Kuota ini tanpa batas waktu kedaluwarsa dan otomatis dipakai saat kuota harian gratis Anda habis.
+      </p>
+    </div>
+    ` : ""}
 
     ${dlUrl ? `
     <div class="mb-6 p-4 bg-emerald-50 border border-emerald-200 rounded-xl text-left">
@@ -1984,7 +2043,7 @@ function renderSuccessHtml(trans, matchedProduct = null) {
     </div>` : ""}
 
     <p class="text-xs text-slate-500 mb-6">
-      Konfirmasi dan berkas fisik juga telah otomatis dikirimkan ke aplikasi WhatsApp / Telegram Anda.
+      ${isQuota ? "Konfirmasi aktivasi kuota juga telah otomatis dikirimkan ke chat Telegram / WhatsApp Anda." : "Konfirmasi dan berkas fisik juga telah otomatis dikirimkan ke aplikasi WhatsApp / Telegram Anda."}
     </p>
 
     <button onclick="window.close()" class="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-xl transition">
@@ -3366,20 +3425,36 @@ async function setUserCustomLimit(env, userId, limit) {
   return { ok: true, reset: false, limit: finalVal };
 }
 
+async function getUserExtraQuota(env, userId) {
+  if (!env.DB) return 0;
+  try {
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key=?")
+      .bind(`user_extra_quota_${userId}`).first();
+    return Math.max(0, parseInt(row?.value || "0", 10) || 0);
+  } catch {
+    return 0;
+  }
+}
+
 async function getEffectiveUserLimit(env, userId) {
   if (isAdmin(env, userId) || (await isUserAdmin(env, userId))) {
     return {
       limit: -1,
+      baseLimit: -1,
+      extraQuota: 0,
       isCustom: false,
       isUnlimited: true,
       isAdmin: true
     };
   }
 
+  const extraQuota = await getUserExtraQuota(env, userId);
   const custom = await getUserCustomLimit(env, userId);
   if (custom !== null) {
     return {
-      limit: custom,
+      limit: custom === -1 ? -1 : (custom + extraQuota),
+      baseLimit: custom,
+      extraQuota,
       isCustom: true,
       isUnlimited: custom === -1,
       isAdmin: false
@@ -3388,7 +3463,9 @@ async function getEffectiveUserLimit(env, userId) {
 
   const globalLimit = await getDailyLimit(env);
   return {
-    limit: globalLimit,
+    limit: globalLimit + extraQuota,
+    baseLimit: globalLimit,
+    extraQuota,
     isCustom: false,
     isUnlimited: false,
     isAdmin: false
@@ -3872,12 +3949,42 @@ async function allowed(env, id, admin, timezone) {
   const row = await env.DB.prepare(
     "SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?"
   ).bind(String(id), userToday).first();
-  return Number(row?.message_count || 0) < effective.limit;
+  const count = Number(row?.message_count || 0);
+
+  // Jika penggunaan hari ini belum mencapai baseLimit (kuota harian), izinkan
+  if (count < effective.baseLimit) return true;
+
+  // Jika kuota harian habis, cek apakah punya kuota berbayar (extraQuota)
+  if (effective.extraQuota > 0) return true;
+
+  return false;
 }
 
 async function incrementUsage(env, id, timezone) {
   const tz = timezone || (await getUserTimezone(env, id));
   const userToday = today(tz);
+
+  try {
+    const effective = await getEffectiveUserLimit(env, id);
+    if (!effective.isUnlimited && effective.extraQuota > 0) {
+      const row = await env.DB.prepare(
+        "SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?"
+      ).bind(String(id), userToday).first();
+      const count = Number(row?.message_count || 0);
+
+      // Jika kuota harian sudah habis dan menggunakan extraQuota, kurangi extraQuota
+      if (count >= effective.baseLimit) {
+        await env.DB.prepare(`
+          UPDATE settings
+          SET value = CAST(MAX(0, CAST(value AS INTEGER) - 1) AS TEXT)
+          WHERE key = ?
+        `).bind(`user_extra_quota_${id}`).run().catch(() => {});
+      }
+    }
+  } catch (err) {
+    console.warn("Gagal update extraQuota saat incrementUsage:", err);
+  }
+
   await env.DB.prepare(`
     INSERT INTO usage_daily(telegram_id, usage_date, message_count) VALUES(?,?,1)
     ON CONFLICT(telegram_id, usage_date) DO UPDATE SET message_count=message_count+1
@@ -6067,7 +6174,7 @@ async function handleCallbackQuery(env, query) {
       userFirstName,
       userId,
       amount,
-      JSON.stringify({ package: label, amount }),
+      JSON.stringify({ package: label, amount, quota: Number(quotaStr) || 50 }),
       dokuResult.paymentUrl
     ).run();
 
@@ -7999,15 +8106,20 @@ async function handleMessage(env, message) {
         `• Status: Anda memiliki kuota khusus tanpa batas dari administrator.`
       );
     } else {
-      const remaining = Math.max(0, effective.limit - count);
+      const remainingDaily = Math.max(0, effective.baseLimit - count);
       const customTag = effective.isCustom ? " _(Kuota Khusus Personal)_" : "";
-      await sendText(env, chatId,
-        `📊 *Kuota Penggunaan Anda Hari Ini:*\n\n` +
-        `• Terpakai: ${count}/${effective.limit} pesan${customTag}\n` +
-        `• Sisa kuota: ${remaining} pesan\n` +
+      let quotaMsg =
+        `📊 *Status Kuota Pesan Anda:*\n\n` +
+        `• Kuota Harian: ${count}/${effective.baseLimit} pesan terpakai${customTag}\n` +
+        `• Sisa Kuota Harian: ${remainingDaily} pesan\n`;
+      if (effective.extraQuota > 0) {
+        quotaMsg += `• 💎 *Bonus Kuota Tambahan (Paket Berbayar):* ${effective.extraQuota} pesan aktif\n`;
+      }
+      quotaMsg +=
         `• Zona waktu: ${tzMeta.flag} ${tzMeta.name}\n` +
-        `• Reset kuota: Setiap hari pukul 00:00 ${tzMeta.short}`
-      );
+        `• Reset kuota harian: Setiap hari pukul 00:00 ${tzMeta.short}\n\n` +
+        `_💡 Ketik /beli untuk menambah kuota pesan tanpa batas kedaluwarsa._`;
+      await sendText(env, chatId, quotaMsg);
     }
     return;
   }
@@ -8615,7 +8727,12 @@ async function handleMessage(env, message) {
   if (!await allowed(env, userId, admin, userTz)) {
     const effective = await getEffectiveUserLimit(env, userId);
     const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz };
-    await sendText(env, chatId, user.is_blocked ? "Akses Anda dibatasi administrator." : `Kuota harian Anda (${effective.limit} pesan) telah habis. Coba lagi besok setelah reset harian pukul 00:00 ${tzMeta.short}.`);
+    const quotaExceededText = user.is_blocked
+      ? "Akses Anda dibatasi administrator."
+      : (effective.extraQuota > 0
+          ? `Kuota pesan Anda telah habis. Sisa kuota tambahan: ${effective.extraQuota}.`
+          : `Kuota pesan harian Anda (${effective.baseLimit} pesan) telah habis. Coba lagi besok setelah reset harian pukul 00:00 ${tzMeta.short}, atau ketik /beli untuk top-up kuota instan tanpa batas.`);
+    await sendText(env, chatId, quotaExceededText);
     return;
   }
 
@@ -10358,8 +10475,63 @@ async function adminApi(request, env, pathname, url) {
   return json({ error: "Not found" }, 404);
 }
 
+// Perbaikan otomatis sekali jalan untuk transaksi Kuota AI yang sempat salah proses
+async function autoFixPendingQuotaTransactions(env) {
+  if (!env.DB) return;
+  try {
+    const flag = await env.DB.prepare("SELECT value FROM settings WHERE key='fix_quota_trans_v2'").first();
+    if (flag?.value === "done") return;
+
+    // Transaksi Muhdir yang membeli 500 Kuota AI (Paket Sultan)
+    const muhdirId = "8648907467";
+    const invoiceNum = "INV-TG-377445-WSEF";
+
+    // 1. Pastikan transaksi di DB berstatus SUCCESS dan bertipe QUOTA
+    await env.DB.prepare(`
+      UPDATE transactions
+      SET transaction_type = 'QUOTA', status = 'SUCCESS', updated_at = datetime('now')
+      WHERE invoice_number = ?
+    `).bind(invoiceNum).run().catch(() => {});
+
+    // 2. Berikan kuota 500 ke akun Muhdir
+    await env.DB.prepare(`
+      INSERT INTO settings (key, value)
+      VALUES (?, '500')
+      ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(settings.value AS INTEGER) + 500 AS TEXT)
+    `).bind(`user_extra_quota_${muhdirId}`).run();
+
+    // 3. Kirim notifikasi konfirmasi resmi dan permohonan maaf ke Telegram Muhdir
+    const clarifyMsg =
+      `🎉 *PEMBERITAHUAN RESMI & AKTIVASI KUOTA AI GEMINI* 💎\n\n` +
+      `Halo Kak *Muhdir*! Kami memohon maaf yang sebesar-besarnya atas ketidaknyamanan sebelumnya terkait kekeliruan sistem yang sempat mengirimkan informasi template Canva.\n\n` +
+      `Sistem kami telah berhasil diperbaiki dan *500 Kuota Pesan AI Gemini (Paket Sultan)* Anda kini telah resmi aktif 100% di akun Telegram Anda!\n\n` +
+      `• *No. Invoice:* \`${invoiceNum}\`\n` +
+      `• *Paket:* 👑 Paket Sultan (500 Pesan AI)\n` +
+      `• *Total Pembayaran:* Rp 60.000 (✅ Lunas)\n` +
+      `• *Status Kuota:* ✅ *+500 Pesan AI Aktif*\n` +
+      `• *Masa Berlaku:* Permanen / Tanpa batas kedaluwarsa\n\n` +
+      `_Kuota tambahan ini otomatis digunakan setiap kali kuota harian gratis Anda habis. Ketik /kuota kapan saja untuk mengecek status dan sisa kuota Anda._\n\n` +
+      `Terima kasih banyak atas kesabaran dan kepercayaannya menggunakan *Multimediatama AI Bot*! 🙏`;
+
+    try {
+      await sendText(env, muhdirId, clarifyMsg);
+    } catch (msgErr) {
+      console.warn("Gagal kirim klarifikasi ke Muhdir:", msgErr);
+    }
+
+    // 4. Tandai bahwa migrasi telah selesai
+    await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('fix_quota_trans_v2', 'done') ON CONFLICT(key) DO UPDATE SET value='done'").run();
+    console.log("autoFixPendingQuotaTransactions berhasil diproses untuk Muhdir (8648907467)");
+  } catch (err) {
+    console.warn("autoFixPendingQuotaTransactions error:", err);
+  }
+}
+
 export default {
   async fetch(request, env) {
+    try {
+      await autoFixPendingQuotaTransactions(env);
+    } catch {}
     const url = new URL(request.url);
     if (url.pathname === "/health") return json({ ok: true, app: env.APP_NAME || "Multimediatama Ai Bot" });
     if (url.pathname === "/assets/banner.jpg") {
@@ -10447,7 +10619,7 @@ export default {
       const inv = url.searchParams.get("inv") || "";
       const trans = inv ? await env.DB.prepare("SELECT * FROM transactions WHERE invoice_number = ?").bind(inv).first() : null;
       let matchedProduct = null;
-      if (trans) {
+      if (trans && trans.transaction_type !== "QUOTA" && trans.transaction_type !== "INVOICE") {
         let orderSearchTitle = "";
         if (trans.items_json) {
           try {
