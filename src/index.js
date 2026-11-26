@@ -3871,7 +3871,8 @@ async function sendStaffMenu(env, chatId, activeRole = "general", admin = false)
 
 function getPersistentReplyKeyboard(admin = false) {
   const keyboard = [
-    [{ text: "🏠 Menu Utama" }, { text: "💎 Beli Kuota" }],
+    [{ text: "🏠 Menu Utama" }, { text: "👥 Karyawan AI" }],
+    [{ text: "🌐 Website & Katalog" }, { text: "💎 Beli Kuota" }],
     [{ text: "📊 Cek Kuota" }, { text: "💬 Chat AI" }]
   ];
   if (admin) {
@@ -6966,6 +6967,36 @@ async function handleMessage(env, message) {
     return;
   }
 
+  // Tombol Karyawan AI dari keyboard bawah
+  if (
+    text.startsWith("/karyawan") ||
+    text.startsWith("/staff") ||
+    lowerText === "karyawan ai" ||
+    lowerText === "👥 karyawan ai" ||
+    lowerText.includes("karyawan ai") ||
+    lowerText === "karyawan"
+  ) {
+    const activeRole = await getUserRole(env, userId);
+    await sendStaffMenu(env, chatId, activeRole, admin);
+    return;
+  }
+
+  // Tombol Website & Katalog dari keyboard bawah
+  if (
+    text.startsWith("/website") ||
+    text.startsWith("/katalog") ||
+    text.startsWith("/web") ||
+    lowerText === "website" ||
+    lowerText === "website & katalog" ||
+    lowerText === "🌐 website & katalog" ||
+    lowerText === "🌐 website" ||
+    lowerText.includes("website & katalog") ||
+    lowerText === "katalog"
+  ) {
+    await sendWebsitesMenu(env, chatId, admin);
+    return;
+  }
+
   // Tombol Chat AI dari keyboard bawah
   if (lowerText === "💬 chat ai" || lowerText === "chat ai" || lowerText === "tanya ai") {
     await setUserRole(env, userId, "general");
@@ -8895,6 +8926,10 @@ async function handleMessage(env, message) {
         inline_keyboard: [
           [
             { text: "🏠 Menu Utama", callback_data: "menu_home" },
+            { text: "👥 Karyawan AI", callback_data: "menu_staff" }
+          ],
+          [
+            { text: "🌐 Website & Katalog", callback_data: "menu_websites" },
             { text: "💎 Beli Kuota", callback_data: "user_buy_quota" }
           ]
         ]
@@ -10665,13 +10700,14 @@ async function autoFixPendingQuotaTransactions(env) {
 async function registerTelegramBotCommands(env) {
   if (!env.TELEGRAM_BOT_TOKEN) return;
   try {
-    const flag = await env.DB?.prepare("SELECT value FROM settings WHERE key='tg_commands_registered_v3'").first();
+    const flag = await env.DB?.prepare("SELECT value FROM settings WHERE key='tg_commands_registered_v4'").first();
     if (flag?.value === "done") return;
 
     await telegram(env, "setMyCommands", {
       commands: [
         { command: "menu", description: "🏠 Buka Menu Utama Bot" },
-        { command: "start", description: "🚀 Mulai / Menu Utama" },
+        { command: "karyawan", description: "👥 Pilih Karyawan AI" },
+        { command: "website", description: "🌐 Website Resmi & Katalog" },
         { command: "beli", description: "💎 Beli Kuota Pesan AI" },
         { command: "kuota", description: "📊 Cek Sisa Kuota Pesan" },
         { command: "reset", description: "🔄 Reset Riwayat Chat" },
@@ -10683,7 +10719,7 @@ async function registerTelegramBotCommands(env) {
       menu_button: { type: "commands" }
     }).catch(() => {});
 
-    await env.DB?.prepare("INSERT INTO settings (key, value) VALUES ('tg_commands_registered_v3', 'done') ON CONFLICT(key) DO UPDATE SET value='done'").run().catch(() => {});
+    await env.DB?.prepare("INSERT INTO settings (key, value) VALUES ('tg_commands_registered_v4', 'done') ON CONFLICT(key) DO UPDATE SET value='done'").run().catch(() => {});
     console.log("registerTelegramBotCommands berhasil didaftarkan");
   } catch (err) {
     console.warn("registerTelegramBotCommands error:", err);
