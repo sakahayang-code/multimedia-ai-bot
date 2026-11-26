@@ -43,6 +43,14 @@ import {
   createChildBotEnv,
   maskBotToken
 } from "./lib/bot_factory.js";
+import {
+  generateWidgetJs,
+  handleWidgetChat,
+  handleWidgetConfig,
+  renderWidgetDemoPage,
+  corsHeaders,
+  corsJson
+} from "./lib/web_widget.js";
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -4512,11 +4520,13 @@ async function sendAdminBotFactoryMenu(env, chatId) {
       const toggleLabel = b.is_active ? "⏸️ Matikan" : "▶️ Aktifkan";
       buttons.push([
         { text: `${toggleLabel} ${u}`, callback_data: `factory_toggle_${b.id}_${b.is_active ? 0 : 1}` },
+        { text: `🌐 Widget Web`, callback_data: `factory_webwidget_${b.id}` },
         { text: `🗑️ Hapus`, callback_data: `factory_del_${b.id}` }
       ]);
     }
   }
 
+  buttons.push([{ text: "🌐 Widget Web Multimediatama", callback_data: "factory_webwidget_main" }]);
   buttons.push([{ text: "👑 Kembali ke Panel Admin", callback_data: "menu_admin" }]);
 
   await sendText(env, chatId, text, {
@@ -4711,6 +4721,50 @@ async function handleCallbackQuery(env, query) {
       await answerCallback(env, query.id, `Gagal: ${e.message}`, true);
     }
     await sendAdminBotFactoryMenu(env, chatId);
+    return;
+  }
+
+  if (data.startsWith("factory_webwidget_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Perintah ini khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const targetId = data.replace("factory_webwidget_", "").trim();
+    let bTitle = "Multimediatama AI";
+    let bUsername = "";
+    if (targetId && targetId !== "main") {
+      const b = await getManagedBotById(env, targetId);
+      if (b) {
+        bTitle = b.bot_title || b.id;
+        bUsername = b.bot_username || "";
+      }
+    }
+    const workerOrigin = "https://multimedia-ai-bot.info-sakahayang.workers.dev";
+    const scriptTag = `<script src="${workerOrigin}/chat-widget.js" data-bot="${targetId}" data-color="#0284c7"></script>`;
+    const demoUrl = `${workerOrigin}/widget/demo?botId=${targetId}`;
+
+    const widgetMsg =
+      `🌐 *Kode Pasang Asisten AI Website*\n\n` +
+      `Bot: *${bTitle}* ${bUsername ? `(@${bUsername})` : ""}\n\n` +
+      `Pasang asisten AI ini di website Anda (seperti \`www.multimediatama.com\`, blog WordPress, Blogger, dll.) cukup dengan menyalin kode berikut:\n\n` +
+      `\`${scriptTag}\`\n\n` +
+      `💡 *Cara Pemasangan:*\n` +
+      `1. Salin 1 baris kode script di atas.\n` +
+      `2. Buka template website / tema WordPress / tata letak Blogger Anda.\n` +
+      `3. Tempelkan kode tepat sebelum tag penutup \`</body>\`.\n` +
+      `4. Widget balon chat AI akan langsung muncul dan melayani pengunjung 24 jam!\n\n` +
+      `🔗 *Coba Demo Langsung:* Klik tombol di bawah untuk melihat simulasi widget di website live.`;
+
+    await sendText(env, chatId, widgetMsg, {
+      parse_mode: "Markdown",
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "🚀 Buka Demo Live Preview", url: demoUrl }],
+          [{ text: "🔙 Kembali ke Pabrik Bot", callback_data: "menu_bot_factory" }]
+        ]
+      }
+    });
     return;
   }
 
@@ -10641,6 +10695,7 @@ async function loadBots() {
         '<td style="padding:8px">' + activeLabel + '</td>' +
         '<td style="padding:8px;text-align:center;white-space:nowrap">' +
           '<button data-id="' + esc(b.id) + '" data-active="' + (b.is_active ? 0 : 1) + '" onclick="toggleBot(this.dataset.id, this.dataset.active)" style="background:' + (b.is_active ? '#475569' : '#16a34a') + ';padding:4px 8px;font-size:11px;margin:0 2px;border-radius:5px">' + (b.is_active ? 'Matikan' : 'Aktifkan') + '</button>' +
+          '<button data-id="' + esc(b.id) + '" data-title="' + esc(b.bot_title || b.id) + '" onclick="openWidgetModal(this.dataset.id, this.dataset.title)" style="background:#8b5cf6;padding:4px 8px;font-size:11px;margin:0 2px;border-radius:5px">🌐 Pasang di Web</button>' +
           '<button data-id="' + esc(b.id) + '" onclick="relinkBotWebhook(this.dataset.id)" style="background:#0284c7;padding:4px 8px;font-size:11px;margin:0 2px;border-radius:5px">🔄 Webhook</button>' +
           '<button data-id="' + esc(b.id) + '" onclick="deleteBot(this.dataset.id)" style="background:#ef4444;padding:4px 8px;font-size:11px;margin:0 2px;border-radius:5px">🗑️ Hapus</button>' +
         '</td>' +
@@ -10650,6 +10705,14 @@ async function loadBots() {
     const tbody = document.getElementById("botsTableBody");
     if (tbody) tbody.innerHTML = '<tr><td colspan="5" class="muted" style="text-align:center;color:#f87171;padding:14px">Gagal memuat bot: ' + esc(e.message) + '</td></tr>';
   }
+}
+
+function openWidgetModal(botId, title) {
+  const origin = window.location.origin;
+  const scriptTag = '<script src="' + origin + '/chat-widget.js" data-bot="' + botId + '" data-color="#0284c7"><' + '/script>';
+  const demoUrl = origin + '/widget/demo?botId=' + encodeURIComponent(botId);
+  prompt("Salin kode script widget asisten AI untuk " + title + " (tempelkan sebelum tag </body> pada website Anda):", scriptTag);
+  window.open(demoUrl, "_blank");
 }
 
 async function registerNewBot() {
@@ -11851,6 +11914,31 @@ export default {
     if (url.pathname === "/health") return json({ ok: true, app: env.APP_NAME || "Multimediatama Ai Bot" });
     if (url.pathname === "/assets/banner.jpg") {
       return Response.redirect("https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/assets/banner.jpg", 302);
+    }
+    // --- ROUTE WIDGET ASISTEN WEBSITE (LIVE CHAT) ---
+    if (request.method === "OPTIONS" && (url.pathname.startsWith("/api/widget/") || url.pathname === "/chat-widget.js")) {
+      return new Response(null, { status: 204, headers: corsHeaders() });
+    }
+    if (url.pathname === "/chat-widget.js" && request.method === "GET") {
+      return new Response(generateWidgetJs(url.origin), {
+        headers: {
+          "content-type": "application/javascript; charset=utf-8",
+          "access-control-allow-origin": "*",
+          "cache-control": "public, max-age=3600"
+        }
+      });
+    }
+    if (url.pathname === "/api/widget/chat") {
+      return handleWidgetChat(request, env);
+    }
+    if (url.pathname === "/api/widget/config") {
+      return handleWidgetConfig(request, env, url);
+    }
+    if (url.pathname === "/widget/demo") {
+      const botId = url.searchParams.get("botId") || "main";
+      return new Response(renderWidgetDemoPage(env, botId, url.origin), {
+        headers: { "content-type": "text/html; charset=utf-8" }
+      });
     }
     if ((url.pathname === "/admin" || url.pathname === "/admin/") && request.method === "GET") {
       return new Response(ADMIN_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store, no-cache, must-revalidate, max-age=0" } });
