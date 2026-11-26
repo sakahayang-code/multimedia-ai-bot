@@ -4213,6 +4213,229 @@ async function sendUserBuyQuotaMenu(env, chatId) {
   });
 }
 
+async function sendUserQuotaStatus(env, chatId, userId, admin) {
+  const userTz = await getUserTimezone(env, userId);
+  const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz, flag: "🌐" };
+  const row = await env.DB.prepare("SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?")
+    .bind(userId, today(userTz)).first();
+  const count = Number(row?.message_count || 0);
+  const effective = await getEffectiveUserLimit(env, userId);
+
+  if (admin) {
+    const isCustom = await hasCustomDailyLimit(env);
+    const globalLimit = await getDailyLimit(env);
+    await sendText(env, chatId,
+      `📊 *Status Penggunaan & Kuota (Akun Administrator)*\n\n` +
+      `• Akun Anda: Tidak terbatas (Unlimited)\n` +
+      `• Kuota umum pengguna reguler: ${globalLimit} pesan/hari (${isCustom ? "Kustom D1" : "Default Cloudflare"})\n` +
+      `• Zona waktu aktif: ${tzMeta.flag} ${tzMeta.name} (${userTz})\n` +
+      `• Waktu lokal saat ini: ${formatUserDateTime(new Date(), userTz)}\n\n` +
+      `Perintah Pengaturan Kuota:\n` +
+      `• /setkuota <jumlah> : Ubah kuota umum semua pengguna\n` +
+      `• /setkuotauser <ID> <jumlah> : Atur kuota khusus untuk 1 pengguna\n` +
+      `• /getkuotauser <ID> : Cek status kuota pengguna tertentu\n` +
+      `• /getkuota : Statistik ringkasan seluruh pengguna`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🏠 Menu Utama", callback_data: "menu_home" }]
+          ]
+        }
+      }
+    );
+  } else if (effective.isUnlimited) {
+    await sendText(env, chatId,
+      `📊 *Status Kuota Pesan Anda:*\n\n` +
+      `• Kuota Anda: 👑 **Khusus Unlimited (Tanpa Batas)**\n` +
+      `• Pesan terkirim hari ini: ${count} pesan\n` +
+      `• Zona waktu: ${tzMeta.flag} ${tzMeta.name}\n` +
+      `• Status: Anda memiliki kuota khusus tanpa batas dari administrator.`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🏠 Menu Utama", callback_data: "menu_home" }]
+          ]
+        }
+      }
+    );
+  } else {
+    const remainingDaily = Math.max(0, effective.baseLimit - count);
+    const customTag = effective.isCustom ? " _(Kuota Khusus Personal)_" : "";
+    let quotaMsg =
+      `📊 *Status Kuota Pesan Anda:*\n\n` +
+      `• Kuota Harian: ${count}/${effective.baseLimit} pesan terpakai${customTag}\n` +
+      `• Sisa Kuota Harian: ${remainingDaily} pesan\n`;
+    if (effective.extraQuota > 0) {
+      quotaMsg += `• 💎 *Bonus Kuota Tambahan (Paket Berbayar):* ${effective.extraQuota} pesan aktif\n`;
+    }
+    quotaMsg +=
+      `• Zona waktu: ${tzMeta.flag} ${tzMeta.name}\n` +
+      `• Reset kuota harian: Setiap hari pukul 00:00 ${tzMeta.short}\n\n` +
+      `_💡 Ketik /beli untuk menambah kuota pesan tanpa batas kedaluwarsa._`;
+    await sendText(env, chatId, quotaMsg, {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: "💎 Beli Kuota", callback_data: "user_buy_quota" },
+            { text: "🏠 Menu Utama", callback_data: "menu_home" }
+          ]
+        ]
+      }
+    });
+  }
+}
+
+async function sendAdminMenu(env, chatId) {
+  const urls = await getAdminDashboardUrls(env);
+  await sendText(env, chatId,
+    "👑 *Panel Kontrol Administrator*\n\n" +
+    "Silakan pilih menu pengaturan bot di bawah ini:",
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: "👥 Divisi Karyawan AI", callback_data: "menu_staff" },
+            { text: "📁 Arsip Dokumen Admin", callback_data: "menu_archives" }
+          ],
+          [
+            { text: "🔍 Minta / Cari File", callback_data: "action_request_file" },
+            { text: "🖥️ Buka Dashboard Web", url: urls.baseUrl }
+          ],
+          [
+            { text: "📱 Kelola WhatsApp", callback_data: "menu_whatsapp" },
+            { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" }
+          ],
+          [
+            { text: "🔑 Ganti API Key Gemini", callback_data: "edit_key" },
+            { text: "🔐 Sandi Dashboard", callback_data: "info_password" }
+          ],
+          [
+            { text: "💳 Pembayaran DOKU", callback_data: "menu_payment" },
+            { text: "📦 Produk Digital & File", callback_data: "menu_digital_products" }
+          ],
+          [
+            { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
+          ]
+        ]
+      }
+    }
+  );
+}
+
+async function sendChatAiMenu(env, chatId, userId, admin) {
+  await setUserRole(env, userId, "general");
+  await sendText(env, chatId,
+    "🤖 *Mode Chat AI (Asisten Umum) Aktif!*\n\n" +
+    "Saya adalah **Asisten Cerdas Umum (Default)** yang siap membantu Anda dalam:\n" +
+    "• 📝 **Tanya Jawab & Teks:** Penjelasan materi, ide kreatif, copywriting, dan riset\n" +
+    "• 💻 **Coding & Debugging:** Solusi algoritma, penulisan kode, perbaikan error\n" +
+    "• 🖼️ **Analisis Foto & Gambar:** Baca teks gambar (OCR), penjelasan visual\n" +
+    "• 📑 **Dokumen PDF:** Ringkasan laporan, intisari dokumen\n" +
+    "• 🎙️ **Pesan Suara / Audio:** Transkripsi suara dan ringkasan isi audio\n\n" +
+    "💡 *Cara Mulai:* Silakan langsung ketik pesan teks atau kirimkan file lampiran Anda di chat ini!\n\n" +
+    "_Tombol Menu Utama selalu tersedia di keyboard bawah layar Anda._",
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: "👥 Divisi Karyawan AI", callback_data: "menu_staff" },
+            { text: "💎 Beli Kuota", callback_data: "user_buy_quota" }
+          ],
+          [
+            { text: "🔄 Reset Obrolan", callback_data: "action_reset" },
+            { text: "🏠 Menu Utama", callback_data: "menu_home" }
+          ],
+          ...(admin ? [[{ text: "👑 Panel Admin", callback_data: "menu_admin" }]] : [])
+        ]
+      }
+    }
+  );
+}
+
+async function sendGuideSubmenu(env, chatId, admin = false) {
+  const guideButtons = [
+    [{ text: "👥 Buka Karyawan AI", callback_data: "menu_staff" }],
+    [{ text: "💬 Chat AI Sekarang", callback_data: "menu_chat" }],
+    [{ text: "🌐 Daftar Website", callback_data: "menu_websites" }]
+  ];
+  if (admin) {
+    guideButtons.push([{ text: "👑 Panel Administrator", callback_data: "menu_admin" }]);
+  }
+  guideButtons.push([{ text: "🏠 Kembali ke Menu Utama", callback_data: "menu_home" }]);
+
+  await sendText(env, chatId,
+    "📖 *Panduan Penggunaan Bot*\n\n" +
+    "Berikut adalah cara praktis menggunakan bot ini:\n" +
+    "• Gunakan menu **👥 Karyawan AI** untuk memilih spesialis yang sesuai dengan tugas Anda (TikTok, Shopee, Facebook, IT, Sekretaris, Keuangan).\n" +
+    "• Gunakan menu **💬 Chat AI** untuk langsung mengobrol dengan asisten umum (Mode Default).\n" +
+    "• Lampirkan file foto, dokumen PDF, atau pesan suara untuk analisis otomatis.\n" +
+    "• Gunakan menu **💎 Beli Kuota** untuk menambah kuota pesan tanpa batas kedaluwarsa.\n" +
+    "• Tombol **🏠 Menu Utama** selalu aktif di keyboard bawah layar dan di bawah balasan bot untuk navigasi instan.\n\n" +
+    "*Daftar Perintah Cepat:*\n" +
+    "• /start atau /menu - Menampilkan menu utama bot modern\n" +
+    "• /karyawan - Memilih Karyawan AI spesialis\n" +
+    "• /website - Membuka menu Website Utama & Katalog\n" +
+    "• /usage atau /kuota - Cek kuota pemakaian harian\n" +
+    "• /beli - Beli paket kuota pesan AI\n" +
+    "• /reset - Menghapus konteks chat aktif saat ini\n" +
+    "• /forget - Menghapus memori jangka panjang AI\n" +
+    "• /help - Bantuan dan informasi umum" +
+    (admin ? "\n• /admin - Panel Administrator" : ""),
+    {
+      reply_markup: { inline_keyboard: guideButtons }
+    }
+  );
+}
+
+async function sendSettingsMenu(env, chatId, userId, admin = false) {
+  const limit = await getDailyLimit(env);
+  const activeRole = await getUserRole(env, userId);
+  const current = ROLE_CONFIG[activeRole] || ROLE_CONFIG.general;
+  const userTz = await getUserTimezone(env, userId);
+  const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz, flag: "🌐" };
+  const row = await env.DB.prepare("SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?")
+    .bind(userId, today(userTz)).first();
+  const count = Number(row?.message_count || 0);
+
+  const settingsButtons = [
+    [
+      { text: "👥 Ganti Karyawan AI", callback_data: "menu_staff" },
+      { text: "🕒 Atur Zona Waktu", callback_data: "menu_timezone" }
+    ],
+    [
+      { text: "🔄 Reset Obrolan Aktif", callback_data: "action_reset" },
+      { text: "🗑️ Hapus Memori AI", callback_data: "action_forget" }
+    ],
+    [
+      { text: "📊 Cek Sisa Kuota", callback_data: "check_usage" }
+    ]
+  ];
+
+  if (admin) {
+    settingsButtons.push([
+      { text: "👑 Panel Administrator", callback_data: "menu_admin" }
+    ]);
+  }
+
+  settingsButtons.push([
+    { text: "🏠 Kembali ke Menu Utama", callback_data: "menu_home" }
+  ]);
+
+  await sendText(env, chatId,
+    "⚙️ *Pengaturan & Preferensi Akun*\n\n" +
+    "• 🆔 **ID Telegram:** `" + userId + "`\n" +
+    `• 👤 **Status Akun:** ${admin ? "👑 Administrator" : "Pengguna Biasa"}\n` +
+    `• 💼 **Karyawan AI Aktif:** ${current.badge}\n` +
+    `• 🕒 **Zona Waktu:** ${tzMeta.flag} ${tzMeta.name}\n` +
+    `• ⏰ **Waktu Lokal:** ${formatUserDateTime(new Date(), userTz)}\n` +
+    `• 📊 **Kuota Hari Ini:** ${admin ? "Tidak Terbatas (Unlimited)" : `${count}/${limit} pesan`}\n\n` +
+    "Silakan pilih pengaturan di bawah ini:",
+    {
+      reply_markup: { inline_keyboard: settingsButtons }
+    }
+  );
+}
+
 async function handleCallbackQuery(env, query) {
   if (!query?.from) return;
   const chatId = query.message?.chat?.id;
@@ -4557,29 +4780,8 @@ async function handleCallbackQuery(env, query) {
 
   // Submenu: Chat AI (Fungsi sama dengan Mode Asisten Umum / Default)
   if (data === "menu_chat") {
-    await setUserRole(env, userId, "general");
     await answerCallback(env, query.id, "Mode Chat AI (Asisten Umum) Aktif!");
-
-    await sendText(env, chatId,
-      "🤖 *Mode Chat AI (Asisten Umum) Aktif!*\n\n" +
-      "Saya adalah **Asisten Cerdas Umum (Default)** yang siap membantu Anda dalam:\n" +
-      "• 📝 **Tanya Jawab & Teks:** Penjelasan materi, ide kreatif, copywriting, dan riset\n" +
-      "• 💻 **Coding & Debugging:** Solusi algoritma, penulisan kode, perbaikan error\n" +
-      "• 🖼️ **Analisis Foto & Gambar:** Baca teks gambar (OCR), penjelasan visual\n" +
-      "• 📑 **Dokumen PDF:** Ringkasan laporan, intisari dokumen\n" +
-      "• 🎙️ **Pesan Suara / Audio:** Transkripsi suara dan ringkasan isi audio\n\n" +
-      "💡 *Cara Mulai:* Silakan langsung ketik pesan teks atau kirimkan file lampiran Anda di chat ini!",
-      {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "👥 Pilih Karyawan AI", callback_data: "menu_staff" }],
-            [{ text: "🔄 Reset Obrolan", callback_data: "action_reset" }],
-            ...(admin ? [[{ text: "👑 Panel Administrator", callback_data: "menu_admin" }]] : []),
-            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
-          ]
-        }
-      }
-    );
+    await sendChatAiMenu(env, chatId, userId, admin);
     return;
   }
 
@@ -4650,90 +4852,6 @@ async function handleCallbackQuery(env, query) {
     );
     return;
   }
-
-async function sendGuideSubmenu(env, chatId, admin = false) {
-  const guideButtons = [
-    [{ text: "👥 Buka Karyawan AI", callback_data: "menu_staff" }],
-    [{ text: "💬 Chat AI Sekarang", callback_data: "menu_chat" }],
-    [{ text: "🌐 Daftar Website", callback_data: "menu_websites" }]
-  ];
-  if (admin) {
-    guideButtons.push([{ text: "👑 Panel Administrator", callback_data: "menu_admin" }]);
-  }
-  guideButtons.push([{ text: "🏠 Kembali ke Menu Utama", callback_data: "menu_home" }]);
-
-  await sendText(env, chatId,
-    "📖 *Panduan Penggunaan Bot*\n\n" +
-    "Berikut adalah cara praktis menggunakan bot ini:\n" +
-    "• Gunakan menu **👥 Karyawan AI** untuk memilih spesialis yang sesuai dengan tugas Anda (TikTok, Shopee, Facebook, IT, Sekretaris, Keuangan).\n" +
-    "• Gunakan menu **💬 Chat AI** untuk langsung mengobrol dengan asisten umum (Mode Default).\n" +
-    "• Lampirkan file foto, dokumen PDF, atau pesan suara untuk analisis otomatis.\n" +
-    "• Gunakan menu **💎 Beli Kuota** untuk menambah kuota pesan tanpa batas kedaluwarsa.\n" +
-    "• Tombol **🏠 Menu Utama** selalu aktif di keyboard bawah layar dan di bawah balasan bot untuk navigasi instan.\n\n" +
-    "*Daftar Perintah Cepat:*\n" +
-    "• /start atau /menu - Menampilkan menu utama bot modern\n" +
-    "• /karyawan - Memilih Karyawan AI spesialis\n" +
-    "• /website - Membuka menu Website Utama & Katalog\n" +
-    "• /usage atau /kuota - Cek kuota pemakaian harian\n" +
-    "• /beli - Beli paket kuota pesan AI\n" +
-    "• /reset - Menghapus konteks chat aktif saat ini\n" +
-    "• /forget - Menghapus memori jangka panjang AI\n" +
-    "• /help - Bantuan dan informasi umum" +
-    (admin ? "\n• /admin - Panel Administrator" : ""),
-    {
-      reply_markup: { inline_keyboard: guideButtons }
-    }
-  );
-}
-
-async function sendSettingsMenu(env, chatId, userId, admin = false) {
-  const limit = await getDailyLimit(env);
-  const activeRole = await getUserRole(env, userId);
-  const current = ROLE_CONFIG[activeRole] || ROLE_CONFIG.general;
-  const userTz = await getUserTimezone(env, userId);
-  const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz, flag: "🌐" };
-  const row = await env.DB.prepare("SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?")
-    .bind(userId, today(userTz)).first();
-  const count = Number(row?.message_count || 0);
-
-  const settingsButtons = [
-    [
-      { text: "👥 Ganti Karyawan AI", callback_data: "menu_staff" },
-      { text: "🕒 Atur Zona Waktu", callback_data: "menu_timezone" }
-    ],
-    [
-      { text: "🔄 Reset Obrolan Aktif", callback_data: "action_reset" },
-      { text: "🗑️ Hapus Memori AI", callback_data: "action_forget" }
-    ],
-    [
-      { text: "📊 Cek Sisa Kuota", callback_data: "check_usage" }
-    ]
-  ];
-
-  if (admin) {
-    settingsButtons.push([
-      { text: "👑 Panel Administrator", callback_data: "menu_admin" }
-    ]);
-  }
-
-  settingsButtons.push([
-    { text: "🏠 Kembali ke Menu Utama", callback_data: "menu_home" }
-  ]);
-
-  await sendText(env, chatId,
-    "⚙️ *Pengaturan & Preferensi Akun*\n\n" +
-    "• 🆔 **ID Telegram:** `" + userId + "`\n" +
-    `• 👤 **Status Akun:** ${admin ? "👑 Administrator" : "Pengguna Biasa"}\n` +
-    `• 💼 **Karyawan AI Aktif:** ${current.badge}\n` +
-    `• 🕒 **Zona Waktu:** ${tzMeta.flag} ${tzMeta.name}\n` +
-    `• ⏰ **Waktu Lokal:** ${formatUserDateTime(new Date(), userTz)}\n` +
-    `• 📊 **Kuota Hari Ini:** ${admin ? "Tidak Terbatas (Unlimited)" : `${count}/${limit} pesan`}\n\n` +
-    "Silakan pilih pengaturan di bawah ini:",
-    {
-      reply_markup: { inline_keyboard: settingsButtons }
-    }
-  );
-}
 
   // Submenu: Panduan
   if (data === "menu_guide") {
@@ -4848,40 +4966,7 @@ async function sendSettingsMenu(env, chatId, userId, admin = false) {
       return;
     }
     await answerCallback(env, query.id);
-    const urls = await getAdminDashboardUrls(env);
-    await sendText(env, chatId,
-      "👑 *Panel Kontrol Administrator*\n\n" +
-      "Silakan pilih menu pengaturan bot di bawah ini:",
-      {
-        reply_markup: {
-          inline_keyboard: [
-            [
-              { text: "👥 Divisi Karyawan AI", callback_data: "menu_staff" },
-              { text: "📁 Arsip Dokumen Admin", callback_data: "menu_archives" }
-            ],
-            [
-              { text: "🔍 Minta / Cari File", callback_data: "action_request_file" },
-              { text: "🖥️ Buka Dashboard Web", url: urls.baseUrl }
-            ],
-            [
-              { text: "📱 Kelola WhatsApp", callback_data: "menu_whatsapp" },
-              { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" }
-            ],
-            [
-              { text: "🔑 Ganti API Key Gemini", callback_data: "edit_key" },
-              { text: "🔐 Sandi Dashboard", callback_data: "info_password" }
-            ],
-            [
-              { text: "💳 Pembayaran DOKU", callback_data: "menu_payment" },
-              { text: "📦 Produk Digital & File", callback_data: "menu_digital_products" }
-            ],
-            [
-              { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
-            ]
-          ]
-        }
-      }
-    );
+    await sendAdminMenu(env, chatId);
     return;
   }
 
@@ -5627,30 +5712,7 @@ async function sendSettingsMenu(env, chatId, userId, admin = false) {
   // Aksi Cepat: Cek Kuota
   if (data === "check_usage") {
     await answerCallback(env, query.id);
-    const userTz = await getUserTimezone(env, userId);
-    const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz, flag: "🌐" };
-    const limit = await getDailyLimit(env);
-    const row = await env.DB.prepare("SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?")
-      .bind(userId, today(userTz)).first();
-    const count = Number(row?.message_count || 0);
-    const remaining = Math.max(0, limit - count);
-
-    await sendText(env, chatId,
-      `📊 *Status Kuota Hari Ini*\n\n` +
-      `• Penggunaan: ${count} dari ${limit} pesan\n` +
-      `• Sisa kuota: ${remaining} pesan\n` +
-      `• Status: ${admin ? "👑 Admin (Unlimited)" : "Pengguna Reguler"}\n` +
-      `• Zona Waktu: ${tzMeta.flag} ${tzMeta.name}\n` +
-      `• Waktu Reset: Pukul 00:00 ${tzMeta.short} setiap hari`,
-      {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "🕒 Atur Zona Waktu", callback_data: "menu_timezone" }],
-            [{ text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }]
-          ]
-        }
-      }
-    );
+    await sendUserQuotaStatus(env, chatId, userId, admin);
     return;
   }
 
@@ -6256,7 +6318,7 @@ async function handleMessage(env, message) {
       `• Reset Kuota Harian: Pukul 00:00 ${detected.short}\n\n` +
       `Semua interaksi AI, sapaan bot, dan perhitungan kuota harian Anda kini telah sinkron dengan lokasi Anda!`,
       {
-        reply_markup: { remove_keyboard: true }
+        reply_markup: getPersistentReplyKeyboard(admin)
       }
     );
     return;
@@ -6264,7 +6326,7 @@ async function handleMessage(env, message) {
 
   if (text === "❌ Batalkan Kirim Lokasi") {
     await sendText(env, chatId, "Pengiriman lokasi dibatalkan.", {
-      reply_markup: { remove_keyboard: true }
+      reply_markup: getPersistentReplyKeyboard(admin)
     });
     return;
   }
@@ -6952,6 +7014,8 @@ async function handleMessage(env, message) {
   }
   // Tampilkan Menu Utama Modern
   const lowerText = text.toLowerCase().trim();
+
+  // 1. Tombol Menu Utama dari keyboard bawah & perintah start/menu
   if (
     text.startsWith("/start") ||
     text.startsWith("/menu") ||
@@ -6967,7 +7031,7 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // Tombol Karyawan AI dari keyboard bawah
+  // 2. Tombol Karyawan AI dari keyboard bawah
   if (
     text.startsWith("/karyawan") ||
     text.startsWith("/staff") ||
@@ -6981,7 +7045,7 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // Tombol Website & Katalog dari keyboard bawah
+  // 3. Tombol Website & Katalog dari keyboard bawah
   if (
     text.startsWith("/website") ||
     text.startsWith("/katalog") ||
@@ -6991,34 +7055,59 @@ async function handleMessage(env, message) {
     lowerText === "🌐 website & katalog" ||
     lowerText === "🌐 website" ||
     lowerText.includes("website & katalog") ||
+    lowerText.includes("website") ||
+    lowerText.includes("katalog") ||
     lowerText === "katalog"
   ) {
     await sendWebsitesMenu(env, chatId, admin);
     return;
   }
 
-  // Tombol Chat AI dari keyboard bawah
-  if (lowerText === "💬 chat ai" || lowerText === "chat ai" || lowerText === "tanya ai") {
-    await setUserRole(env, userId, "general");
-    await sendText(env, chatId,
-      "🤖 *Mode Chat AI (Asisten Umum) Aktif!*\n\n" +
-      "Silakan langsung ketik pesan, ajukan pertanyaan, atau kirimkan file foto, dokumen PDF, dan pesan suara ke chat ini.\n\n" +
-      "_Tombol Menu Utama selalu tersedia di keyboard bawah layar Anda._",
-      {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "👥 Divisi Karyawan AI", callback_data: "menu_staff" }],
-            [{ text: "💎 Beli Kuota", callback_data: "user_buy_quota" }],
-            [{ text: "🏠 Menu Utama", callback_data: "menu_home" }]
-          ]
-        }
-      }
-    );
+  // 4. Tombol Beli Kuota dari keyboard bawah
+  if (
+    text.startsWith("/beli") ||
+    text.startsWith("/topup") ||
+    lowerText === "💎 beli kuota" ||
+    lowerText === "beli kuota" ||
+    lowerText.includes("beli kuota") ||
+    lowerText === "topup"
+  ) {
+    await sendUserBuyQuotaMenu(env, chatId);
     return;
   }
 
-  // Tombol Panel Admin dari keyboard bawah
-  if (lowerText === "👑 panel admin" || lowerText === "panel admin" || lowerText === "admin" || lowerText === "/admin") {
+  // 5. Tombol Cek Kuota dari keyboard bawah
+  if (
+    text.startsWith("/usage") ||
+    text.startsWith("/kuota") ||
+    lowerText === "📊 cek kuota" ||
+    lowerText === "cek kuota" ||
+    lowerText.includes("cek kuota") ||
+    lowerText.includes("sisa kuota")
+  ) {
+    await sendUserQuotaStatus(env, chatId, userId, admin);
+    return;
+  }
+
+  // 6. Tombol Chat AI dari keyboard bawah
+  if (
+    lowerText === "💬 chat ai" ||
+    lowerText === "chat ai" ||
+    lowerText === "tanya ai" ||
+    lowerText.includes("chat ai")
+  ) {
+    await sendChatAiMenu(env, chatId, userId, admin);
+    return;
+  }
+
+  // 7. Tombol Panel Admin dari keyboard bawah
+  if (
+    lowerText === "👑 panel admin" ||
+    lowerText === "panel admin" ||
+    lowerText === "admin" ||
+    lowerText === "/admin" ||
+    lowerText.includes("panel admin")
+  ) {
     if (admin) {
       await sendAdminMenu(env, chatId);
     } else {
@@ -7031,14 +7120,24 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // Tombol Pengaturan dari keyboard bawah
-  if (lowerText === "⚙️ pengaturan" || lowerText === "pengaturan" || lowerText === "/settings") {
+  // 8. Tombol Pengaturan dari keyboard bawah
+  if (
+    lowerText === "⚙️ pengaturan" ||
+    lowerText === "pengaturan" ||
+    lowerText === "/settings" ||
+    lowerText.includes("pengaturan")
+  ) {
     await sendSettingsMenu(env, chatId, userId, admin);
     return;
   }
 
-  // Tombol Panduan dari keyboard bawah
-  if (lowerText === "📖 panduan" || lowerText === "panduan" || lowerText === "/help") {
+  // 9. Tombol Panduan dari keyboard bawah
+  if (
+    lowerText === "📖 panduan" ||
+    lowerText === "panduan" ||
+    lowerText === "/help" ||
+    lowerText.includes("panduan")
+  ) {
     await sendGuideSubmenu(env, chatId, admin);
     return;
   }
@@ -8201,75 +8300,7 @@ async function handleMessage(env, message) {
     return;
   }
   if (text.startsWith("/usage") || text.startsWith("/kuota") || lowerText === "cek kuota" || lowerText === "📊 cek kuota") {
-    const userTz = await getUserTimezone(env, userId);
-    const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz, flag: "🌐" };
-    const row = await env.DB.prepare("SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?")
-      .bind(userId, today(userTz)).first();
-    const count = Number(row?.message_count || 0);
-    const effective = await getEffectiveUserLimit(env, userId);
-
-    if (admin) {
-      const isCustom = await hasCustomDailyLimit(env);
-      const globalLimit = await getDailyLimit(env);
-      await sendText(env, chatId,
-        `📊 *Status Penggunaan & Kuota (Akun Administrator)*\n\n` +
-        `• Akun Anda: Tidak terbatas (Unlimited)\n` +
-        `• Kuota umum pengguna reguler: ${globalLimit} pesan/hari (${isCustom ? "Kustom D1" : "Default Cloudflare"})\n` +
-        `• Zona waktu aktif: ${tzMeta.flag} ${tzMeta.name} (${userTz})\n` +
-        `• Waktu lokal saat ini: ${formatUserDateTime(new Date(), userTz)}\n\n` +
-        `Perintah Pengaturan Kuota:\n` +
-        `• /setkuota <jumlah> : Ubah kuota umum semua pengguna\n` +
-        `• /setkuotauser <ID> <jumlah> : Atur kuota khusus untuk 1 pengguna\n` +
-        `• /getkuotauser <ID> : Cek status kuota pengguna tertentu\n` +
-        `• /getkuota : Statistik ringkasan seluruh pengguna`,
-        {
-          reply_markup: {
-            inline_keyboard: [
-              [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🏠 Menu Utama", callback_data: "menu_home" }]
-            ]
-          }
-        }
-      );
-    } else if (effective.isUnlimited) {
-      await sendText(env, chatId,
-        `📊 *Status Kuota Pesan Anda:*\n\n` +
-        `• Kuota Anda: 👑 **Khusus Unlimited (Tanpa Batas)**\n` +
-        `• Pesan terkirim hari ini: ${count} pesan\n` +
-        `• Zona waktu: ${tzMeta.flag} ${tzMeta.name}\n` +
-        `• Status: Anda memiliki kuota khusus tanpa batas dari administrator.`,
-        {
-          reply_markup: {
-            inline_keyboard: [
-              [{ text: "🏠 Menu Utama", callback_data: "menu_home" }]
-            ]
-          }
-        }
-      );
-    } else {
-      const remainingDaily = Math.max(0, effective.baseLimit - count);
-      const customTag = effective.isCustom ? " _(Kuota Khusus Personal)_" : "";
-      let quotaMsg =
-        `📊 *Status Kuota Pesan Anda:*\n\n` +
-        `• Kuota Harian: ${count}/${effective.baseLimit} pesan terpakai${customTag}\n` +
-        `• Sisa Kuota Harian: ${remainingDaily} pesan\n`;
-      if (effective.extraQuota > 0) {
-        quotaMsg += `• 💎 *Bonus Kuota Tambahan (Paket Berbayar):* ${effective.extraQuota} pesan aktif\n`;
-      }
-      quotaMsg +=
-        `• Zona waktu: ${tzMeta.flag} ${tzMeta.name}\n` +
-        `• Reset kuota harian: Setiap hari pukul 00:00 ${tzMeta.short}\n\n` +
-        `_💡 Ketik /beli untuk menambah kuota pesan tanpa batas kedaluwarsa._`;
-      await sendText(env, chatId, quotaMsg, {
-        reply_markup: {
-          inline_keyboard: [
-            [
-              { text: "💎 Beli Kuota", callback_data: "user_buy_quota" },
-              { text: "🏠 Menu Utama", callback_data: "menu_home" }
-            ]
-          ]
-        }
-      });
-    }
+    await sendUserQuotaStatus(env, chatId, userId, admin);
     return;
   }
   if (text.startsWith("/myid") || text.startsWith("/id")) {
