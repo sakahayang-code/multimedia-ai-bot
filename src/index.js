@@ -2447,6 +2447,16 @@ async function sendAdminPpobMenu(env, chatId) {
   });
 }
 
+async function clearAllUserStates(env, userId) {
+  try {
+    if (env.DB) {
+      await env.DB.prepare("DELETE FROM settings WHERE key IN (?, ?)").bind(`user_state_${userId}`, `admin_state_${userId}`).run();
+    }
+  } catch (e) {
+    console.error("Gagal clear user states:", e);
+  }
+}
+
 // --- WHATSAPP KEYWORD & REPLY MODE HELPERS ---
 async function getWaReplyMode(env) {
   try {
@@ -5543,6 +5553,7 @@ async function handleCallbackQuery(env, query) {
   // Navigasi Menu Utama
   if (data === "menu_home") {
     await answerCallback(env, query.id);
+    await clearAllUserStates(env, userId);
     const user = await env.DB.prepare("SELECT * FROM users WHERE telegram_id=?").bind(userId).first();
     await sendStartMenu(env, chatId, user, admin);
     return;
@@ -7620,19 +7631,245 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // Handle state interaktif pengguna (PPOB Pulsa, dll)
+  const lowerText = text.toLowerCase().trim();
+
+  // --- PRIORITAS TERTINGGI: TOMBOL KEYBOARD BAWAH & PERINTAH NAVIGASI UTAMA ---
+  // Jika pengguna menekan tombol menu navigasi atau perintah cepat, selalu reset state interaktif
+  // agar pengguna tidak terjebak dalam mode input (seperti input HP pulsa atau input admin).
+
+  // 1. Tombol Batal / Cancel
+  if (
+    text === "/cancel" ||
+    text === "❌ Batal" ||
+    text === "❌ Batalkan" ||
+    lowerText === "cancel" ||
+    lowerText === "batal"
+  ) {
+    await clearAllUserStates(env, userId);
+    await sendText(env, chatId, "Operasi telah dibatalkan.", {
+      reply_markup: getPersistentReplyKeyboard(admin)
+    });
+    return;
+  }
+
+  // 2. Tombol Menu Utama dari keyboard bawah & perintah start/menu
+  if (
+    text.startsWith("/start") ||
+    text.startsWith("/menu") ||
+    lowerText === "menu" ||
+    lowerText === "/menu" ||
+    lowerText === "/start" ||
+    lowerText === "menu utama" ||
+    lowerText === "🏠 menu utama" ||
+    lowerText === "kembali ke menu utama" ||
+    lowerText === "🔙 menu utama" ||
+    lowerText.includes("menu utama")
+  ) {
+    await clearAllUserStates(env, userId);
+    await sendStartMenu(env, chatId, user, admin);
+    return;
+  }
+
+  // 3. Tombol Karyawan AI dari keyboard bawah
+  if (
+    text.startsWith("/karyawan") ||
+    text.startsWith("/staff") ||
+    lowerText === "karyawan ai" ||
+    lowerText === "👥 karyawan ai" ||
+    lowerText.includes("karyawan ai") ||
+    lowerText === "karyawan"
+  ) {
+    await clearAllUserStates(env, userId);
+    const activeRole = await getUserRole(env, userId);
+    await sendStaffMenu(env, chatId, activeRole, admin);
+    return;
+  }
+
+  // 4. Tombol Website & Katalog dari keyboard bawah
+  if (
+    text.startsWith("/website") ||
+    text.startsWith("/katalog") ||
+    text.startsWith("/web") ||
+    lowerText === "website" ||
+    lowerText === "katalog" ||
+    lowerText === "website & katalog" ||
+    lowerText === "🌐 website & katalog" ||
+    lowerText === "🌐 website" ||
+    lowerText.includes("website & katalog") ||
+    lowerText.includes("website") ||
+    lowerText.includes("katalog")
+  ) {
+    await clearAllUserStates(env, userId);
+    await sendWebsitesMenu(env, chatId, admin);
+    return;
+  }
+
+  // 5. Tombol Beli Kuota Pesan dari keyboard bawah
+  if (
+    text.startsWith("/beli") ||
+    text.startsWith("/topup") ||
+    lowerText === "💎 beli kuota pesan" ||
+    lowerText === "beli kuota pesan" ||
+    lowerText.includes("beli kuota pesan") ||
+    lowerText === "💎 beli kuota" ||
+    lowerText === "beli kuota" ||
+    lowerText.includes("beli kuota") ||
+    lowerText === "topup"
+  ) {
+    await clearAllUserStates(env, userId);
+    await sendUserBuyQuotaMenu(env, chatId);
+    return;
+  }
+
+  // 6. Tombol Beli Pulsa (PPOB) dari keyboard bawah atau slash command
+  if (
+    text.startsWith("/pulsa") ||
+    text.startsWith("/ppob") ||
+    text.startsWith("/belipulsa") ||
+    text.startsWith("/isipulsa") ||
+    lowerText === "📱 beli pulsa (ppob)" ||
+    lowerText === "beli pulsa (ppob)" ||
+    lowerText === "beli pulsa" ||
+    lowerText === "isi pulsa" ||
+    lowerText === "pulsa" ||
+    lowerText === "ppob"
+  ) {
+    await clearAllUserStates(env, userId);
+    const parts = text.split(/\s+/).filter(Boolean);
+    if (parts.length >= 3) {
+      const candidatePhone = parts[1];
+      const candidateNominal = parts[2];
+      const nomValue = parseNominalPulsa(candidateNominal);
+      const opInfo = detectPhoneOperator(candidatePhone);
+      if (opInfo.ok && nomValue > 0) {
+        const order = await createPpobPulsaOrder(env, {
+          platform: "telegram",
+          userId,
+          customerName: user?.first_name || "Pengguna",
+          customerPhone: userId,
+          targetPhone: candidatePhone,
+          nominal: nomValue
+        });
+        if (order.ok) {
+          await sendText(env, chatId,
+            `📱 *Invoice Pembelian Pulsa Seluler* ⚡\n\n` +
+            `• *Produk:* *${order.title}*\n` +
+            `• *Nomor Tujuan:* \`${order.targetPhone}\`\n` +
+            `• *Operator:* *${order.operator}*\n` +
+            `• *Total Tagihan:* *Rp ${Number(order.price).toLocaleString("id-ID")}*\n` +
+            `• *No. Invoice:* \`${order.invoiceNumber}\`\n\n` +
+            `💳 *Silakan selesaikan pembayaran dengan menekan tombol di bawah:*\n` +
+            `Metode yang didukung: QRIS Semua Bank, Virtual Account BCA/Mandiri/BRI/BNI, GoPay, OVO, DANA, ShopeePay.\n\n` +
+            `_Pulsa akan otomatis diproses ke nomor tujuan begitu pembayaran terverifikasi._`,
+            {
+              reply_markup: {
+                inline_keyboard: [
+                  [{ text: `💳 Bayar Sekarang (Rp ${Number(order.price).toLocaleString("id-ID")})`, url: order.paymentUrl }],
+                  [{ text: "🔄 Cek Status Pembayaran", callback_data: `ppob_check_${order.invoiceNumber}` }],
+                  [{ text: "🔙 Kembali ke Menu Pulsa", callback_data: "menu_ppob_user" }]
+                ]
+              }
+            }
+          );
+          return;
+        }
+      }
+    } else if (parts.length === 2) {
+      const candidatePhone = parts[1];
+      const opInfo = detectPhoneOperator(candidatePhone);
+      if (opInfo.ok) {
+        await sendPpobPulsaMenu(env, chatId, userId, candidatePhone);
+        return;
+      }
+    }
+
+    await sendPpobPulsaMenu(env, chatId, userId, null);
+    return;
+  }
+
+  // 7. Tombol Cek Kuota dari keyboard bawah
+  if (
+    text.startsWith("/usage") ||
+    text.startsWith("/kuota") ||
+    text.startsWith("/cekkuota") ||
+    lowerText === "📊 cek kuota" ||
+    lowerText === "cek kuota" ||
+    lowerText === "sisa kuota" ||
+    lowerText === "kuota" ||
+    lowerText.includes("cek kuota") ||
+    lowerText.includes("sisa kuota")
+  ) {
+    await clearAllUserStates(env, userId);
+    await sendUserQuotaStatus(env, chatId, userId, admin);
+    return;
+  }
+
+  // 8. Tombol Chat AI dari keyboard bawah
+  if (
+    lowerText === "💬 chat ai" ||
+    lowerText === "chat ai" ||
+    lowerText === "tanya ai" ||
+    lowerText.includes("chat ai")
+  ) {
+    await clearAllUserStates(env, userId);
+    await sendChatAiMenu(env, chatId, userId, admin);
+    return;
+  }
+
+  // 9. Tombol Panel Admin dari keyboard bawah
+  if (
+    lowerText === "👑 panel admin" ||
+    lowerText === "panel admin" ||
+    lowerText === "admin" ||
+    lowerText === "/admin" ||
+    text.startsWith("/admin") ||
+    lowerText.includes("panel admin")
+  ) {
+    await clearAllUserStates(env, userId);
+    if (admin) {
+      await sendAdminMenu(env, chatId);
+    } else {
+      await sendText(env, chatId, "Perintah ini khusus administrator. Ketik `/claimadmin <password>` untuk klaim akses.", {
+        reply_markup: {
+          inline_keyboard: [[{ text: "🏠 Menu Utama", callback_data: "menu_home" }]]
+        }
+      });
+    }
+    return;
+  }
+
+  // 10. Tombol Pengaturan dari keyboard bawah
+  if (
+    lowerText === "⚙️ pengaturan" ||
+    lowerText === "pengaturan" ||
+    lowerText === "/settings" ||
+    text.startsWith("/settings") ||
+    lowerText.includes("pengaturan")
+  ) {
+    await clearAllUserStates(env, userId);
+    await sendSettingsMenu(env, chatId, userId, admin);
+    return;
+  }
+
+  // 11. Tombol Panduan dari keyboard bawah
+  if (
+    lowerText === "📖 panduan" ||
+    lowerText === "panduan" ||
+    lowerText === "/help" ||
+    text.startsWith("/help") ||
+    lowerText.includes("panduan")
+  ) {
+    await clearAllUserStates(env, userId);
+    await sendGuideSubmenu(env, chatId, admin);
+    return;
+  }
+
+  // Handle state interaktif pengguna (PPOB Pulsa, dll) jika BUKAN tombol navigasi
   const userStateRow = await env.DB.prepare("SELECT value FROM settings WHERE key=?")
     .bind(`user_state_${userId}`).first();
   const userState = userStateRow?.value;
 
   if (userState === "awaiting_ppob_phone") {
-    if (text === "/cancel" || text === "❌ Batal" || text === "Batal") {
-      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`user_state_${userId}`).run();
-      await sendText(env, chatId, "Pengisian pulsa dibatalkan.", {
-        reply_markup: getPersistentReplyKeyboard(admin)
-      });
-      return;
-    }
     await sendPpobPulsaMenu(env, chatId, userId, text);
     return;
   }
@@ -8430,203 +8667,6 @@ async function handleMessage(env, message) {
       }
     }
 
-  }
-  // Tampilkan Menu Utama Modern
-  const lowerText = text.toLowerCase().trim();
-
-  // 1. Tombol Menu Utama dari keyboard bawah & perintah start/menu
-  if (
-    text.startsWith("/start") ||
-    text.startsWith("/menu") ||
-    lowerText === "menu" ||
-    lowerText === "/menu" ||
-    lowerText === "menu utama" ||
-    lowerText === "🏠 menu utama" ||
-    lowerText === "kembali ke menu utama" ||
-    lowerText === "🔙 menu utama" ||
-    lowerText.includes("menu utama")
-  ) {
-    await sendStartMenu(env, chatId, user, admin);
-    return;
-  }
-
-  // 2. Tombol Karyawan AI dari keyboard bawah
-  if (
-    text.startsWith("/karyawan") ||
-    text.startsWith("/staff") ||
-    lowerText === "karyawan ai" ||
-    lowerText === "👥 karyawan ai" ||
-    lowerText.includes("karyawan ai") ||
-    lowerText === "karyawan"
-  ) {
-    const activeRole = await getUserRole(env, userId);
-    await sendStaffMenu(env, chatId, activeRole, admin);
-    return;
-  }
-
-  // 3. Tombol Website & Katalog dari keyboard bawah
-  if (
-    text.startsWith("/website") ||
-    text.startsWith("/katalog") ||
-    text.startsWith("/web") ||
-    lowerText === "website" ||
-    lowerText === "website & katalog" ||
-    lowerText === "🌐 website & katalog" ||
-    lowerText === "🌐 website" ||
-    lowerText.includes("website & katalog") ||
-    lowerText.includes("website") ||
-    lowerText.includes("katalog") ||
-    lowerText === "katalog"
-  ) {
-    await sendWebsitesMenu(env, chatId, admin);
-    return;
-  }
-
-  // 4. Tombol Beli Kuota Pesan dari keyboard bawah
-  if (
-    text.startsWith("/beli") ||
-    text.startsWith("/topup") ||
-    lowerText === "💎 beli kuota pesan" ||
-    lowerText === "beli kuota pesan" ||
-    lowerText.includes("beli kuota pesan") ||
-    lowerText === "💎 beli kuota" ||
-    lowerText === "beli kuota" ||
-    lowerText.includes("beli kuota") ||
-    lowerText === "topup"
-  ) {
-    await sendUserBuyQuotaMenu(env, chatId);
-    return;
-  }
-
-  // Tombol Beli Pulsa (PPOB) dari keyboard bawah atau slash command
-  if (
-    text.startsWith("/pulsa") ||
-    text.startsWith("/ppob") ||
-    text.startsWith("/belipulsa") ||
-    text.startsWith("/isipulsa") ||
-    lowerText === "📱 beli pulsa (ppob)" ||
-    lowerText === "beli pulsa (ppob)" ||
-    lowerText === "beli pulsa" ||
-    lowerText === "isi pulsa" ||
-    lowerText === "pulsa" ||
-    lowerText === "ppob"
-  ) {
-    const parts = text.split(/\s+/).filter(Boolean);
-    if (parts.length >= 3) {
-      const candidatePhone = parts[1];
-      const candidateNominal = parts[2];
-      const nomValue = parseNominalPulsa(candidateNominal);
-      const opInfo = detectPhoneOperator(candidatePhone);
-      if (opInfo.ok && nomValue > 0) {
-        const order = await createPpobPulsaOrder(env, {
-          platform: "telegram",
-          userId,
-          customerName: user?.first_name || "Pengguna",
-          customerPhone: userId,
-          targetPhone: candidatePhone,
-          nominal: nomValue
-        });
-        if (order.ok) {
-          await sendText(env, chatId,
-            `📱 *Invoice Pembelian Pulsa Seluler* ⚡\n\n` +
-            `• *Produk:* *${order.title}*\n` +
-            `• *Nomor Tujuan:* \`${order.targetPhone}\`\n` +
-            `• *Operator:* *${order.operator}*\n` +
-            `• *Total Tagihan:* *Rp ${Number(order.price).toLocaleString("id-ID")}*\n` +
-            `• *No. Invoice:* \`${order.invoiceNumber}\`\n\n` +
-            `💳 *Silakan selesaikan pembayaran dengan menekan tombol di bawah:*\n` +
-            `Metode yang didukung: QRIS Semua Bank, Virtual Account BCA/Mandiri/BRI/BNI, GoPay, OVO, DANA, ShopeePay.\n\n` +
-            `_Pulsa akan otomatis diproses ke nomor tujuan begitu pembayaran terverifikasi._`,
-            {
-              reply_markup: {
-                inline_keyboard: [
-                  [{ text: `💳 Bayar Sekarang (Rp ${Number(order.price).toLocaleString("id-ID")})`, url: order.paymentUrl }],
-                  [{ text: "🔄 Cek Status Pembayaran", callback_data: `ppob_check_${order.invoiceNumber}` }],
-                  [{ text: "🔙 Kembali ke Menu Pulsa", callback_data: "menu_ppob_user" }]
-                ]
-              }
-            }
-          );
-          return;
-        }
-      }
-    } else if (parts.length === 2) {
-      const candidatePhone = parts[1];
-      const opInfo = detectPhoneOperator(candidatePhone);
-      if (opInfo.ok) {
-        await sendPpobPulsaMenu(env, chatId, userId, candidatePhone);
-        return;
-      }
-    }
-
-    await sendPpobPulsaMenu(env, chatId, userId, null);
-    return;
-  }
-
-  // 5. Tombol Cek Kuota dari keyboard bawah
-  if (
-    text.startsWith("/usage") ||
-    text.startsWith("/kuota") ||
-    lowerText === "📊 cek kuota" ||
-    lowerText === "cek kuota" ||
-    lowerText.includes("cek kuota") ||
-    lowerText.includes("sisa kuota")
-  ) {
-    await sendUserQuotaStatus(env, chatId, userId, admin);
-    return;
-  }
-
-  // 6. Tombol Chat AI dari keyboard bawah
-  if (
-    lowerText === "💬 chat ai" ||
-    lowerText === "chat ai" ||
-    lowerText === "tanya ai" ||
-    lowerText.includes("chat ai")
-  ) {
-    await sendChatAiMenu(env, chatId, userId, admin);
-    return;
-  }
-
-  // 7. Tombol Panel Admin dari keyboard bawah
-  if (
-    lowerText === "👑 panel admin" ||
-    lowerText === "panel admin" ||
-    lowerText === "admin" ||
-    lowerText === "/admin" ||
-    lowerText.includes("panel admin")
-  ) {
-    if (admin) {
-      await sendAdminMenu(env, chatId);
-    } else {
-      await sendText(env, chatId, "Perintah ini khusus administrator. Ketik `/claimadmin <password>` untuk klaim akses.", {
-        reply_markup: {
-          inline_keyboard: [[{ text: "🏠 Menu Utama", callback_data: "menu_home" }]]
-        }
-      });
-    }
-    return;
-  }
-
-  // 8. Tombol Pengaturan dari keyboard bawah
-  if (
-    lowerText === "⚙️ pengaturan" ||
-    lowerText === "pengaturan" ||
-    lowerText === "/settings" ||
-    lowerText.includes("pengaturan")
-  ) {
-    await sendSettingsMenu(env, chatId, userId, admin);
-    return;
-  }
-
-  // 9. Tombol Panduan dari keyboard bawah
-  if (
-    lowerText === "📖 panduan" ||
-    lowerText === "panduan" ||
-    lowerText === "/help" ||
-    lowerText.includes("panduan")
-  ) {
-    await sendGuideSubmenu(env, chatId, admin);
-    return;
   }
 
   // Perintah Tagihan DOKU (/tagih)
