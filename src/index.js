@@ -3844,6 +3844,9 @@ async function handleWhatsAppMessage(env, payload, origin) {
       cleanLowerText === "start";
 
     if (isMenuCheck) {
+      const websites = await getWebsites(env);
+      const catalogUrl = websites.catalog || "https://wa.me/c/6285318766057";
+
       let menuMsg =
         `🤖 *Menu Layanan Multimediatama Ai Bot* 🤖\n\n` +
         `Halo Kak *${pushName}*! Berikut daftar layanan & kata kunci yang dapat Anda gunakan di WhatsApp ini:\n\n` +
@@ -3857,7 +3860,8 @@ async function handleWhatsAppMessage(env, payload, origin) {
         `   • Ketik: *Tanya ai <pertanyaan>* (atau langsung tanyakan topik apa saja)\n` +
         `   _Konsultasi bisnis, ide konten TikTok/Shopee, naskah, kode pemrograman, dll._\n\n` +
         `4. 🛍️ *Katalog Produk*\n` +
-        `   • Lihat profil WhatsApp kami untuk memilih produk digital / katalog kami.\n\n` +
+        `   • Link: ${catalogUrl}\n` +
+        `   _Buka tautan katalog di atas untuk melihat & memesan produk digital kami._\n\n` +
         `──────────────────\n` +
         `💡 *Tips:* Ketik *beli kuota* sekarang untuk memilih paket kuota hemat.`;
 
@@ -3866,6 +3870,32 @@ async function handleWhatsAppMessage(env, payload, origin) {
         menuMsg = `${menuMsg.trim()}\n\n──────────────────\n${disclaimer.trim()}`;
       }
       return menuMsg;
+    }
+
+    // Trigger permintaan link katalog di WhatsApp (katalog, /katalog, link katalog, produk)
+    const isCatalogCheck =
+      cleanLowerText === "katalog" ||
+      cleanLowerText === "/katalog" ||
+      cleanLowerText === "!katalog" ||
+      cleanLowerText === "link katalog" ||
+      cleanLowerText === "katalog produk" ||
+      cleanLowerText === "lihat katalog" ||
+      cleanLowerText === "produk" ||
+      cleanLowerText === "/produk";
+
+    if (isCatalogCheck) {
+      const websites = await getWebsites(env);
+      const catalogUrl = websites.catalog || "https://wa.me/c/6285318766057";
+      let catalogMsg =
+        `🛍️ *Katalog Produk Multimediatama* 🛍️\n\n` +
+        `Halo Kak *${pushName}*! Silakan kunjungi katalog produk digital kami melalui tautan berikut:\n\n` +
+        `👉 ${catalogUrl}\n\n` +
+        `_Pilih produk yang Anda butuhkan dan lakukan pemesanan langsung dari katalog WhatsApp kami._`;
+      const disclaimer = await getWaAiDisclaimer(env);
+      if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
+        catalogMsg = `${catalogMsg.trim()}\n\n──────────────────\n${disclaimer.trim()}`;
+      }
+      return catalogMsg;
     }
 
     // Trigger cek kuota pesan lewat chat WhatsApp
@@ -4934,7 +4964,7 @@ async function getWebsites(env) {
   }
   return {
     main: main || env.WEBSITE_MAIN_URL || "",
-    catalog: catalog || env.WEBSITE_CATALOG_URL || "",
+    catalog: catalog || env.WEBSITE_CATALOG_URL || "https://wa.me/c/6285318766057",
     others: others || []
   };
 }
