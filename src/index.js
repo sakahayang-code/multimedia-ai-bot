@@ -2360,7 +2360,8 @@ async function sendAdminWaKeywordsMenu(env, chatId) {
     text += `*Daftar Kata Kunci Terdaftar (${keywords.length}):*\n`;
     keywords.forEach((item, idx) => {
       const isAi = (item.reply || "").trim().toUpperCase() === "[AI]";
-      const replyDisplay = isAi ? "🤖 _[Dijawab AI Gemini]_" : `"${item.reply}"`;
+      const isQuota = (item.reply || "").trim().toUpperCase() === "[KUOTA]";
+      const replyDisplay = isAi ? "🤖 _[Dijawab AI Gemini]_" : (isQuota ? "📊 _[Cek Kuota Pengguna]_" : `"${item.reply}"`);
       text += `${idx + 1}. 🔑 \`${item.keyword}\`\n   💬 ${replyDisplay}\n`;
     });
     text += "\n";
@@ -2369,8 +2370,9 @@ async function sendAdminWaKeywordsMenu(env, chatId) {
   text += "💡 *Panduan Aturan:*\n" +
     "• *Jawaban Teks:* Tulis balasan langsung (contoh: `Waalaikumussalam`).\n" +
     "• *Jawaban AI:* Tulis `[AI]` pada jawaban agar dibalas dengan kecerdasan Gemini.\n" +
+    "• *Cek Kuota:* Tulis `[KUOTA]` pada jawaban agar bot membalas dengan status sisa kuota pengguna.\n" +
     "• *Kirim Berkas Arsip:* Tulis `[FILE:nama_berkas]` (contoh: `[FILE:brosur.pdf]`) agar bot langsung mengirim berkas fisik dokumen.\n" +
-    "• *Mode Hanya Kata Kunci:* Jika pesan tidak cocok dengan kata kunci di atas, bot **TIDAK AKAN MEMBALAS SAMA SEKALI** (kecuali permintaan berkas dokumen).\n" +
+    "• *Mode Hanya Kata Kunci:* Jika pesan tidak cocok dengan kata kunci di atas, bot **TIDAK AKAN MEMBALAS SAMA SEKALI** (kecuali perintah cek kuota & permintaan berkas dokumen).\n" +
     "• *Keterangan Otomatis AI:* `/setwadisclaimer <teks>` untuk mengubah catatan kaki balasan AI (atau `/setwadisclaimer off`).\n\n" +
     "Anda juga dapat menggunakan perintah cepat:\n" +
     "`/setwakt <kata_kunci> | <jawaban>`\n" +
@@ -2648,6 +2650,91 @@ async function sendAdminAbmMenu(env, chatId) {
   });
 }
 
+async function isWaAdmin(env, fromPhone, incomingLid = null) {
+  const cleanIncoming = normalizePhoneNumber(fromPhone);
+  const cleanLid = incomingLid ? String(incomingLid).replace(/\D/g, "") : "";
+  if (!cleanIncoming && !cleanLid) return false;
+
+  const connectedPhones = await getAllWaConnectedPhones(env);
+  if (cleanIncoming && connectedPhones.includes(cleanIncoming)) return true;
+
+  const connectedLids = await getAllWaConnectedLids(env);
+  if (cleanLid && connectedLids.includes(cleanLid)) return true;
+  if (cleanIncoming && connectedLids.includes(cleanIncoming)) return true;
+
+  if (env.ADMIN_PHONE && cleanIncoming) {
+    const adminPhones = String(env.ADMIN_PHONE).split(",").map(p => normalizePhoneNumber(p));
+    if (adminPhones.includes(cleanIncoming)) return true;
+  }
+  return false;
+}
+
+async function getWhatsAppQuotaReply(env, targetUserId, targetPhone, targetName, isAdminUser) {
+  const userTz = "Asia/Jakarta";
+  const todayStr = today(userTz);
+
+  const row = await env.DB.prepare(
+    "SELECT message_count FROM usage_daily WHERE telegram_id=? AND usage_date=?"
+  ).bind(targetUserId, todayStr).first();
+  const count = Number(row?.message_count || 0);
+
+  const effective = await getEffectiveUserLimit(env, targetUserId);
+  const globalLimit = await getDailyLimit(env);
+  const displayPhone = targetPhone ? (targetPhone.startsWith("+") ? targetPhone : `+${targetPhone}`) : targetName;
+
+  let reply = "";
+  if (isAdminUser || effective.isAdmin) {
+    reply =
+      `📊 *Status Kuota Pesan AI (WhatsApp)*\n\n` +
+      `• 👤 *Nama Akun:* *${targetName}*\n` +
+      `• 📱 *Nomor:* \`${displayPhone}\`\n` +
+      `• 👑 *Status:* *Administrator*\n` +
+      `• ♾️ *Batas Kuota:* Unlimited (Tanpa Batas)\n` +
+      `• 💬 *Pesan Terkirim Hari Ini:* ${count} pesan\n` +
+      `• 🌐 *Kuota Umum Bot:* ${globalLimit} pesan/hari\n` +
+      `• ⏰ *Zona Waktu:* WIB (Asia/Jakarta)\n\n` +
+      `✅ Akun administrator memiliki akses tanpa batas untuk melayani pelanggan.`;
+  } else if (effective.isUnlimited) {
+    reply =
+      `📊 *Status Kuota Pesan AI (WhatsApp)*\n\n` +
+      `• 👤 *Nama:* *${targetName}*\n` +
+      `• 📱 *Nomor:* \`${displayPhone}\`\n` +
+      `• 👑 *Batas Kuota:* *Unlimited (Tanpa Batas)*\n` +
+      `• 💬 *Pesan Terpakai Hari Ini:* ${count} pesan\n` +
+      `• ⏰ *Zona Waktu:* WIB (Asia/Jakarta)\n\n` +
+      `✅ Akun Anda memiliki kuota khusus tanpa batas dari administrator.`;
+  } else {
+    const remainingDaily = Math.max(0, effective.baseLimit - count);
+    const customTag = effective.isCustom ? " _(Khusus Personal)_" : "";
+    let extraInfo = "";
+    let totalRemaining = remainingDaily;
+
+    if (effective.extraQuota > 0) {
+      totalRemaining += effective.extraQuota;
+      extraInfo = `• 💎 *Bonus Kuota Tambahan:* ${effective.extraQuota} pesan aktif\n`;
+    }
+
+    reply =
+      `📊 *Status Kuota Pesan AI (WhatsApp)*\n\n` +
+      `• 👤 *Nama:* *${targetName}*\n` +
+      `• 📱 *Nomor:* \`${displayPhone}\`\n` +
+      `• 📊 *Batas Kuota Harian:* ${effective.baseLimit} pesan/hari${customTag}\n` +
+      `• 💬 *Pesan Terpakai Hari Ini:* ${count} pesan\n` +
+      `• ⏳ *Sisa Kuota Harian:* ${remainingDaily} pesan\n` +
+      extraInfo +
+      (effective.extraQuota > 0 ? `• 🌟 *Total Sisa Kuota:* *${totalRemaining} pesan*\n` : "") +
+      `• ⏰ *Zona Waktu:* WIB (Asia/Jakarta)\n` +
+      `• 🔄 *Reset Harian:* Setiap pukul 00:00 WIB\n\n` +
+      `💡 *Tips:* Ketik *topup* atau *beli kuota* jika Anda ingin menambah kuota pesan AI tanpa batas kedaluwarsa.`;
+  }
+
+  const disclaimer = await getWaAiDisclaimer(env);
+  if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
+    reply = `${reply.trim()}\n\n──────────────────\n${disclaimer.trim()}`;
+  }
+  return reply;
+}
+
 async function handleWhatsAppMessage(env, payload, origin) {
   try {
     const effectivePhone = payload.realPhone || payload.from;
@@ -2793,6 +2880,78 @@ async function handleWhatsAppMessage(env, payload, origin) {
     }
 
     const lowerText = text.toLowerCase();
+    const cleanLowerText = lowerText.replace(/[?!.,;:]+$/, "").trim();
+
+    // Trigger cek kuota pesan lewat chat WhatsApp
+    const isQuotaCheck =
+      cleanLowerText === "/kuota" ||
+      cleanLowerText === "/usage" ||
+      cleanLowerText === "/cekkuota" ||
+      cleanLowerText === "/limit" ||
+      cleanLowerText === "/statuskuota" ||
+      cleanLowerText === "/infokuota" ||
+      cleanLowerText === "!kuota" ||
+      cleanLowerText === "!usage" ||
+      cleanLowerText === "!cekkuota" ||
+      cleanLowerText === "!limit" ||
+      cleanLowerText === "kuota" ||
+      cleanLowerText === "usage" ||
+      cleanLowerText === "cek kuota" ||
+      cleanLowerText === "cek kuota pesan" ||
+      cleanLowerText === "cek kuota ai" ||
+      cleanLowerText === "cek kuota bot" ||
+      cleanLowerText === "cek sisa kuota" ||
+      cleanLowerText === "sisa kuota" ||
+      cleanLowerText === "sisa kuota saya" ||
+      cleanLowerText === "sisa kuota pesan" ||
+      cleanLowerText === "sisa kuota ai" ||
+      cleanLowerText === "kuota saya" ||
+      cleanLowerText === "info kuota" ||
+      cleanLowerText === "status kuota" ||
+      cleanLowerText === "cek limit" ||
+      cleanLowerText === "sisa limit" ||
+      cleanLowerText === "berapa kuota saya" ||
+      cleanLowerText === "berapa sisa kuota" ||
+      cleanLowerText === "berapa sisa kuota saya" ||
+      cleanLowerText.startsWith("/kuota") ||
+      cleanLowerText.startsWith("/usage") ||
+      cleanLowerText.startsWith("/cekkuota") ||
+      cleanLowerText.startsWith("!kuota") ||
+      cleanLowerText.startsWith("!usage") ||
+      cleanLowerText.startsWith("!cekkuota") ||
+      cleanLowerText.startsWith("cek kuota") ||
+      cleanLowerText.startsWith("sisa kuota") ||
+      cleanLowerText.startsWith("info kuota") ||
+      cleanLowerText.startsWith("status kuota") ||
+      cleanLowerText.startsWith("cek limit") ||
+      /^(?:halo\s+|tolong\s+|bisa\s+)*(?:cek\s+kuota|sisa\s+kuota|info\s+kuota)/i.test(cleanLowerText);
+
+    if (isQuotaCheck) {
+      const isSenderAdmin = await isWaAdmin(env, fromPhone, incomingLid);
+
+      // Jika admin mengecek kuota pengguna lain (misal: /kuota 08123456789 atau cek kuota 08123456789)
+      const parts = text.trim().split(/\s+/);
+      if (parts.length >= 2 && isSenderAdmin) {
+        const targetRaw = parts[parts.length - 1].trim();
+        const targetClean = normalizePhoneNumber(targetRaw);
+        if (targetClean && targetClean.length >= 8) {
+          const targetUserId = "wa:" + targetClean;
+          const targetUser = await env.DB.prepare("SELECT first_name, username FROM users WHERE telegram_id=?").bind(targetUserId).first();
+          const targetName = targetUser?.first_name || targetUser?.username || `+${targetClean}`;
+          return await getWhatsAppQuotaReply(env, targetUserId, targetClean, targetName, false);
+        }
+      }
+
+      const effectiveId = fromPhone || (incomingLid ? "lid_" + incomingLid : "guest");
+      const userId = "wa:" + effectiveId;
+      await ensureUser(env, {
+        id: userId,
+        username: fromPhone || incomingLid || effectiveId,
+        first_name: pushName
+      });
+
+      return await getWhatsAppQuotaReply(env, userId, fromPhone, pushName, isSenderAdmin);
+    }
 
     // Trigger pembelian kuota lewat chat WhatsApp
     if (
@@ -2856,7 +3015,6 @@ async function handleWhatsAppMessage(env, payload, origin) {
     let matchedKeyword = null;
 
     // 1. Cek kecocokan kata kunci (utamakan persis / exact match dan awalan kata kunci)
-    const cleanLowerText = lowerText.replace(/[?!.,;:]+$/, "").trim();
     for (const item of keywords) {
       const rawKw = (item.keyword || "").trim().toLowerCase();
       if (!rawKw) continue;
@@ -2953,6 +3111,17 @@ async function handleWhatsAppMessage(env, payload, origin) {
 
     // 5. Jika kata kunci cocok dan BUKAN memanggil AI ([AI]):
     if (matchedKeyword && (matchedKeyword.reply || "").trim().toUpperCase() !== "[AI]") {
+      if ((matchedKeyword.reply || "").trim().toUpperCase() === "[KUOTA]") {
+        const effectiveId = fromPhone || (incomingLid ? "lid_" + incomingLid : "guest");
+        const userId = "wa:" + effectiveId;
+        await ensureUser(env, {
+          id: userId,
+          username: fromPhone || incomingLid || effectiveId,
+          first_name: pushName
+        });
+        const isSenderAdmin = await isWaAdmin(env, fromPhone, incomingLid);
+        return await getWhatsAppQuotaReply(env, userId, fromPhone, pushName, isSenderAdmin);
+      }
       const customReply = matchedKeyword.reply.replace(/{nama}/gi, pushName);
       const disclaimer = await getWaAiDisclaimer(env);
       if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
@@ -2984,10 +3153,11 @@ async function handleWhatsAppMessage(env, payload, origin) {
       first_name: pushName
     });
 
-    const isUserAllowed = await allowed(env, userId, false, "Asia/Jakarta");
+    const isSenderAdmin = await isWaAdmin(env, fromPhone, incomingLid);
+    const isUserAllowed = await allowed(env, userId, isSenderAdmin, "Asia/Jakarta");
     if (!isUserAllowed) {
       const effective = await getEffectiveUserLimit(env, userId);
-      return `Maaf ${pushName}, batas kuota pesan harian Anda (${effective.limit} pesan/hari) telah tercapai. Silakan coba lagi besok.`;
+      return `Maaf ${pushName}, batas kuota pesan harian Anda (${effective.limit} pesan/hari) telah tercapai. Silakan coba lagi besok atau ketik *topup* untuk menambah kuota.`;
     }
 
     const history = await getHistory(env, userId);
