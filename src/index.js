@@ -3858,8 +3858,6 @@ async function handleWhatsAppMessage(env, payload, origin) {
         `   _Konsultasi bisnis, ide konten TikTok/Shopee, naskah, kode pemrograman, dll._\n\n` +
         `4. 🛍️ *Katalog Produk*\n` +
         `   • Lihat profil WhatsApp kami untuk memilih produk digital / katalog kami.\n\n` +
-        `5. 📁 *Permintaan Arsip Dokumen*\n` +
-        `   • Ketik: *minta file <nama dokumen>* (khusus nomor yang telah diizinkan admin).\n\n` +
         `──────────────────\n` +
         `💡 *Tips:* Ketik *beli kuota* sekarang untuk memilih paket kuota hemat.`;
 
@@ -3996,7 +3994,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
           pkgMenu += `${idx + 1}. *${pkg.name}*\n` +
             `   • Kuota: *${pkg.quota} Pesan AI*\n` +
             `   • Harga: *Rp ${Number(pkg.price).toLocaleString("id-ID")}*\n` +
-            `   • Cara Beli: Ketik *topup ${pkg.quota}* atau *beli ${pkg.quota}*\n\n`;
+            `   • Cara: Ketik *topup ${pkg.quota}*\n\n`;
         });
 
         pkgMenu +=
