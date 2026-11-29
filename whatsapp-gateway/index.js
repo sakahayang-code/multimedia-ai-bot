@@ -458,17 +458,20 @@ class WhatsAppSession {
           }
 
           // Deteksi Pesanan Katalog WhatsApp (Cart Order atau Product Message, baik pesan langsung maupun balasan produk)
-          const quotedMsg =
-            rawMsg?.extendedTextMessage?.contextInfo?.quotedMessage ||
-            rawMsg?.contextInfo?.quotedMessage;
+          const contextInfo =
+            rawMsg?.extendedTextMessage?.contextInfo ||
+            rawMsg?.contextInfo;
+          const quotedMsg = contextInfo?.quotedMessage;
           const quotedOrder = quotedMsg?.orderMessage;
-          const quotedProd = quotedMsg?.productMessage?.product;
+          const quotedProd = quotedMsg?.productMessage?.product || quotedMsg?.productMessage;
+          const rawProd = rawMsg?.productMessage?.product || rawMsg?.productMessage;
+          const rawOrder = rawMsg?.orderMessage;
 
           let orderData = null;
-          if (rawMsg?.orderMessage || quotedOrder) {
-            const o = rawMsg?.orderMessage || quotedOrder;
+          if (rawOrder || quotedOrder) {
+            const o = rawOrder || quotedOrder;
             const rawTotal = Number(o.totalAmount1000 || 0);
-            const amount = rawTotal > 0 ? Math.round(rawTotal / 1000) : 0;
+            const amount = rawTotal > 0 ? Math.round(rawTotal / 1000) : (Number(o.amount || o.price || 0) || 0);
             orderData = {
               orderId: o.orderId || "",
               orderTitle: o.orderTitle || "Pesanan Katalog",
@@ -478,19 +481,42 @@ class WhatsAppSession {
               note: o.message || rawMsg?.extendedTextMessage?.text || "",
               token: o.token || ""
             };
-          } else if (rawMsg?.productMessage || quotedProd) {
-            const p = (rawMsg?.productMessage?.product || quotedProd) || {};
-            const rawTotal = Number(p.priceAmount1000 || 0);
-            const amount = rawTotal > 0 ? Math.round(rawTotal / 1000) : 0;
+          } else if (rawProd || quotedProd) {
+            const p = rawProd || quotedProd;
+            let amount = 0;
+            if (p.priceAmount1000) {
+              const rawTotal = Number(p.priceAmount1000 || 0);
+              amount = rawTotal > 0 ? Math.round(rawTotal / 1000) : 0;
+            } else if (p.price) {
+              amount = Number(p.price) || 0;
+            }
             orderData = {
               orderId: p.productId || "",
-              orderTitle: p.title || "Produk Katalog",
+              orderTitle: p.title || p.productTitle || "Produk Katalog",
               itemCount: 1,
               amount: amount,
               currency: p.currencyCode || "IDR",
               note: rawMsg?.conversation || rawMsg?.extendedTextMessage?.text || p.description || "",
               token: ""
             };
+          } else if (contextInfo?.externalAdReply) {
+            const ad = contextInfo.externalAdReply;
+            if (ad.title || ad.body) {
+              const priceMatch = `${ad.body || ""} ${ad.title || ""}`.match(/rp\s*([0-9.,]+)/i);
+              let adAmount = 0;
+              if (priceMatch) {
+                adAmount = parseInt(priceMatch[1].replace(/\D/g, ""), 10) || 0;
+              }
+              orderData = {
+                orderId: "",
+                orderTitle: ad.title || "Produk Katalog",
+                itemCount: 1,
+                amount: adAmount,
+                currency: "IDR",
+                note: rawMsg?.conversation || rawMsg?.extendedTextMessage?.text || "",
+                token: ""
+              };
+            }
           }
 
           const isImageMsg = Boolean(rawMsg?.imageMessage);

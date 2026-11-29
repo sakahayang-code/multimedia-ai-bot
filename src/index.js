@@ -3368,11 +3368,21 @@ async function handleWhatsAppMessage(env, payload, origin) {
       };
     };
 
-    // 0. Penanganan Pesanan Katalog WhatsApp (Cart Order)
+    // 0. Penanganan Pesanan Katalog WhatsApp (Cart Order / Direct Product Message)
     if (payload.order) {
       const order = payload.order;
-      const orderAmount = Number(order.amount || 0);
-      const orderTitle = order.orderTitle || "Pesanan Katalog";
+      let orderAmount = Number(order.amount || 0);
+      let orderTitle = order.orderTitle || "Pesanan Katalog";
+
+      // Jika nominal 0 atau belum ada harga di WA, coba cari produk digital yang cocok di database
+      if (orderAmount <= 0 && env.DB) {
+        const matchedProd = await findMatchingDigitalProduct(env, orderTitle);
+        if (matchedProd && Number(matchedProd.price) > 0) {
+          orderAmount = Number(matchedProd.price);
+          orderTitle = matchedProd.product_name || orderTitle;
+        }
+      }
+
       const invoiceNumber = `INV-WA-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
       const waUserId = "wa:" + (fromPhone || incomingLid || effectivePhone);
 
