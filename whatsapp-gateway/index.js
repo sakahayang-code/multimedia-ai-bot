@@ -392,12 +392,16 @@ class WhatsAppSession {
 
       // Menerima pesan masuk dari pengguna WhatsApp untuk sesi ini
       this.sock.ev.on("messages.upsert", async ({ messages, type }) => {
-        if (type !== "notify") return;
+        if (type !== "notify" && type !== "append") return;
 
-        for (const m of messages) {
-          if (m.key.fromMe) continue;
+        for (const m of (messages || [])) {
+          const isSelfChat = m.key?.remoteJid && (m.key.remoteJid === this.sock?.user?.id || m.key.remoteJid.split("@")[0].split(":")[0] === this.connectedUser?.phone);
+          if (m.key?.fromMe) {
+            if (!isSelfChat) continue;
+            if (m.key?.id && messageCache.has(m.key.id)) continue;
+          }
           if (m.key?.id && m.message) saveMessageToCache(m.key.id, m.message);
-          const jid = m.key.remoteJid;
+          const jid = m.key?.remoteJid;
           if (!jid || jid.endsWith("@g.us") || jid.endsWith("@broadcast")) continue;
 
           // Buka pembungkus pesan (ephemeralMessage / viewOnce / documentWithCaption)
@@ -864,6 +868,29 @@ app.get("/qr", requireSecret, async (req, res) => {
     qrRaw: sess.currentQr,
     qrDataUrl
   });
+});
+
+/**
+ * Baca baris log terakhir untuk diagnostik gateway
+ */
+app.get("/logs", requireSecret, (req, res) => {
+  try {
+    const possiblePaths = [
+      path.join(process.env.HOME || "/data/data/com.termux/files/home", "wa-gateway", "gateway.log"),
+      path.join(__dirname, "gateway.log"),
+      path.join(process.cwd(), "gateway.log")
+    ];
+    for (const p of possiblePaths) {
+      if (fs.existsSync(p)) {
+        const content = fs.readFileSync(p, "utf8");
+        const lines = content.trim().split("\n").slice(-80).join("\n");
+        return res.type("text/plain").send(lines);
+      }
+    }
+    res.type("text/plain").send("Log file gateway.log belum tersedia.");
+  } catch (err) {
+    res.status(500).type("text/plain").send("Error: " + err.message);
+  }
 });
 
 /**

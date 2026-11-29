@@ -2855,21 +2855,40 @@ async function handleWhatsAppMessage(env, payload, origin) {
 
     let matchedKeyword = null;
 
-    // 1. Cek kecocokan kata kunci (utamakan persis / exact match terlebih dahulu)
-    const cleanLowerText = lowerText.replace(/[?!.,]+$/, "").trim();
+    // 1. Cek kecocokan kata kunci (utamakan persis / exact match dan awalan kata kunci)
+    const cleanLowerText = lowerText.replace(/[?!.,;:]+$/, "").trim();
     for (const item of keywords) {
-      const kw = (item.keyword || "").trim().toLowerCase();
-      if (!kw) continue;
-      if (cleanLowerText === kw || lowerText === kw) {
+      const rawKw = (item.keyword || "").trim().toLowerCase();
+      if (!rawKw) continue;
+      const cleanKw = rawKw.replace(/[?!.,;:]+$/, "").trim();
+
+      // Cocok persis (dengan atau tanpa tanda baca)
+      if (
+        cleanLowerText === cleanKw ||
+        lowerText === rawKw ||
+        cleanLowerText === rawKw ||
+        lowerText === cleanKw
+      ) {
         matchedKeyword = item;
         break;
+      }
+
+      // Cocok awalan kata kunci (misal "Tanya ai halo", "Tanya ai, halo", "Tanya ai: apa itu...")
+      if (cleanKw) {
+        const escapedClean = cleanKw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const kwPrefixRegex = new RegExp(`^${escapedClean}(?:[\\s,.:;!?-]|$)`, "i");
+        if (kwPrefixRegex.test(lowerText) || kwPrefixRegex.test(cleanLowerText)) {
+          matchedKeyword = item;
+          break;
+        }
       }
     }
     if (!matchedKeyword) {
       for (const item of keywords) {
-        const kw = (item.keyword || "").trim().toLowerCase();
-        if (!kw) continue;
-        if (lowerText.includes(kw)) {
+        const rawKw = (item.keyword || "").trim().toLowerCase();
+        if (!rawKw) continue;
+        const cleanKw = rawKw.replace(/[?!.,;:]+$/, "").trim();
+        if ((cleanKw && lowerText.includes(cleanKw)) || lowerText.includes(rawKw)) {
           matchedKeyword = item;
           break;
         }
@@ -2945,9 +2964,10 @@ async function handleWhatsAppMessage(env, payload, origin) {
     // 6. Jika memanggil AI Gemini:
     let promptText = text;
     if (matchedKeyword && (matchedKeyword.reply || "").trim().toUpperCase() === "[AI]") {
-      const kw = (matchedKeyword.keyword || "").trim().toLowerCase();
-      const escapedKw = kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const regex = new RegExp(`^${escapedKw}[\\s,.:;!?-]*`, "i");
+      const rawKw = (matchedKeyword.keyword || "").trim().toLowerCase();
+      const cleanKw = rawKw.replace(/[?!.,;:]+$/, "").trim();
+      const kwPattern = cleanKw ? `${cleanKw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}|${rawKw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}` : rawKw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const regex = new RegExp(`^(?:${kwPattern})[\\s,.:;!?-]*`, "i");
       const cleaned = text.replace(regex, "").replace(/^[,.:;!?-]+\s*/, "").trim();
       if (cleaned) {
         promptText = cleaned;
@@ -2956,10 +2976,11 @@ async function handleWhatsAppMessage(env, payload, origin) {
       }
     }
 
-    const userId = "wa:" + fromPhone;
+    const effectiveId = fromPhone || (incomingLid ? "lid_" + incomingLid : "guest");
+    const userId = "wa:" + effectiveId;
     const user = await ensureUser(env, {
       id: userId,
-      username: fromPhone,
+      username: fromPhone || incomingLid || effectiveId,
       first_name: pushName
     });
 
