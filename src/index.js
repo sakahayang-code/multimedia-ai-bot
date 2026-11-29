@@ -1340,6 +1340,27 @@ async function broadcastToAdmins(env, text, extra = {}) {
     }
   } catch {}
 
+  try {
+    const extraAdmins = await env.DB.prepare("SELECT value FROM settings WHERE key IN ('last_admin_chat_id', 'admin_chat_id')").all();
+    if (extraAdmins?.results) {
+      for (const row of extraAdmins.results) {
+        if (row.value && !adminIds.includes(String(row.value).trim())) {
+          adminIds.push(String(row.value).trim());
+        }
+      }
+    }
+  } catch {}
+
+  // Fallback: Jika belum ada admin yang tercatat di variabel/settings, kirim ke Telegram user terbaru
+  if (adminIds.length === 0) {
+    try {
+      const latestUser = await env.DB.prepare("SELECT id FROM users ORDER BY updated_at DESC LIMIT 1").first();
+      if (latestUser?.id) {
+        adminIds.push(String(latestUser.id).trim());
+      }
+    } catch {}
+  }
+
   for (const aId of adminIds) {
     try {
       await sendText(env, aId, text, extra);
@@ -1656,9 +1677,9 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "Multimedi
 
     await env.DB.prepare(`
       UPDATE transactions
-      SET status = 'SUCCESS', updated_at = datetime('now')
+      SET status = 'SUCCESS', doku_payment_id = COALESCE(?, doku_payment_id), updated_at = datetime('now')
       WHERE invoice_number = ?
-    `).bind(invoiceNumber).run();
+    `).bind(paymentMethod, invoiceNumber).run();
 
     const formattedAmount = `Rp ${Number(trans.amount).toLocaleString("id-ID")}`;
     const appName = env.APP_NAME || "Multimediatama Ai Bot";
@@ -3533,6 +3554,13 @@ async function handleWhatsAppMessage(env, payload, origin) {
 
           const existingRef = await env.DB.prepare("SELECT * FROM receipt_verifications WHERE reference_id = ?").bind(cleanRef).first();
           if (existingRef) {
+            await broadcastToAdmins(env,
+              `⛔ *PERINGATAN: BUKTI PEMBAYARAN DUPLIKAT TERDETEKSI!* ⚠️\n\n` +
+              `• *Pengirim:* *${pushName}* (\`+${fromPhone || effectivePhone}\`)\n` +
+              `• *No. Referensi:* \`${cleanRef}\`\n` +
+              `• *Nominal di Struk:* *Rp ${Number(analysis.amount || 0).toLocaleString("id-ID")}*\n\n` +
+              `Sistem otomatis menolak bukti transfer ini karena nomor referensi sudah pernah digunakan sebelumnya.`
+            );
             return (
               `⛔ *Bukti Pembayaran Sudah Pernah Digunakan!*\n\n` +
               `• *No. Referensi:* \`${cleanRef}\`\n` +
@@ -3567,6 +3595,14 @@ async function handleWhatsAppMessage(env, payload, origin) {
           // 5. Validasi Akun Penerima & Metode DANA (SANGAT KETAT)
           const codeMatch = isDanaRecipientMatch(analysis.recipient_name, analysis.recipient_number, danaConfig.name, danaConfig.number, analysis.payment_method);
           if (analysis.is_dana_destination === false || !analysis.recipient_match || !codeMatch) {
+            await broadcastToAdmins(env,
+              `❌ *PERINGATAN: BUKTI TRANSFER DITOLAK (REKENING BUKAN DANA)!* ⚠️\n\n` +
+              `• *Pengirim:* *${pushName}* (\`+${fromPhone || effectivePhone}\`)\n` +
+              `• *Tujuan di Struk:* ${analysis.recipient_name || "-"} (${analysis.recipient_number || analysis.payment_method || "-"})\n` +
+              `• *Nominal:* *Rp ${Number(analysis.amount || 0).toLocaleString("id-ID")}*\n` +
+              `• *No. Referensi:* \`${cleanRef}\`\n\n` +
+              `Sistem otomatis menolak karena transfer bukan ke akun DANA resmi bot (${danaConfig.number}).`
+            );
             return (
               `❌ *Rekening Tujuan Tidak Sesuai*\n\n` +
               `• *Tujuan di Struk:* ${analysis.recipient_name || "-"} (${analysis.recipient_number || analysis.payment_method || "-"})\n` +
@@ -3599,6 +3635,16 @@ async function handleWhatsAppMessage(env, payload, origin) {
                 else if (pObj.package) pendingName = pObj.package;
                 else if (pObj.description) pendingName = pObj.description;
               } catch {}
+
+              await broadcastToAdmins(env,
+                `❌ *PERINGATAN: BUKTI TRANSFER BEDA NOMINAL DITOLAK!* ⚠️\n\n` +
+                `• *Pengirim:* *${pushName}* (\`+${fromPhone || effectivePhone}\`)\n` +
+                `• *No. Invoice:* \`${refPending.invoice_number}\`\n` +
+                `• *Pesanan:* ${pendingName}\n` +
+                `• *Tagihan Asli:* *Rp ${expectedAmt.toLocaleString("id-ID")}*\n` +
+                `• *Nominal di Struk:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n` +
+                `• *No. Referensi:* \`${cleanRef}\``
+              );
 
               return (
                 `❌ *Nominal Bukti Transfer Tidak Sesuai Tagihan*\n\n` +
@@ -3886,7 +3932,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
       `).bind(
         crypto.randomUUID(),
         invoiceNumber,
-        fromPhone || effectivePhone,
+        waUserId,
         pushName,
         fromPhone || effectivePhone,
         amount,
@@ -3895,6 +3941,16 @@ async function handleWhatsAppMessage(env, payload, origin) {
       ).run();
 
       const danaConfig = await getDanaConfig(env);
+
+      await broadcastToAdmins(env,
+        `💎 *PESANAN TOP UP KUOTA AI BARU (WHATSAPP)!* 🛒\n\n` +
+        `• *No. Invoice:* \`${invoiceNumber}\`\n` +
+        `• *Pelanggan:* *${pushName}* (\`+${fromPhone || effectivePhone}\`)\n` +
+        `• *Paket:* ${label}\n` +
+        `• *Total Tagihan:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
+        `• *Status:* ⏳ Menunggu Pembayaran Transfer DANA\n\n` +
+        `Pelanggan telah menerima rincian invoice dan instruksi transfer DANA a.n. ${danaConfig.name} (\`${danaConfig.number}\`).`
+      );
 
       let pkgListMsg = "";
       if (packages.length > 1) {
@@ -7942,6 +7998,16 @@ async function handleCallbackQuery(env, query) {
 
     const danaConfig = await getDanaConfig(env);
 
+    await broadcastToAdmins(env,
+      `💎 *PESANAN TOP UP KUOTA AI BARU (TELEGRAM)!* 🛒\n\n` +
+      `• *No. Invoice:* \`${invoiceNumber}\`\n` +
+      `• *Pelanggan:* *${userFirstName}* (\`${userId}\`)\n` +
+      `• *Paket:* ${label}\n` +
+      `• *Total Tagihan:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
+      `• *Status:* ⏳ Menunggu Pembayaran Transfer DANA\n\n` +
+      `Pengguna telah menerima rincian invoice dan instruksi transfer DANA a.n. ${danaConfig.name} (\`${danaConfig.number}\`).`
+    );
+
     await sendText(env, chatId,
       `💎 *Invoice Pembelian Kuota AI Gemini* 💎\n\n` +
       `• *Paket:* ${label}\n` +
@@ -9112,6 +9178,39 @@ async function handleMessage(env, message) {
       `🧾 *Cara Menggunakan Perintah /tagih*\n\n` +
       `Format:\n\`/tagih <Nomor HP / Target> <Nominal> <Keterangan>\`\n\n` +
       `Contoh:\n\`/tagih 08123456789 75000 Pembayaran Kaos Ukuran L\``
+    );
+    return;
+  }
+
+  // Perintah Lihat Seluruh Transaksi Database (/transaksi atau /listtransaksi)
+  if (text.startsWith("/transaksi") || text.startsWith("/listtransaksi") || lowerText === "transaksi" || lowerText === "daftar transaksi") {
+    if (!admin) {
+      await sendText(env, chatId, "Perintah ini khusus administrator.");
+      return;
+    }
+    let transList = [];
+    try {
+      const rows = await env.DB.prepare("SELECT * FROM transactions ORDER BY created_at DESC LIMIT 10").all();
+      transList = rows?.results || [];
+    } catch (e) {
+      console.error("Gagal load transactions:", e);
+    }
+
+    if (transList.length === 0) {
+      await sendText(env, chatId, "📋 Belum ada riwayat transaksi yang tercatat di database.");
+      return;
+    }
+
+    const itemsText = transList.map((t, idx) => {
+      const date = t.created_at ? t.created_at.slice(0, 16) : "-";
+      const icon = t.status === "SUCCESS" ? "🟢 LUNAS" : (t.status === "FAILED" || t.status === "CANCELLED" ? "🔴 " + t.status : "🟡 PENDING");
+      const client = t.customer_name ? `${t.customer_name} (${t.customer_phone || t.user_id})` : (t.customer_phone || t.user_id);
+      return `${idx + 1}. *[${icon}]* \`${t.invoice_number}\`\n   • Nominal: *Rp ${Number(t.amount).toLocaleString("id-ID")}*\n   • Tipe: \`${t.transaction_type}\` (${t.platform})\n   • Pelanggan: *${client}*\n   • Waktu: ${date}`;
+    }).join("\n\n");
+
+    await sendText(env, chatId,
+      `📊 *10 TRANSAKSI TERAKHIR DI DATABASE:*\n\n${itemsText}\n\n_Seluruh pembelian dan pembayaran tercatat otomatis di database D1 Cloudflare._`,
+      { parse_mode: "Markdown" }
     );
     return;
   }
