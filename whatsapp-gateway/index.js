@@ -66,6 +66,15 @@ const msgRetryCounterCache = {
   }
 };
 
+// In-memory buffer untuk melacak 30 event pesan terakhir (untuk diagnostik /diag)
+const recentUpsertEvents = [];
+function recordUpsert(info) {
+  try {
+    recentUpsertEvents.push({ time: new Date().toISOString(), ...info });
+    if (recentUpsertEvents.length > 30) recentUpsertEvents.shift();
+  } catch {}
+}
+
 /**
  * Notifikasi event ke Cloudflare Worker Webhook
  */
@@ -391,18 +400,44 @@ class WhatsAppSession {
       });
 
       // Menerima pesan masuk dari pengguna WhatsApp untuk sesi ini
-      this.sock.ev.on("messages.upsert", async ({ messages, type }) => {
-        if (type !== "notify" && type !== "append") return;
+      this.sock.ev.on("messages.upsert", async (upsertEvent) => {
+        const evType = upsertEvent?.type;
+        const msgList = upsertEvent?.messages || [];
+        recordUpsert({
+          session: this.id,
+          step: "event_received",
+          type: evType,
+          count: msgList.length,
+          messages: msgList.map(m => ({
+            id: m.key?.id,
+            fromMe: m.key?.fromMe,
+            remoteJid: m.key?.remoteJid,
+            hasMessage: Boolean(m.message),
+            msgTypes: m.message ? Object.keys(m.message) : [],
+            stubType: m.messageStubType
+          }))
+        });
 
-        for (const m of (messages || [])) {
+        if (evType !== "notify" && evType !== "append") return;
+
+        for (const m of msgList) {
           const isSelfChat = m.key?.remoteJid && (m.key.remoteJid === this.sock?.user?.id || m.key.remoteJid.split("@")[0].split(":")[0] === this.connectedUser?.phone);
           if (m.key?.fromMe) {
-            if (!isSelfChat) continue;
-            if (m.key?.id && messageCache.has(m.key.id)) continue;
+            if (!isSelfChat) {
+              recordUpsert({ session: this.id, step: "skipped_from_me", id: m.key?.id, jid: m.key?.remoteJid });
+              continue;
+            }
+            if (m.key?.id && messageCache.has(m.key.id)) {
+              recordUpsert({ session: this.id, step: "skipped_cached_outbound", id: m.key?.id });
+              continue;
+            }
           }
           if (m.key?.id && m.message) saveMessageToCache(m.key.id, m.message);
           const jid = m.key?.remoteJid;
-          if (!jid || jid.endsWith("@g.us") || jid.endsWith("@broadcast")) continue;
+          if (!jid || jid.endsWith("@g.us") || jid.endsWith("@broadcast")) {
+            recordUpsert({ session: this.id, step: "skipped_group_or_broadcast", jid });
+            continue;
+          }
 
           // Buka pembungkus pesan (ephemeralMessage / viewOnce / documentWithCaption)
           let rawMsg = m.message;
@@ -510,6 +545,7 @@ class WhatsAppSession {
           } catch {}
 
           // Teruskan ke Cloudflare Worker AI Bot
+          recordUpsert({ session: this.id, step: "calling_worker", from: phone, realPhone, lid: senderLid, jid: targetJid, text: messageText });
           const workerRes = await notifyWorker({
             event: "message",
             session: this.id,
@@ -525,6 +561,7 @@ class WhatsAppSession {
             order: orderData || undefined,
             timestamp: m.messageTimestamp
           });
+          recordUpsert({ session: this.id, step: "worker_response", hasReply: Boolean(workerRes?.reply), replyLen: workerRes?.reply?.length, hasFile: Boolean(workerRes?.file) });
 
           // Hentikan indikator mengetik
           try {
@@ -564,14 +601,17 @@ class WhatsAppSession {
                 });
                 if (sentFile?.key?.id && sentFile.message) saveMessageToCache(sentFile.key.id, sentFile.message);
                 try { await saveCreds(); } catch {}
+                recordUpsert({ session: this.id, step: "sent_file_to_wa", to: targetJid, file: name });
                 logger.info({ session: this.id, to: targetJid, file: name, bytes: fileBuffer.length }, `🎉 [${this.name}] Berkas fisik dokumen berhasil dikirim ke WhatsApp!`);
               } else if (workerRes.reply) {
                 const sentMsg = await this.sock.sendMessage(targetJid, { text: workerRes.reply });
                 if (sentMsg?.key?.id && sentMsg.message) saveMessageToCache(sentMsg.key.id, sentMsg.message);
                 try { await saveCreds(); } catch {}
+                recordUpsert({ session: this.id, step: "sent_to_wa", to: targetJid, msgId: sentMsg?.key?.id });
               }
             } catch (fileErr) {
               logger.error({ session: this.id, err: fileErr.message, to: targetJid }, `[${this.name}] Gagal mengirim berkas fisik ke WhatsApp`);
+              recordUpsert({ session: this.id, step: "file_send_error", to: targetJid, err: fileErr.message });
               if (workerRes.reply) {
                 try {
                   const sentFallback = await this.sock.sendMessage(targetJid, { text: workerRes.reply });
@@ -585,11 +625,14 @@ class WhatsAppSession {
               const sentMsg = await this.sock.sendMessage(targetJid, { text: workerRes.reply });
               if (sentMsg?.key?.id && sentMsg.message) saveMessageToCache(sentMsg.key.id, sentMsg.message);
               try { await saveCreds(); } catch {}
+              recordUpsert({ session: this.id, step: "sent_to_wa", to: targetJid, msgId: sentMsg?.key?.id });
               logger.info({ session: this.id, to: targetJid }, `[${this.name}] Jawaban AI berhasil dikirim ke WhatsApp`);
             } catch (sendErr) {
+              recordUpsert({ session: this.id, step: "send_error", to: targetJid, err: sendErr.message });
               logger.error({ session: this.id, sendErr: sendErr.message, to: targetJid }, `[${this.name}] Gagal mengirim balasan ke WhatsApp`);
             }
           } else {
+            recordUpsert({ session: this.id, step: "no_reply_from_worker" });
             logger.warn({ session: this.id, workerRes }, `[${this.name}] Worker tidak mengembalikan reply untuk pesan WhatsApp`);
           }
         }
@@ -891,6 +934,25 @@ app.get("/logs", requireSecret, (req, res) => {
   } catch (err) {
     res.status(500).type("text/plain").send("Error: " + err.message);
   }
+});
+
+/**
+ * Diagnostik lengkap event WhatsApp & riwayat upsert
+ */
+app.get("/diag", requireSecret, (req, res) => {
+  res.json({
+    ok: true,
+    pid: process.pid,
+    uptime: Math.round(process.uptime()),
+    sessions: Array.from(sessions.values()).map(s => ({
+      id: s.id,
+      name: s.name,
+      connected: s.isConnected,
+      user: s.connectedUser,
+      status: s.connectionStatus
+    })),
+    recentEvents: recentUpsertEvents.slice(-25)
+  });
 });
 
 /**
