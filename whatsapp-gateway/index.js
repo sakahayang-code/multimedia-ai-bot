@@ -24,7 +24,8 @@ const {
   DisconnectReason,
   fetchLatestBaileysVersion,
   Browsers,
-  makeCacheableSignalKeyStore
+  makeCacheableSignalKeyStore,
+  downloadMediaMessage
 } = require("@whiskeysockets/baileys");
 
 const PORT = process.env.PORT || 7860;
@@ -475,6 +476,21 @@ class WhatsAppSession {
             };
           }
 
+          let imagePayload = null;
+          if (rawMsg?.imageMessage && typeof downloadMediaMessage === "function") {
+            try {
+              const buffer = await downloadMediaMessage(m, "buffer", {}, { logger });
+              if (buffer && buffer.length > 0) {
+                imagePayload = {
+                  base64: buffer.toString("base64"),
+                  mimeType: rawMsg.imageMessage.mimetype || "image/jpeg"
+                };
+              }
+            } catch (err) {
+              logger.warn({ session: this.id, err: err.message }, "Gagal mendownload media gambar WhatsApp");
+            }
+          }
+
           const messageText =
             rawMsg?.conversation ||
             rawMsg?.extendedTextMessage?.text ||
@@ -485,7 +501,7 @@ class WhatsAppSession {
             (orderData ? `[PESANAN_KATALOG] ${orderData.orderTitle} (${orderData.itemCount} item)`.trim() : "") ||
             "";
 
-          if (!messageText.trim() && !orderData) continue;
+          if (!messageText.trim() && !orderData && !imagePayload) continue;
 
           // Resolusi nomor telepon asli vs LID
           let realPhone = "";
@@ -522,7 +538,7 @@ class WhatsAppSession {
 
           const phone = realPhone || senderLid || jid.split("@")[0].split(":")[0];
           const pushName = m.pushName || "Pengguna WhatsApp";
-          logger.info({ session: this.id, from: phone, realPhone, lid: senderLid, jid, text: messageText, isOrder: !!orderData }, `[${this.name}] Pesan WhatsApp masuk`);
+          logger.info({ session: this.id, from: phone, realPhone, lid: senderLid, jid, text: messageText, isOrder: !!orderData, hasImage: !!imagePayload }, `[${this.name}] Pesan WhatsApp masuk`);
 
           // Catat pemetaan phone <-> LID untuk pengiriman pesan keluar berikutnya
           if (realPhone && senderLid) {
@@ -545,7 +561,7 @@ class WhatsAppSession {
           } catch {}
 
           // Teruskan ke Cloudflare Worker AI Bot
-          recordUpsert({ session: this.id, step: "calling_worker", from: phone, realPhone, lid: senderLid, jid: targetJid, text: messageText });
+          recordUpsert({ session: this.id, step: "calling_worker", from: phone, realPhone, lid: senderLid, jid: targetJid, text: messageText, hasImage: !!imagePayload });
           const workerRes = await notifyWorker({
             event: "message",
             session: this.id,
@@ -558,6 +574,7 @@ class WhatsAppSession {
             targetJid,
             name: pushName,
             text: messageText,
+            image: imagePayload || undefined,
             order: orderData || undefined,
             timestamp: m.messageTimestamp
           });

@@ -1975,6 +1975,16 @@ function isDanaRecipientMatch(extractedName, extractedNumber, targetName, target
   return false;
 }
 
+function base64ToUint8Array(base64) {
+  const binaryString = atob(base64);
+  const len = binaryString.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  return bytes;
+}
+
 async function verifyPaymentReceiptWithAI(env, fileBytes, mimeType, danaConfig) {
   const systemPrompt =
     `Anda adalah sistem verifikasi bukti transfer e-wallet (DANA / QRIS / Transfer Bank) otomatis untuk bot kuota pesan AI.\n\n` +
@@ -3175,7 +3185,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
     const text = (payload.text || "").trim();
     const pushName = payload.name || "Pengguna WhatsApp";
     if (!fromPhone && !incomingLid) return null;
-    if (!text) return null;
+    if (!text && !payload.image) return null;
 
     const replyMode = await getWaReplyMode(env);
     const keywords = await getWaKeywords(env);
@@ -3311,6 +3321,140 @@ async function handleWhatsAppMessage(env, payload, origin) {
       }
     }
 
+    // 0.1 Penanganan Verifikasi Bukti Transfer DANA via WhatsApp
+    if (payload.image && payload.image.base64) {
+      try {
+        const danaConfig = await getDanaConfig(env);
+        const fileBytes = base64ToUint8Array(payload.image.base64);
+        const mimeType = payload.image.mimeType || "image/jpeg";
+        const analysis = await verifyPaymentReceiptWithAI(env, fileBytes, mimeType, danaConfig);
+
+        const captionText = (payload.text || "").toLowerCase();
+        const hasReceiptKeywords = /bukti|transfer|dana|struk|bayar|lunas|topup|kuota/i.test(captionText);
+
+        if (analysis && analysis.is_payment_receipt) {
+          await ensureReceiptVerificationsTable(env);
+
+          const codeMatch = isDanaRecipientMatch(analysis.recipient_name, analysis.recipient_number, danaConfig.name, danaConfig.number);
+          const isRecipientOk = analysis.recipient_match || codeMatch;
+
+          const cleanRef = (analysis.reference_id || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+          if (cleanRef && cleanRef.length >= 6) {
+            const existingRef = await env.DB.prepare("SELECT * FROM receipt_verifications WHERE reference_id = ?").bind(cleanRef).first();
+            if (existingRef) {
+              return (
+                `⛔ *Bukti Pembayaran Sudah Pernah Digunakan!*\n\n` +
+                `• *No. Referensi:* \`${cleanRef}\`\n` +
+                `• *Nominal:* *Rp ${Number(analysis.amount || 0).toLocaleString("id-ID")}*\n\n` +
+                `Sistem mencatat bahwa bukti pembayaran ini sudah pernah diverifikasi sebelumnya. Setiap struk pembayaran hanya dapat digunakan satu kali.\n\n` +
+                `Jika Anda merasa ini kekeliruan, silakan hubungi admin.`
+              );
+            }
+          }
+
+          const isStatusOk = analysis.status === "SUCCESS" || (analysis.is_valid && analysis.status !== "FAILED");
+          if (!isStatusOk) {
+            const statusIndo = analysis.status === "PENDING" ? "Tertunda / Masih Diproses" : (analysis.status === "FAILED" ? "Gagal / Dibatalkan" : "Tidak Valid");
+            return (
+              `⚠️ *Status Transaksi Belum Berhasil*\n\n` +
+              `• *Status Terdeteksi:* *${statusIndo}*\n` +
+              `• *Keterangan:* ${analysis.rejection_reason || "Transaksi belum berstatus 'Berhasil' di aplikasi DANA."}\n\n` +
+              `Pastikan transaksi transfer Anda telah selesai dan berstatus *Berhasil* di aplikasi DANA sebelum mengirimkan bukti bayar.`
+            );
+          }
+
+          if (!isRecipientOk) {
+            return (
+              `❌ *Rekening Tujuan Tidak Sesuai*\n\n` +
+              `• *Tujuan di Struk:* ${analysis.recipient_name || "-"} (${analysis.recipient_number || "-"})\n` +
+              `• *Rekening Resmi Bot:* *${danaConfig.name}* (\`${danaConfig.number}\`)\n\n` +
+              `Pembayaran harus ditujukan ke akun DANA resmi bot di atas. Silakan periksa kembali transaksi Anda.`
+            );
+          }
+
+          const amountTransferred = Number(analysis.amount) || 0;
+          if (amountTransferred < 1000) {
+            return (
+              `⚠️ *Nominal Transfer Tidak Terbaca*\n\n` +
+              `AI tidak dapat membaca jumlah nominal transfer pada gambar yang Anda kirimkan.\n` +
+              `Mohon kirimkan screenshot bukti transfer yang lebih jelas dan tidak terpotong.`
+            );
+          }
+
+          const waUserId = "wa:" + (fromPhone || incomingLid || effectivePhone);
+          const packages = await getQuotaPackages(env);
+          let matchedPkg = packages.find(p => Math.abs(Number(p.price) - amountTransferred) <= 1000);
+          if (!matchedPkg) {
+            matchedPkg = [...packages].sort((a, b) => Math.abs(Number(a.price) - amountTransferred) - Math.abs(Number(b.price) - amountTransferred))[0];
+          }
+
+          let quotaToAdd = 50;
+          let packageLabel = "50 Kuota Pesan AI";
+          if (matchedPkg) {
+            quotaToAdd = matchedPkg.quota;
+            packageLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan)`;
+          } else {
+            quotaToAdd = Math.max(50, Math.floor(amountTransferred / 200));
+            packageLabel = `${quotaToAdd} Kuota Pesan AI`;
+          }
+
+          const targetInvoice = `INV-DANA-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+
+          await env.DB.prepare(`
+            INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json)
+            VALUES (?, ?, ?, 'whatsapp', ?, ?, ?, 'PENDING', 'QUOTA', ?)
+          `).bind(
+            crypto.randomUUID(),
+            targetInvoice,
+            waUserId,
+            pushName,
+            fromPhone || effectivePhone,
+            amountTransferred,
+            JSON.stringify({ package: packageLabel, amount: amountTransferred, quota: quotaToAdd, method: "DANA" })
+          ).run();
+
+          await fulfillTransaction(env, targetInvoice, `DANA Transfer AI (${cleanRef || "Valid"})`);
+
+          const recordRef = cleanRef || `REF-${Date.now()}-${fromPhone || "wa"}`;
+          await env.DB.prepare(`
+            INSERT INTO receipt_verifications (id, reference_id, invoice_number, user_id, platform, amount, raw_ai_response)
+            VALUES (?, ?, ?, ?, 'whatsapp', ?, ?)
+            ON CONFLICT(reference_id) DO NOTHING
+          `).bind(
+            crypto.randomUUID(),
+            recordRef,
+            targetInvoice,
+            waUserId,
+            amountTransferred,
+            JSON.stringify(analysis)
+          ).run().catch(() => {});
+
+          const effective = await getEffectiveUserLimit(env, waUserId);
+
+          return (
+            `🎉 *BUKTI TRANSFER DANA TERVERIFIKASI OTOMATIS!* 💎\n\n` +
+            `AI Gemini telah memverifikasi bukti pembayaran Anda dengan sukses:\n\n` +
+            `• *No. Invoice:* \`${targetInvoice}\`\n` +
+            `• *No. Referensi / Trx:* \`${recordRef}\`\n` +
+            `• *Penerima:* *${danaConfig.name}* (\`${danaConfig.number}\`)\n` +
+            `• *Nominal Transfer:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n` +
+            `• *Paket:* ${packageLabel}\n` +
+            `• *Bonus Kuota:* *+${quotaToAdd} Pesan AI*\n` +
+            `• *Total Kuota Tersedia:* *${effective.limit} Pesan*\n` +
+            `• *Status:* ✅ *LUNAS & AKTIF*\n\n` +
+            `🚀 Kuota pesan AI Anda telah ditambahkan tanpa batas kadaluarsa dan siap digunakan di WhatsApp ini. Terima kasih! 🙏`
+          );
+        } else if (hasReceiptKeywords || !text) {
+          return (
+            `⚠️ *Gambar tidak terdeteksi sebagai bukti transfer pembayaran DANA.*\n\n` +
+            `Mohon kirimkan tangkapan layar (screenshot) struk bukti pembayaran DANA Anda yang jelas dan tidak terpotong.`
+          );
+        }
+      } catch (receiptErr) {
+        console.error("Gagal verifikasi struk di WhatsApp:", receiptErr);
+      }
+    }
+
     const lowerText = text.toLowerCase();
     const cleanLowerText = lowerText.replace(/[?!.,;:]+$/, "").trim();
 
@@ -3440,15 +3584,12 @@ async function handleWhatsAppMessage(env, payload, origin) {
         `• *Harga:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
         `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
         `━━━━━━━━━━━━━━━━━━\n` +
-        `📱 *METODE 1: TRANSFER DANA (VERIFIKASI AI INSTAN)*\n` +
+        `📱 *TRANSFER DANA (VERIFIKASI AI INSTAN)*\n` +
         `Kirim langsung ke akun DANA:\n` +
         `• *Nomor DANA:* \`${danaConfig.number}\`\n` +
         `• *Atas Nama:* *${danaConfig.name}*\n` +
-        `• *Nominal:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
-        `📸 Kirimkan bukti transfer ke Telegram bot (@MultimediaAiBot) atau admin untuk verifikasi otomatis!\n\n` +
-        `━━━━━━━━━━━━━━━━━━\n` +
-        `💳 *METODE 2: QRIS / VIRTUAL ACCOUNT (MULTIMEDIATAMA):*\n` +
-        `👉 ${dokuResult.paymentUrl}\n\n` +
+        `• *Nominal:* *Rp ${amount.toLocaleString("id-ID")}*\n\n` +
+        `📸 Kirim bukti transfer ke chat ini untuk verifikasi\n\n` +
         pkgListMsg +
         `_Kuota akan langsung ditambahkan otomatis begitu pembayaran berhasil._`
       );
@@ -4064,7 +4205,19 @@ async function getUserExtraQuota(env, userId) {
   try {
     const row = await env.DB.prepare("SELECT value FROM settings WHERE key=?")
       .bind(`user_extra_quota_${userId}`).first();
-    return Math.max(0, parseInt(row?.value || "0", 10) || 0);
+    if (row && row.value) return Math.max(0, parseInt(row.value, 10) || 0);
+
+    const idStr = String(userId || "");
+    if (idStr.startsWith("wa:")) {
+      const bareId = idStr.slice(3);
+      const r2 = await env.DB.prepare("SELECT value FROM settings WHERE key=?")
+        .bind(`user_extra_quota_${bareId}`).first();
+      return Math.max(0, parseInt(r2?.value || "0", 10) || 0);
+    } else {
+      const r2 = await env.DB.prepare("SELECT value FROM settings WHERE key=?")
+        .bind(`user_extra_quota_wa:${idStr}`).first();
+      return Math.max(0, parseInt(r2?.value || "0", 10) || 0);
+    }
   } catch {
     return 0;
   }
@@ -7472,23 +7625,19 @@ async function handleCallbackQuery(env, query) {
       `• *Total Tagihan:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
       `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
       `━━━━━━━━━━━━━━━━━━\n` +
-      `📱 *METODE 1: TRANSFER DANA (VERIFIKASI AI INSTAN)*\n` +
+      `📱 *TRANSFER DANA (VERIFIKASI AI INSTAN)*\n` +
       `Kirim langsung ke rekening DANA pemilik bot:\n` +
       `• *Nomor DANA:* \`${danaConfig.number}\`\n` +
       `• *Atas Nama:* *${danaConfig.name}*\n` +
       `• *Nominal:* *Rp ${amount.toLocaleString("id-ID")}*\n\n` +
       `📸 *Langkah Konfirmasi:*\n` +
       `1. Transfer sebesar *Rp ${amount.toLocaleString("id-ID")}* ke DANA di atas.\n` +
-      `2. Kirimkan foto / screenshot struk bukti transfer ke chat bot ini (atau klik tombol *📸 Kirim Bukti Transfer DANA* di bawah).\n` +
-      `3. AI Vision kami akan langsung memverifikasi struk dan kuota pesan Anda otomatis aktif detik itu juga!\n\n` +
-      `━━━━━━━━━━━━━━━━━━\n` +
-      `💳 *METODE 2: QRIS SEMUA BANK / VIRTUAL ACCOUNT*\n` +
-      `Bagi yang ingin membayar via BCA, Mandiri, BRI, BNI, OVO, ShopeePay, silakan klik tombol *💳 Bayar via QRIS / VA* di bawah.`,
+      `2. Kirim bukti transfer ke chat ini untuk verifikasi (atau klik tombol *📸 Kirim Bukti Transfer DANA* di bawah).\n` +
+      `3. AI Vision kami akan langsung memverifikasi struk dan kuota pesan Anda otomatis aktif detik itu juga!`,
       {
         reply_markup: {
           inline_keyboard: [
             [{ text: "📸 Kirim Bukti Transfer DANA", callback_data: `info_upload_receipt_${invoiceNumber}` }],
-            [{ text: `💳 Bayar via QRIS / VA (Rp ${amount.toLocaleString("id-ID")})`, url: dokuResult.paymentUrl }],
             [{ text: "🔙 Pilihan Paket Lain", callback_data: "user_buy_quota" }]
           ]
         }
