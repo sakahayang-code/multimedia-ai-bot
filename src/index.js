@@ -26,9 +26,7 @@ import {
   hasCustomGeminiKey,
   validateGeminiKey,
   maskKey,
-  ROLE_CONFIG,
-  generateImageWithImagen3,
-  parseImagePromptAndOptions
+  ROLE_CONFIG
 } from "./lib/gemini.js";
 import {
   initManagedBotsTable,
@@ -4094,42 +4092,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
       return customReply;
     }
 
-    // 6. Cek apakah pesan adalah perintah membuat gambar AI (Google Imagen 3) via WhatsApp
-    if (/^\/(gambar|buatgambar|image)\b/i.test(text) || text.toLowerCase().startsWith("buat gambar ")) {
-      const rawPrompt = text.replace(/^\/(gambar|buatgambar|image)\s*/i, "").replace(/^buat gambar\s*/i, "").trim();
-      if (!rawPrompt) {
-        return `🎨 *Cara Membuat Gambar AI (Google Imagen 3)*\n\nKetik:\n\`/gambar <deskripsi gambar>\`\n\nContoh:\n\`/gambar Kucing lucu astronot 3D Pixar\`\n\n*Pilihan Rasio:* \`--1:1\` (persegi), \`--16:9\` (lanskap), \`--9:16\` (vertikal).`;
-      }
-      const effectiveId = fromPhone || (incomingLid ? "lid_" + incomingLid : "guest");
-      const userId = "wa:" + effectiveId;
-      await ensureUser(env, { id: userId, username: fromPhone || incomingLid || effectiveId, first_name: pushName });
-      const isSenderAdmin = await isWaAdmin(env, fromPhone, incomingLid);
-      const isUserAllowed = await allowed(env, userId, isSenderAdmin, "Asia/Jakarta");
-      if (!isUserAllowed) {
-        const effective = await getEffectiveUserLimit(env, userId);
-        return `Maaf ${pushName}, batas kuota pesan harian Anda (${effective.limit} pesan/hari) telah tercapai.`;
-      }
-
-      const { prompt, aspectRatio } = parseImagePromptAndOptions(rawPrompt);
-      await sendWaText(env, fromPhone, `🎨 *Sedang membuat gambar dengan Google Imagen 3...*\n"${prompt}"\n_Mohon tunggu sebentar..._`);
-
-      const imgRes = await generateImageWithImagen3(env, { prompt, aspectRatio, optimizePrompt: true });
-      if (!imgRes.ok) {
-        return imgRes.error;
-      }
-
-      await sendWaFile(env, fromPhone, {
-        base64: imgRes.base64,
-        fileName: "imagen3.jpg",
-        mimeType: imgRes.mimeType || "image/jpeg",
-        caption: `🎨 *Gambar Berhasil Dibuat!*\n\n• *Prompt:* _${imgRes.originalPrompt}_\n• *Engine:* Google Imagen 3\n\n_Dihasilkan oleh Multimediatama Ai Bot_`
-      });
-
-      await incrementUsage(env, userId, "Asia/Jakarta");
-      return null;
-    }
-
-    // 7. Jika memanggil AI Gemini:
+    // 6. Jika memanggil AI Gemini:
     let promptText = text;
     if (matchedKeyword && (matchedKeyword.reply || "").trim().toUpperCase() === "[AI]") {
       const rawKw = (matchedKeyword.keyword || "").trim().toLowerCase();
@@ -9923,98 +9886,6 @@ async function handleMessage(env, message) {
     }
   }
 
-  // Perintah Pembuat Gambar AI (Google Imagen 3)
-  if (
-    text.startsWith("/gambar") ||
-    text.startsWith("/buatgambar") ||
-    text.startsWith("/image") ||
-    text.startsWith("/draw") ||
-    lowerText === "buat gambar" ||
-    lowerText === "gambar"
-  ) {
-    const rawInput = text.replace(/^\/(gambar|buatgambar|image|draw)\s*/i, "").trim();
-    if (!rawInput) {
-      await sendText(env, chatId,
-        "🎨 *Pembuat Gambar AI (Google Imagen 3)* 🖼️\n\n" +
-        "Bot ini dilengkapi model generasi gambar tercanggih dari Google (**Imagen 3**). Cukup ketik deskripsi gambar yang ingin Anda buat!\n\n" +
-        "💡 *Format Perintah:*\n" +
-        "`/gambar <deskripsi gambar>`\n\n" +
-        "📐 *Pilihan Rasio Aspek (Opsional):*\n" +
-        "• `--1:1` : Persegi (Default - Feed/Avatar)\n" +
-        "• `--16:9` : Lanskap Lebar (Wallpaper / YouTube)\n" +
-        "• `--9:16` : Vertikal Penuh (Story / TikTok / Reels)\n" +
-        "• `--4:3` : Lanskap Standar\n" +
-        "• `--3:4` : Potret Standar\n\n" +
-        "✨ *Contoh Penggunaan:*\n" +
-        "• `/gambar Kucing oranye memakai kacamata hitam di pantai tropis 3D Pixar`\n" +
-        "• `/gambar Kota masa depan dengan mobil terbang saat senja --16:9`\n" +
-        "• `/gambar Logo kedai kopi modern minimalis warna emas dan hitam --1:1`",
-        { parse_mode: "Markdown" }
-      );
-      return;
-    }
-
-    const isAllowed = await allowed(env, userId, admin, timezone);
-    if (!isAllowed) {
-      const effective = await getEffectiveUserLimit(env, userId);
-      const limitDesc = effective.limit === "unlimited" ? "Unlimited" : `${effective.limit} pesan/hari`;
-      await sendText(env, chatId,
-        `⚠️ *Batas Kuota Tercapai*\n\n` +
-        `Batas kuota harian akun Anda (${limitDesc}) telah habis. Kuota akan direset otomatis besok pagi atau Anda dapat membeli kuota tambahan di /topup.`
-      );
-      return;
-    }
-
-    const { prompt, aspectRatio } = parseImagePromptAndOptions(rawInput);
-    if (!prompt) {
-      await sendText(env, chatId, "❌ Harap sertakan deskripsi gambar yang ingin dibuat. Contoh: `/gambar pemandangan gunung saat matahari terbit`");
-      return;
-    }
-
-    await sendText(env, chatId,
-      `🎨 *Sedang Memproses Gambar dengan Google Imagen 3...*\n\n` +
-      `• *Prompt:* _${prompt}_\n` +
-      `• *Rasio:* \`${aspectRatio}\`\n\n` +
-      `_AI Gemini sedang menerjemahkan & mengoptimalkan prompt visual, lalu merender gambar... Mohon tunggu beberapa detik._`
-    );
-
-    const result = await generateImageWithImagen3(env, {
-      prompt,
-      aspectRatio,
-      optimizePrompt: true
-    });
-
-    if (!result.ok) {
-      await sendText(env, chatId, result.error, { parse_mode: "Markdown" });
-      return;
-    }
-
-    try {
-      const bytes = base64ToUint8Array(result.base64);
-      const blob = new Blob([bytes], { type: result.mimeType || "image/jpeg" });
-      const caption =
-        `🎨 *Gambar Berhasil Dibuat!*\n\n` +
-        `• *Prompt:* _${result.originalPrompt}_\n` +
-        (result.optimizedPrompt && result.optimizedPrompt !== result.originalPrompt
-          ? `• *Prompt AI Visual:* _${result.optimizedPrompt}_\n`
-          : "") +
-        `• *Rasio Aspek:* \`${result.aspectRatio}\`\n` +
-        `• *Engine AI:* Google Imagen 3 (\`${result.model}\`)\n\n` +
-        `_Dihasilkan secara eksklusif oleh Multimediatama Ai Bot._`;
-
-      await sendPhoto(env, chatId, blob, caption, {
-        parse_mode: "Markdown",
-        filename: "imagen3.jpg"
-      });
-
-      await incrementUsage(env, userId, timezone);
-    } catch (sendErr) {
-      console.error("Gagal mengirim hasil foto Imagen 3:", sendErr);
-      await sendText(env, chatId, `⚠️ Gambar berhasil dibuat oleh Imagen 3, namun gagal dikirimkan ke Telegram: ${sendErr.message}`);
-    }
-    return;
-  }
-
   // Perintah Karyawan AI
   if (text.startsWith("/karyawan") || text.startsWith("/staff") || text.startsWith("/tim") || lowerText === "karyawan ai") {
     const activeRole = await getUserRole(env, userId);
@@ -10167,7 +10038,6 @@ async function handleMessage(env, message) {
       "Perintah yang tersedia:\n" +
       "• /start : Buka menu interaktif modern\n" +
       "• /karyawan : Pilih Karyawan AI spesialis Anda\n" +
-      "• /gambar <deskripsi> : Buat gambar AI dengan Google Imagen 3\n" +
       "• /website : Daftar Website Utama & Katalog\n" +
       "• /timezone : Atur zona waktu sesuai lokasi Anda (WIB, WITA, WIT, GPS)\n" +
       "• /usage : Cek sisa kuota harian pesan Anda\n" +
