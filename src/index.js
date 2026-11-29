@@ -1731,93 +1731,6 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "DOKU QRIS
       return { ok: true, fulfilled: true, type: "QUOTA", quotaAdded: quotaToAdd };
     }
 
-    // 2. Transaksi PPOB Pulsa Seluler
-    if (trans.transaction_type === "PPOB_PULSA") {
-      let itemObj = {};
-      try {
-        itemObj = JSON.parse(trans.items_json || "{}");
-      } catch {}
-      const targetPhone = itemObj.targetPhone || trans.customer_phone || "-";
-      const operator = itemObj.operator || "Seluler";
-      const nominal = itemObj.nominal ? `Rp ${Number(itemObj.nominal).toLocaleString("id-ID")}` : "-";
-      const productTitle = itemObj.title || `Pulsa ${operator} ${nominal}`;
-
-      // Periksa apakah otomasi TriPay PPOB aktif
-      const tripayConfig = await getTripayPpobConfig(env);
-      let tripayNoticeAdmin = "";
-      let isTripayExecuted = false;
-
-      if (tripayConfig.enabled && tripayConfig.apiKey && tripayConfig.pin) {
-        const tripayRes = await orderTripayPulsa(env, {
-          invoiceNumber: trans.invoice_number,
-          targetPhone,
-          operatorCode: itemObj.operatorCode,
-          nominal: itemObj.nominal
-        });
-
-        if (tripayRes.ok) {
-          isTripayExecuted = true;
-          itemObj.tripay_trxid = tripayRes.trxId;
-          itemObj.tripay_status = "QUEUED";
-          itemObj.tripay_code = tripayRes.code;
-          itemObj.tripay_mode = tripayConfig.mode;
-          try {
-            await env.DB.prepare("UPDATE transactions SET items_json=? WHERE id=?")
-              .bind(JSON.stringify(itemObj), trans.id).run();
-          } catch {}
-
-          tripayNoticeAdmin =
-            `\n\n⚡ *Otomasi TriPay PPOB:* ✅ Berhasil diantrikan ke server TriPay!\n` +
-            `• Trx ID TriPay: \`${tripayRes.trxId}\`\n` +
-            `• Kode Produk: \`${tripayRes.code}\`\n` +
-            `• Mode: *${tripayConfig.mode === "production" ? "Production (Live)" : "Sandbox"}*\n` +
-            `_Pulsa sedang otomatis diproses oleh sistem operator._`;
-        } else {
-          tripayNoticeAdmin =
-            `\n\n⚠️ *Otomasi TriPay Gagal:* ${tripayRes.error}\n` +
-            `⚡ *Tindakan Admin:* Mohon lakukan pengisian manual ke nomor \`${targetPhone}\` via aplikasi DANA.`;
-        }
-      } else {
-        tripayNoticeAdmin =
-          `\n\n⚡ *Tindakan Admin:* TriPay PPOB belum aktif. Pastikan pengisian pulsa ke nomor tujuan \`${targetPhone}\` diisikan via aplikasi DANA Anda.`;
-      }
-
-      const customerSuccessMsg =
-        `🎉 *PEMBAYARAN PULSA BERHASIL!* 📱⚡\n\n` +
-        `• *No. Invoice:* \`${trans.invoice_number}\`\n` +
-        `• *Produk:* *${productTitle}*\n` +
-        `• *Nomor Tujuan:* \`${targetPhone}\`\n` +
-        `• *Total Tagihan:* *${formattedAmount}*\n` +
-        `• *Metode:* ${paymentMethod}\n` +
-        `• *Status:* ✅ *LUNAS & SEDANG DIPROSES*\n\n` +
-        (isTripayExecuted
-          ? `Pesanan pulsa Anda telah otomatis diantrikan ke server operator dan akan masuk dalam hitungan detik. Mohon tunggu SMS konfirmasi dari operator! ⚡\n\n`
-          : `Pesanan pulsa Anda sedang dalam proses pengisian ke nomor tujuan. Mohon tunggu SMS konfirmasi dari operator dalam beberapa saat.\n\n`) +
-        `Terima kasih telah berbelanja di *${appName}*! 🙏`;
-
-      if (trans.platform === "whatsapp") {
-        await sendWaText(env, trans.user_id, customerSuccessMsg);
-      } else {
-        await sendText(env, trans.user_id, customerSuccessMsg);
-      }
-
-      await broadcastToAdmins(env,
-        `📱 *PESANAN PPOB PULSA LUNAS!* 💰\n\n` +
-        `• *No. Invoice:* \`${trans.invoice_number}\`\n` +
-        `• *Operator:* *${operator}*\n` +
-        `• *Nomor Tujuan:* \`${targetPhone}\`\n` +
-        `• *Nominal:* *${nominal}*\n` +
-        `• *Total Bayar:* *${formattedAmount}*\n` +
-        `• *Pelanggan:* *${trans.customer_name || "-"}* (\`+${trans.customer_phone || trans.user_id}\`)\n` +
-        `• *Platform:* ${trans.platform}\n` +
-        `• *Metode:* ${paymentMethod}\n` +
-        `• *Waktu:* ${new Date().toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })} WIB` +
-        tripayNoticeAdmin
-      );
-
-      return { ok: true, fulfilled: true, type: "PPOB_PULSA" };
-    }
-
     await ensureDigitalProductsTable(env);
 
     // Cek apakah transaksi ini merupakan pesanan produk digital yang cocok
@@ -1974,7 +1887,7 @@ function renderCheckoutHtml(trans, dokuConfig, origin) {
         <span class="text-xs text-slate-500 uppercase tracking-wider font-semibold">Total Tagihan</span>
         <div class="text-3xl font-extrabold text-slate-900 mt-1">Rp ${amountFormatted}</div>
         <div class="mt-2 text-xs text-slate-600">
-          Pesanan: <span class="font-medium text-slate-800">${trans?.transaction_type === "PPOB_PULSA" ? "Isi Pulsa (PPOB)" : (trans?.transaction_type === "CATALOG_ORDER" ? "Katalog WhatsApp" : (trans?.transaction_type === "QUOTA" ? "Topup Kuota AI" : "Tagihan Layanan"))}</span>
+          Pesanan: <span class="font-medium text-slate-800">${trans?.transaction_type === "CATALOG_ORDER" ? "Katalog WhatsApp" : (trans?.transaction_type === "QUOTA" ? "Topup Kuota AI" : "Tagihan Layanan")}</span>
         </div>
       </div>
 
@@ -2067,7 +1980,6 @@ function renderCheckoutHtml(trans, dokuConfig, origin) {
 function renderSuccessHtml(trans, matchedProduct = null) {
   const amountFormatted = Number(trans?.amount || 0).toLocaleString("id-ID");
   const isQuota = trans?.transaction_type === "QUOTA";
-  const isPpob = trans?.transaction_type === "PPOB_PULSA";
 
   let quotaLabel = "Kuota Pesan AI";
   if (isQuota) {
@@ -2084,17 +1996,8 @@ function renderSuccessHtml(trans, matchedProduct = null) {
     }
   }
 
-  let ppobLabel = "Isi Pulsa Seluler";
-  if (isPpob && trans.items_json) {
-    try {
-      const itemObj = JSON.parse(trans.items_json);
-      if (itemObj.title) ppobLabel = itemObj.title;
-      else if (itemObj.operator && itemObj.nominal) ppobLabel = `Pulsa ${itemObj.operator} ${Number(itemObj.nominal).toLocaleString("id-ID")}`;
-    } catch {}
-  }
-
-  const dlUrl = (!isQuota && !isPpob && matchedProduct?.file_url) ? normalizeDownloadUrl(matchedProduct.file_url) : "";
-  const productName = isQuota ? quotaLabel : (isPpob ? ppobLabel : (matchedProduct?.product_name || (trans?.transaction_type === "CATALOG_ORDER" ? "Pesanan Katalog WhatsApp" : "Layanan Digital")));
+  const dlUrl = (!isQuota && matchedProduct?.file_url) ? normalizeDownloadUrl(matchedProduct.file_url) : "";
+  const productName = isQuota ? quotaLabel : (matchedProduct?.product_name || (trans?.transaction_type === "CATALOG_ORDER" ? "Pesanan Katalog WhatsApp" : "Layanan Digital"));
 
   return `<!DOCTYPE html>
 <html lang="id">
@@ -2108,10 +2011,10 @@ function renderSuccessHtml(trans, matchedProduct = null) {
 </head>
 <body class="bg-slate-50 text-slate-800 min-h-screen flex items-center justify-center p-4">
   <div class="max-w-md w-full bg-white rounded-2xl shadow-xl border border-slate-100 p-8 text-center">
-    <div class="w-20 h-20 ${isQuota ? "bg-blue-100 text-blue-600" : (isPpob ? "bg-amber-100 text-amber-600" : "bg-emerald-100 text-emerald-600")} rounded-full flex items-center justify-center text-4xl mx-auto mb-4">
-      ${isQuota ? "💎" : (isPpob ? "📱" : "✓")}
+    <div class="w-20 h-20 ${isQuota ? "bg-blue-100 text-blue-600" : "bg-emerald-100 text-emerald-600"} rounded-full flex items-center justify-center text-4xl mx-auto mb-4">
+      ${isQuota ? "💎" : "✓"}
     </div>
-    <h1 class="text-2xl font-bold text-slate-900">${isQuota ? "Kuota AI Berhasil Aktif!" : (isPpob ? "Pembayaran Pulsa Berhasil!" : "Pembayaran Berhasil!")}</h1>
+    <h1 class="text-2xl font-bold text-slate-900">${isQuota ? "Kuota AI Berhasil Aktif!" : "Pembayaran Berhasil!"}</h1>
     <p class="text-slate-500 text-sm mt-1">Terima kasih, transaksi Anda telah sukses diverifikasi.</p>
 
     <div class="my-6 p-4 bg-slate-50 rounded-xl border border-slate-100 text-left text-sm space-y-2">
@@ -2120,7 +2023,7 @@ function renderSuccessHtml(trans, matchedProduct = null) {
         <span class="font-mono font-bold text-slate-800">${trans?.invoice_number || "-"}</span>
       </div>
       <div class="flex justify-between">
-        <span class="text-slate-500">${isQuota ? "Paket Kuota" : (isPpob ? "Produk PPOB" : "Produk")}</span>
+        <span class="text-slate-500">${isQuota ? "Paket Kuota" : "Produk"}</span>
         <span class="font-bold text-slate-800">${productName}</span>
       </div>
       <div class="flex justify-between">
@@ -2140,17 +2043,6 @@ function renderSuccessHtml(trans, matchedProduct = null) {
       </h3>
       <p class="text-xs text-blue-700 leading-relaxed">
         Bonus kuota tambahan Anda telah otomatis diaktifkan di akun <b>${trans?.customer_name || "Pengguna"}</b> (${trans?.user_id || "-"}). Kuota ini tanpa batas waktu kedaluwarsa dan otomatis dipakai saat kuota harian gratis Anda habis.
-      </p>
-    </div>
-    ` : ""}
-
-    ${isPpob ? `
-    <div class="mb-6 p-4 bg-amber-50 border border-amber-200 rounded-xl text-left">
-      <h3 class="text-sm font-bold text-amber-900 flex items-center gap-1.5 mb-1">
-        <span>📱</span> Pengisian Pulsa Sedang Diproses
-      </h3>
-      <p class="text-xs text-amber-700 leading-relaxed">
-        Pesanan pulsa Anda sedang dikirimkan ke nomor tujuan. Mohon tunggu SMS konfirmasi dari operator seluler dalam beberapa saat.
       </p>
     </div>
     ` : ""}
@@ -2183,601 +2075,6 @@ function renderSuccessHtml(trans, matchedProduct = null) {
   </div>
 </body>
 </html>`;
-}
-
-// --- PPOB (PENJUALAN PULSA SELULER) HELPERS ---
-
-const DEFAULT_PPOB_PULSA = [
-  { nominal: 5000, price: 6500, label: "Pulsa 5.000" },
-  { nominal: 10000, price: 11500, label: "Pulsa 10.000" },
-  { nominal: 15000, price: 16500, label: "Pulsa 15.000" },
-  { nominal: 20000, price: 21500, label: "Pulsa 20.000" },
-  { nominal: 25000, price: 26500, label: "Pulsa 25.000" },
-  { nominal: 30000, price: 31500, label: "Pulsa 30.000" },
-  { nominal: 50000, price: 51500, label: "Pulsa 50.000" },
-  { nominal: 100000, price: 101500, label: "Pulsa 100.000" }
-];
-
-function detectPhoneOperator(phone) {
-  if (!phone) return { ok: false, error: "Nomor HP kosong" };
-  let clean = String(phone).split("@")[0].split(":")[0].replace(/\D/g, "");
-  if (clean.startsWith("62")) {
-    clean = "0" + clean.slice(2);
-  } else if (clean.startsWith("8")) {
-    clean = "0" + clean;
-  }
-  if (!clean.startsWith("08") || clean.length < 10 || clean.length > 14) {
-    return { ok: false, error: "Nomor HP Indonesia tidak valid (harus diawali 08... dan 10-14 digit)", localPhone: clean };
-  }
-
-  const prefix4 = clean.slice(0, 4);
-
-  // Telkomsel: 0811, 0812, 0813, 0821, 0822, 0823, 0851, 0852, 0853
-  if (["0811", "0812", "0813", "0821", "0822", "0823", "0851", "0852", "0853"].includes(prefix4)) {
-    return { ok: true, operator: "Telkomsel", code: "TSEL", localPhone: clean, internationalPhone: "62" + clean.slice(1) };
-  }
-
-  // Indosat Ooredoo (IM3): 0814, 0815, 0816, 0855, 0856, 0857, 0858
-  if (["0814", "0815", "0816", "0855", "0856", "0857", "0858"].includes(prefix4)) {
-    return { ok: true, operator: "Indosat Ooredoo", code: "ISAT", localPhone: clean, internationalPhone: "62" + clean.slice(1) };
-  }
-
-  // XL Axiata: 0817, 0818, 0819, 0859, 0877, 0878
-  if (["0817", "0818", "0819", "0859", "0877", "0878"].includes(prefix4)) {
-    return { ok: true, operator: "XL Axiata", code: "XL", localPhone: clean, internationalPhone: "62" + clean.slice(1) };
-  }
-
-  // AXIS: 0831, 0832, 0833, 0838
-  if (["0831", "0832", "0833", "0838"].includes(prefix4)) {
-    return { ok: true, operator: "AXIS", code: "AXIS", localPhone: clean, internationalPhone: "62" + clean.slice(1) };
-  }
-
-  // Tri (3): 0895, 0896, 0897, 0898, 0899
-  if (["0895", "0896", "0897", "0898", "0899"].includes(prefix4)) {
-    return { ok: true, operator: "Tri (3)", code: "TRI", localPhone: clean, internationalPhone: "62" + clean.slice(1) };
-  }
-
-  // Smartfren: 0881, 0882, 0883, 0884, 0885, 0886, 0887, 0888, 0889
-  if (["0881", "0882", "0883", "0884", "0885", "0886", "0887", "0888", "0889"].includes(prefix4)) {
-    return { ok: true, operator: "Smartfren", code: "SMART", localPhone: clean, internationalPhone: "62" + clean.slice(1) };
-  }
-
-  return { ok: true, operator: "Seluler", code: "OTHER", localPhone: clean, internationalPhone: "62" + clean.slice(1) };
-}
-
-function parseNominalPulsa(raw) {
-  if (!raw) return 0;
-  const str = String(raw).trim().toLowerCase().replace(/[.,\s]/g, "");
-  if (/^(\d+)k$/.test(str)) {
-    const num = parseInt(str.replace("k", ""), 10);
-    return num * 1000;
-  }
-  const parsed = parseInt(str, 10);
-  if (isNaN(parsed)) return 0;
-  if (parsed === 5 || parsed === 10 || parsed === 15 || parsed === 20 || parsed === 25 || parsed === 30 || parsed === 50 || parsed === 100) {
-    return parsed * 1000;
-  }
-  return parsed;
-}
-
-async function getPpobPulsaPackages(env) {
-  try {
-    if (env.DB) {
-      const row = await env.DB.prepare("SELECT value FROM settings WHERE key='ppob_pulsa_packages'").first();
-      if (row?.value) {
-        const parsed = JSON.parse(row.value);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    }
-  } catch (e) {
-    console.error("Gagal membaca ppob_pulsa_packages:", e);
-  }
-  return DEFAULT_PPOB_PULSA;
-}
-
-async function setPpobPulsaPackages(env, packages) {
-  try {
-    if (env.DB) {
-      await env.DB.prepare(`
-        INSERT INTO settings(key, value) VALUES('ppob_pulsa_packages', ?)
-        ON CONFLICT(key) DO UPDATE SET value=excluded.value
-      `).bind(JSON.stringify(packages)).run();
-    }
-  } catch (e) {
-    console.error("Gagal menyimpan ppob_pulsa_packages:", e);
-  }
-}
-
-async function createPpobPulsaOrder(env, { platform, userId, customerName, customerPhone, targetPhone, nominal, requestUrl }) {
-  const opInfo = detectPhoneOperator(targetPhone);
-  if (!opInfo.ok) {
-    return { ok: false, error: opInfo.error };
-  }
-
-  const packages = await getPpobPulsaPackages(env);
-  const nomNum = Number(nominal);
-  let matchedPkg = packages.find(p => Number(p.nominal) === nomNum);
-  if (!matchedPkg) {
-    matchedPkg = { nominal: nomNum, price: nomNum + 1500, label: `Pulsa ${Number(nomNum).toLocaleString("id-ID")}` };
-  }
-
-  const invoiceNumber = `INV-PPOB-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
-  const workerOrigin = requestUrl ? new URL(requestUrl).origin : "https://multimedia-ai-bot.info-sakahayang.workers.dev";
-  const productTitle = `Pulsa ${opInfo.operator} Rp ${Number(matchedPkg.nominal).toLocaleString("id-ID")}`;
-
-  const dokuResult = await createDokuPaymentInvoice(env, {
-    invoiceNumber,
-    amount: matchedPkg.price,
-    customerName: customerName || "Pelanggan PPOB",
-    customerPhone: customerPhone || opInfo.localPhone,
-    description: `${productTitle} ke ${opInfo.localPhone}`,
-    callbackUrl: `${workerOrigin}/payment/success?inv=${encodeURIComponent(invoiceNumber)}`
-  }, workerOrigin);
-
-  await env.DB.prepare(`
-    INSERT INTO transactions (
-      id, invoice_number, user_id, platform, customer_name, customer_phone,
-      amount, status, transaction_type, items_json, payment_url
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', 'PPOB_PULSA', ?, ?)
-  `).bind(
-    crypto.randomUUID(),
-    invoiceNumber,
-    String(userId),
-    platform,
-    customerName || "Pelanggan PPOB",
-    customerPhone || opInfo.localPhone,
-    matchedPkg.price,
-    JSON.stringify({
-      type: "PPOB_PULSA",
-      operator: opInfo.operator,
-      operatorCode: opInfo.code,
-      targetPhone: opInfo.localPhone,
-      nominal: matchedPkg.nominal,
-      price: matchedPkg.price,
-      title: productTitle
-    }),
-    dokuResult.paymentUrl
-  ).run();
-
-  return {
-    ok: true,
-    invoiceNumber,
-    operator: opInfo.operator,
-    targetPhone: opInfo.localPhone,
-    nominal: matchedPkg.nominal,
-    price: matchedPkg.price,
-    title: productTitle,
-    paymentUrl: dokuResult.paymentUrl,
-    isSimulated: dokuResult.isSimulated
-  };
-}
-
-// --- TRIPAY PPOB (H2H OTOMASI PENGISIAN PULSA) HELPERS ---
-
-async function getTripayPpobConfig(env) {
-  let apiKey = "";
-  let pin = "";
-  let secret = "";
-  let mode = "sandbox";
-  let enabled = false;
-
-  try {
-    if (env.DB) {
-      const rows = await env.DB.prepare(
-        "SELECT key, value FROM settings WHERE key IN ('tripay_ppob_api_key', 'tripay_ppob_pin', 'tripay_ppob_secret', 'tripay_ppob_mode', 'tripay_ppob_enabled')"
-      ).all();
-      const map = {};
-      (rows?.results || []).forEach(r => { map[r.key] = r.value; });
-      apiKey = map.tripay_ppob_api_key || env.TRIPAY_PPOB_API_KEY || "";
-      pin = map.tripay_ppob_pin || env.TRIPAY_PPOB_PIN || "";
-      secret = map.tripay_ppob_secret || env.TRIPAY_PPOB_SECRET || "";
-      mode = map.tripay_ppob_mode || env.TRIPAY_PPOB_MODE || "sandbox";
-      enabled = map.tripay_ppob_enabled === "1" || map.tripay_ppob_enabled === "true" ||
-                (!map.tripay_ppob_enabled && Boolean(apiKey && pin));
-    }
-  } catch (e) {
-    console.error("Gagal membaca config TriPay PPOB:", e);
-  }
-
-  return { apiKey, pin, secret, mode, enabled };
-}
-
-async function saveTripayPpobConfig(env, { apiKey, pin, secret, mode, enabled }) {
-  if (!env.DB) return;
-  const entries = [
-    { key: "tripay_ppob_api_key", val: apiKey !== undefined ? String(apiKey).trim() : null },
-    { key: "tripay_ppob_pin", val: pin !== undefined ? String(pin).trim() : null },
-    { key: "tripay_ppob_secret", val: secret !== undefined ? String(secret).trim() : null },
-    { key: "tripay_ppob_mode", val: mode !== undefined ? (mode === "production" ? "production" : "sandbox") : null },
-    { key: "tripay_ppob_enabled", val: enabled !== undefined ? (enabled ? "1" : "0") : null }
-  ];
-
-  for (const item of entries) {
-    if (item.val !== null) {
-      await env.DB.prepare(
-        "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
-      ).bind(item.key, item.val).run();
-    }
-  }
-}
-
-function getTripayPulsaProductCode(operatorCode, nominal) {
-  const nomK = Math.round(Number(nominal) / 1000);
-  switch (operatorCode) {
-    case "TSEL": return `S${nomK}`;
-    case "ISAT": return `I${nomK}`;
-    case "XL": return `X${nomK}`;
-    case "AXIS": return `AX${nomK}`;
-    case "TRI": return `T${nomK}`;
-    case "SMART": return `SM${nomK}`;
-    default: return "";
-  }
-}
-
-async function checkTripayPpobBalance(env) {
-  const config = await getTripayPpobConfig(env);
-  if (!config.apiKey) {
-    return { ok: false, error: "API Key TriPay belum dikonfigurasi." };
-  }
-  const baseUrl = config.mode === "production" ? "https://tripay.id/api/v2" : "https://tripay.id/api-sandbox/v2";
-  try {
-    const res = await fetch(`${baseUrl}/ceksaldo`, {
-      method: "GET",
-      headers: {
-        "Authorization": `Bearer ${config.apiKey}`,
-        "Accept": "application/json"
-      }
-    });
-    const data = await res.json();
-    if (data && data.success) {
-      return { ok: true, balance: Number(data.data) || 0, message: data.message || "Berhasil cek saldo" };
-    }
-    return { ok: false, error: data?.message || "Gagal cek saldo TriPay", status: res.status };
-  } catch (e) {
-    return { ok: false, error: e.message };
-  }
-}
-
-async function orderTripayPulsa(env, { invoiceNumber, targetPhone, operatorCode, nominal, productCode }) {
-  const config = await getTripayPpobConfig(env);
-  if (!config.apiKey || !config.pin) {
-    return { ok: false, error: "Kredensial TriPay PPOB (API Key atau PIN) belum lengkap." };
-  }
-
-  const code = productCode || getTripayPulsaProductCode(operatorCode, nominal);
-  if (!code) {
-    return { ok: false, error: `Kode produk TriPay tidak ditemukan untuk operator ${operatorCode} nominal ${nominal}.` };
-  }
-
-  const cleanPhone = String(targetPhone).replace(/\D/g, "");
-  const formattedPhone = cleanPhone.startsWith("62") ? "0" + cleanPhone.slice(2) : cleanPhone;
-
-  const baseUrl = config.mode === "production" ? "https://tripay.id/api/v2" : "https://tripay.id/api-sandbox/v2";
-  const apiTrxId = String(invoiceNumber || "").slice(0, 25);
-
-  const payload = new URLSearchParams();
-  payload.set("inquiry", "I");
-  payload.set("code", code);
-  payload.set("phone", formattedPhone);
-  payload.set("api_trxid", apiTrxId);
-  payload.set("pin", config.pin);
-
-  try {
-    const res = await fetch(`${baseUrl}/transaksi/pembelian`, {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${config.apiKey}`,
-        "Accept": "application/json",
-        "Content-Type": "application/x-www-form-urlencoded"
-      },
-      body: payload.toString()
-    });
-
-    const data = await res.json();
-    if (data && data.success) {
-      return {
-        ok: true,
-        trxId: data.trxid,
-        apiTrxId: data.api_trxid || apiTrxId,
-        message: data.message || "Pembelian telah diantrikan di TriPay.",
-        code,
-        phone: formattedPhone
-      };
-    }
-    return {
-      ok: false,
-      error: data?.message || "Transaksi ditolak oleh server TriPay.",
-      raw: data
-    };
-  } catch (e) {
-    return { ok: false, error: `Koneksi ke TriPay gagal: ${e.message}` };
-  }
-}
-
-async function handleTripayPpobCallback(request, env) {
-  try {
-    const config = await getTripayPpobConfig(env);
-    const incomingSecret = request.headers.get("X_CALLBACK_SECRET") ||
-                           request.headers.get("x-callback-secret") ||
-                           request.headers.get("X-Callback-Secret") || "";
-
-    if (config.secret && incomingSecret && incomingSecret !== config.secret) {
-      return new Response("Invalid Secret", { status: 403 });
-    }
-
-    const data = await request.json();
-    const apiTrxId = data?.api_trxid || "";
-    const trxId = data?.trxid;
-    const status = String(data?.status ?? "");
-    const target = data?.target || "";
-    const produk = data?.produk || "Pulsa";
-    const snToken = data?.token || data?.note || "";
-    const note = data?.note || "";
-
-    if (!apiTrxId) {
-      return new Response(JSON.stringify({ success: true, message: "No api_trxid provided" }), {
-        status: 200,
-        headers: { "content-type": "application/json" }
-      });
-    }
-
-    const trans = await env.DB.prepare(
-      "SELECT * FROM transactions WHERE invoice_number=? OR invoice_number LIKE ? LIMIT 1"
-    ).bind(apiTrxId, `%${apiTrxId}%`).first();
-
-    if (trans) {
-      let itemObj = {};
-      try { itemObj = JSON.parse(trans.items_json || "{}"); } catch {}
-      itemObj.tripay_callback_data = data;
-      itemObj.tripay_sn = snToken;
-      itemObj.tripay_status = status === "1" ? "SUCCESS" : (status === "2" ? "FAILED" : "PROCESSING");
-
-      if (status === "1") {
-        await env.DB.prepare(
-          "UPDATE transactions SET status='SUCCESS', items_json=?, updated_at=datetime('now') WHERE id=?"
-        ).bind(JSON.stringify(itemObj), trans.id).run();
-
-        const successNotice =
-          `🎉 *PULSA BERHASIL TERISI!* 📱⚡\n\n` +
-          `• *No. Invoice:* \`${trans.invoice_number}\`\n` +
-          `• *Produk:* *${produk}*\n` +
-          `• *Nomor Tujuan:* \`${target || itemObj.targetPhone || "-"}\`\n` +
-          `• *No. Seri (SN):* \`${snToken || "LUNAS / BERHASIL"}\`\n` +
-          `• *Waktu:* ${new Date().toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })} WIB\n\n` +
-          `Pulsa telah otomatis masuk ke nomor tujuan Anda. Terima kasih telah berbelanja! 🙏`;
-
-        if (trans.platform === "whatsapp") {
-          await sendWaText(env, trans.user_id, successNotice);
-        } else {
-          await sendText(env, trans.user_id, successNotice);
-        }
-
-        await broadcastToAdmins(env,
-          `✅ *TRIPAY PPOB SUKSES!* 📱\n\n` +
-          `• *Invoice:* \`${trans.invoice_number}\` (Trx ID: \`${trxId || "-"}\`)\n` +
-          `• *Produk:* *${produk}*\n` +
-          `• *Nomor:* \`${target || itemObj.targetPhone || "-"}\`\n` +
-          `• *SN:* \`${snToken}\`\n` +
-          `• *Pelanggan:* ${trans.customer_name || "-"} (\`+${trans.customer_phone || trans.user_id}\`)`
-        );
-      } else if (status === "2") {
-        await env.DB.prepare(
-          "UPDATE transactions SET items_json=?, updated_at=datetime('now') WHERE id=?"
-        ).bind(JSON.stringify(itemObj), trans.id).run();
-
-        await broadcastToAdmins(env,
-          `❌ *TRIPAY PPOB TRANSAKSI GAGAL!* ⚠️\n\n` +
-          `• *Invoice:* \`${trans.invoice_number}\` (Trx ID: \`${trxId || "-"}\`)\n` +
-          `• *Produk:* *${produk}*\n` +
-          `• *Nomor:* \`${target || itemObj.targetPhone || "-"}\`\n` +
-          `• *Keterangan:* ${note}\n\n` +
-          `⚡ *Tindakan Admin:* Silakan periksa akun TriPay Anda atau lakukan pengisian manual ke nomor \`${target}\` via aplikasi DANA.`
-        );
-      }
-    }
-
-    return new Response(JSON.stringify({ success: true }), {
-      status: 200,
-      headers: { "content-type": "application/json" }
-    });
-  } catch (e) {
-    console.error("Tripay callback error:", e);
-    return new Response(JSON.stringify({ success: false, error: e.message }), {
-      status: 200,
-      headers: { "content-type": "application/json" }
-    });
-  }
-}
-
-async function sendPpobPulsaMenu(env, chatId, userId, targetPhone = null) {
-  const packages = await getPpobPulsaPackages(env);
-
-  if (!targetPhone) {
-    const text =
-      `📱 *Layanan Isi Pulsa Seluler (PPOB)* ⚡\n\n` +
-      `Beli pulsa semua operator secara cepat & otomatis 24 jam dengan pembayaran QRIS / Virtual Account / E-Wallet.\n\n` +
-      `*Operator yang Didukung:*\n` +
-      `• 🔴 Telkomsel (SimPATI / By.U / Kartu Halo)\n` +
-      `• 🟡 Indosat Ooredoo (IM3)\n` +
-      `• 🔵 XL Axiata\n` +
-      `• 🟣 AXIS\n` +
-      `• 🟠 Tri (3)\n` +
-      `• 🔴 Smartfren\n\n` +
-      `👇 *Silakan masukkan nomor HP tujuan Anda:*`;
-
-    const inlineKeyboard = [
-      [{ text: "✍️ Ketik Nomor HP Tujuan", callback_data: "ppob_input_phone" }],
-      [{ text: "🏠 Menu Utama", callback_data: "menu_home" }]
-    ];
-
-    await env.DB.prepare(`
-      INSERT INTO settings(key, value) VALUES(?, 'awaiting_ppob_phone')
-      ON CONFLICT(key) DO UPDATE SET value='awaiting_ppob_phone'
-    `).bind(`user_state_${userId}`).run();
-
-    await sendText(env, chatId, text, {
-      reply_markup: { inline_keyboard: inlineKeyboard }
-    });
-    return;
-  }
-
-  const opInfo = detectPhoneOperator(targetPhone);
-  if (!opInfo.ok) {
-    await sendText(env, chatId,
-      `❌ *Nomor HP Tidak Valid*\n\n` +
-      `${opInfo.error}\n` +
-      `Contoh nomor yang benar: \`081234567890\` atau \`+6281234567890\`.\n\n` +
-      `Silakan ketik ulang nomor HP tujuan:`,
-      {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "✍️ Coba Nomor Lain", callback_data: "ppob_input_phone" }],
-            [{ text: "🏠 Menu Utama", callback_data: "menu_home" }]
-          ]
-        }
-      }
-    );
-    return;
-  }
-
-  await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`user_state_${userId}`).run();
-
-  let text =
-    `📱 *Pilih Nominal Pulsa* 📱\n\n` +
-    `• *Nomor Tujuan:* \`${opInfo.localPhone}\`\n` +
-    `• *Operator:* *${opInfo.operator}* (${opInfo.code})\n\n` +
-    `Silakan pilih nominal pulsa yang ingin diisi:`;
-
-  const inlineKeyboard = [];
-  for (let i = 0; i < packages.length; i += 2) {
-    const row = [];
-    const p1 = packages[i];
-    row.push({
-      text: `${Number(p1.nominal / 1000)}k (Rp ${Number(p1.price).toLocaleString("id-ID")})`,
-      callback_data: `ppob_buy_${opInfo.localPhone}_${p1.nominal}`
-    });
-    if (i + 1 < packages.length) {
-      const p2 = packages[i + 1];
-      row.push({
-        text: `${Number(p2.nominal / 1000)}k (Rp ${Number(p2.price).toLocaleString("id-ID")})`,
-        callback_data: `ppob_buy_${opInfo.localPhone}_${p2.nominal}`
-      });
-    }
-    inlineKeyboard.push(row);
-  }
-
-  inlineKeyboard.push([
-    { text: "✏️ Ganti Nomor HP", callback_data: "ppob_input_phone" },
-    { text: "🏠 Menu Utama", callback_data: "menu_home" }
-  ]);
-
-  await sendText(env, chatId, text, {
-    reply_markup: { inline_keyboard: inlineKeyboard }
-  });
-}
-
-async function sendAdminPpobMenu(env, chatId) {
-  const packages = await getPpobPulsaPackages(env);
-  let totalPpobOrders = 0;
-  let totalPpobSuccess = 0;
-  let totalPpobRevenue = 0;
-
-  try {
-    const s1 = await env.DB.prepare("SELECT COUNT(*) as cnt FROM transactions WHERE transaction_type='PPOB_PULSA'").first();
-    totalPpobOrders = s1?.cnt || 0;
-    const s2 = await env.DB.prepare("SELECT COUNT(*) as cnt, SUM(amount) as sum FROM transactions WHERE transaction_type='PPOB_PULSA' AND status='SUCCESS'").first();
-    totalPpobSuccess = s2?.cnt || 0;
-    totalPpobRevenue = s2?.sum || 0;
-  } catch {}
-
-  const tripayConfig = await getTripayPpobConfig(env);
-  const tripayModeBadge = tripayConfig.mode === "production" ? "🔴 Production" : "🟡 Sandbox";
-  const tripayStatusText = (tripayConfig.enabled && tripayConfig.apiKey)
-    ? `✅ *AKTIF* (${tripayModeBadge})`
-    : `⚪ *NONAKTIF* (Manual via DANA)`;
-
-  let text =
-    `⚡ *Panel Manajemen PPOB Pulsa Seluler* 📱\n\n` +
-    `Kelola harga jual pulsa seluler dan pantau riwayat transaksi pengisian pulsa pelanggan.\n\n` +
-    `📊 *Statistik Penjualan PPOB:*\n` +
-    `• Total Pesanan Masuk: *${totalPpobOrders} Pesanan*\n` +
-    `• Berhasil Lunas: *${totalPpobSuccess} Pesanan*\n` +
-    `• Total Omset: *Rp ${Number(totalPpobRevenue).toLocaleString("id-ID")}*\n\n` +
-    `⚡ *Otomasi H2H TriPay:* ${tripayStatusText}\n` +
-    `• API Key: ${tripayConfig.apiKey ? `\`${tripayConfig.apiKey.slice(0, 6)}...${tripayConfig.apiKey.slice(-4)}\`` : "_(Belum diisi)_"}\n` +
-    `• Mode: *${tripayConfig.mode.toUpperCase()}*\n\n` +
-    `*Daftar Harga Pulsa Saat Ini:*\n`;
-
-  packages.forEach((p, idx) => {
-    text += `${idx + 1}. *${p.label}* -> Jual: *Rp ${Number(p.price).toLocaleString("id-ID")}*\n`;
-  });
-
-  text +=
-    `\n💡 *Perintah Cepat Admin:*\n` +
-    `• \`/sethargapulsa <nominal> <harga_jual>\`\n` +
-    `  _Contoh:_ \`/sethargapulsa 10000 12000\` atau \`/sethargapulsa 10 12000\`\n` +
-    `• \`/resethargapulsa\` - Kembalikan harga pulsa ke standar\n` +
-    `• \`/listppob\` - Lihat 10 transaksi PPOB terbaru`;
-
-  const inlineKeyboard = [
-    [
-      { text: "⚙️ Pengaturan TriPay PPOB", callback_data: "ppob_tripay_settings" },
-      { text: "💰 Cek Saldo TriPay", callback_data: "ppob_tripay_balance" }
-    ],
-    [
-      { text: "📋 Riwayat Pesanan PPOB", callback_data: "ppob_admin_list" },
-      { text: "🔄 Reset Harga Standar", callback_data: "ppob_admin_reset_prices" }
-    ],
-    [
-      { text: "👑 Panel Admin", callback_data: "menu_admin" },
-      { text: "🏠 Menu Utama", callback_data: "menu_home" }
-    ]
-  ];
-
-  await sendText(env, chatId, text, {
-    reply_markup: { inline_keyboard: inlineKeyboard }
-  });
-}
-
-async function sendAdminTripayMenu(env, chatId) {
-  const config = await getTripayPpobConfig(env);
-  const modeLabel = config.mode === "production" ? "🔴 Production (Live)" : "🟡 Sandbox (Testing)";
-  const statusLabel = config.enabled ? "✅ AKTIF (Otomatis Kirim Pulsa)" : "⚪ NONAKTIF (Manual)";
-
-  let text =
-    `⚙️ *Pengaturan Integrasi TriPay PPOB* ⚡\n\n` +
-    `Hubungkan bot dengan akun TriPay PPOB (tripay.id) agar setiap pesanan pulsa yang telah dibayar pembeli langsung otomatis terisi tanpa manual.\n\n` +
-    `• *Status Otomasi:* ${statusLabel}\n` +
-    `• *Mode API:* ${modeLabel}\n` +
-    `• *API Key:* ${config.apiKey ? `\`${config.apiKey.slice(0, 6)}...${config.apiKey.slice(-4)}\`` : "❌ _Belum diisi_"}\n` +
-    `• *PIN Transaksi:* ${config.pin ? "🔒 `••••`" : "❌ _Belum diisi_"}\n` +
-    `• *Callback Secret:* ${config.secret ? "🔒 `••••••••`" : "⚪ _Opsional / Belum diisi_"}\n\n` +
-    `📡 *URL Callback Webhook (Pasang di Profile TriPay):*\n` +
-    `\`https://multimedia-ai-bot.info-sakahayang.workers.dev/api/ppob/tripay-callback\`\n\n` +
-    `Silakan pilih tombol di bawah untuk mengatur:`;
-
-  const inlineKeyboard = [
-    [
-      { text: "🔑 Input API Key", callback_data: "ppob_set_tripay_key" },
-      { text: "🔢 Input PIN (4 Digit)", callback_data: "ppob_set_tripay_pin" }
-    ],
-    [
-      { text: "🛡️ Input Callback Secret", callback_data: "ppob_set_tripay_secret" },
-      { text: `🔄 Mode: ${config.mode === "production" ? "Ganti ke Sandbox" : "Ganti ke Prod"}`, callback_data: "ppob_toggle_tripay_mode" }
-    ],
-    [
-      { text: config.enabled ? "🔴 Matikan Otomasi" : "🟢 Aktifkan Otomasi", callback_data: "ppob_toggle_tripay_status" },
-      { text: "💰 Cek Saldo TriPay", callback_data: "ppob_tripay_balance" }
-    ],
-    [
-      { text: "🔙 Kembali ke Menu PPOB", callback_data: "menu_ppob_admin" },
-      { text: "🏠 Menu Utama", callback_data: "menu_home" }
-    ]
-  ];
-
-  await sendText(env, chatId, text, {
-    reply_markup: { inline_keyboard: inlineKeyboard }
-  });
 }
 
 async function clearAllUserStates(env, userId) {
@@ -3722,123 +3019,6 @@ async function handleWhatsAppMessage(env, payload, origin) {
         `👉 ${dokuResult.paymentUrl}\n\n` +
         pkgListMsg +
         `_Kuota akan langsung ditambahkan otomatis begitu pembayaran berhasil._`
-      );
-    }
-
-    // Trigger layanan PPOB Pulsa Seluler lewat chat WhatsApp
-    const isPpobCmd =
-      cleanLowerText === "pulsa" ||
-      cleanLowerText === "/pulsa" ||
-      cleanLowerText === "/ppob" ||
-      cleanLowerText === "!pulsa" ||
-      cleanLowerText === "!ppob" ||
-      cleanLowerText === "beli pulsa" ||
-      cleanLowerText === "isi pulsa" ||
-      cleanLowerText === "ppob" ||
-      cleanLowerText.startsWith("pulsa ") ||
-      cleanLowerText.startsWith("/pulsa ") ||
-      cleanLowerText.startsWith("/ppob ") ||
-      cleanLowerText.startsWith("!pulsa ") ||
-      cleanLowerText.startsWith("!ppob ") ||
-      cleanLowerText.startsWith("beli pulsa ") ||
-      cleanLowerText.startsWith("isi pulsa ") ||
-      cleanLowerText.startsWith("beli pulsa") ||
-      cleanLowerText.startsWith("isi pulsa");
-
-    if (isPpobCmd) {
-      let commandPayload = cleanLowerText
-        .replace(/^(!|\/)?(pulsa|ppob|beli pulsa|isi pulsa)\s*/i, "")
-        .trim();
-
-      const tokens = commandPayload.split(/\s+/).filter(Boolean);
-      let targetPhone = "";
-      let rawNominal = "";
-
-      for (const tok of tokens) {
-        const digits = tok.replace(/\D/g, "");
-        if ((digits.startsWith("08") || digits.startsWith("628") || digits.startsWith("8")) && digits.length >= 9) {
-          targetPhone = tok;
-        } else if (!rawNominal && /^\d+k?$/i.test(tok.replace(/[.,]/g, ""))) {
-          rawNominal = tok;
-        }
-      }
-
-      if (targetPhone && rawNominal) {
-        const nominalValue = parseNominalPulsa(rawNominal);
-        if (nominalValue <= 0) {
-          return (
-            `❌ *Nominal Pulsa Tidak Valid*\n\n` +
-            `Contoh nominal yang tersedia: 5 (5.000), 10 (10.000), 20 (20.000), 25 (25.000), 50 (50.000), 100 (100.000).\n` +
-            `Contoh format: *pulsa ${targetPhone} 10*`
-          );
-        }
-
-        const order = await createPpobPulsaOrder(env, {
-          platform: "whatsapp",
-          userId: fromPhone || effectivePhone,
-          customerName: pushName,
-          customerPhone: fromPhone || effectivePhone,
-          targetPhone: targetPhone,
-          nominal: nominalValue,
-          requestUrl: workerOrigin
-        });
-
-        if (!order.ok) {
-          return `❌ *Gagal Membuat Pesanan Pulsa*\n\n${order.error}`;
-        }
-
-        return (
-          `📱 *Pesanan Pulsa Siap Dibayar!* ⚡\n\n` +
-          `• *Produk:* *${order.title}*\n` +
-          `• *Nomor Tujuan:* \`${order.targetPhone}\`\n` +
-          `• *Operator:* *${order.operator}*\n` +
-          `• *Total Tagihan:* *Rp ${Number(order.price).toLocaleString("id-ID")}*\n` +
-          `• *No. Invoice:* \`${order.invoiceNumber}\`\n\n` +
-          `💳 *Link Pembayaran Instan (QRIS / VA / E-Wallet):*\n` +
-          `👉 ${order.paymentUrl}\n\n` +
-          `_Setelah pembayaran terverifikasi, pulsa akan otomatis diproses ke nomor tujuan._`
-        );
-      }
-
-      if (targetPhone && !rawNominal) {
-        const opInfo = detectPhoneOperator(targetPhone);
-        if (!opInfo.ok) {
-          return (
-            `❌ *Nomor HP Tidak Valid*\n\n` +
-            `${opInfo.error}\n` +
-            `Contoh nomor yang valid: \`081234567890\`\n` +
-            `Format: *pulsa <nomor_hp> <nominal>*`
-          );
-        }
-
-        const packages = await getPpobPulsaPackages(env);
-        let listText = packages.map(p => `• *${p.label}* -> Rp ${Number(p.price).toLocaleString("id-ID")} (ketik: *pulsa ${opInfo.localPhone} ${p.nominal / 1000}*)`).join("\n");
-
-        return (
-          `📱 *Pilih Nominal Pulsa ${opInfo.operator}*\n\n` +
-          `• *Nomor Tujuan:* \`${opInfo.localPhone}\`\n` +
-          `• *Operator:* *${opInfo.operator}* (${opInfo.code})\n\n` +
-          `*Pilihan Nominal Tersedia:*\n` +
-          `${listText}\n\n` +
-          `💡 *Ketik perintah:* \`pulsa ${opInfo.localPhone} <nominal>\` untuk langsung mendapatkan link pembayaran.`
-        );
-      }
-
-      const packages = await getPpobPulsaPackages(env);
-      let sampleList = packages.slice(0, 6).map(p => `• *${p.label}* -> Rp ${Number(p.price).toLocaleString("id-ID")}`).join("\n");
-
-      return (
-        `📱 *Layanan Isi Pulsa Seluler (PPOB)* ⚡\n\n` +
-        `Isi pulsa semua operator Indonesia secara instan 24 jam dengan pembayaran QRIS & Virtual Account.\n\n` +
-        `*Format Pemesanan Cepat:*\n` +
-        `👉 \`pulsa <nomor_hp> <nominal>\`\n\n` +
-        `*Contoh:* \n` +
-        `• \`pulsa 081234567890 10\` (Pulsa 10.000)\n` +
-        `• \`pulsa 085712345678 25\` (Pulsa 25.000)\n` +
-        `• \`pulsa 087812345678 50\` (Pulsa 50.000)\n\n` +
-        `*Daftar Harga Standar:*\n` +
-        `${sampleList}\n\n` +
-        `_Didukung oleh Telkomsel, Indosat, XL, AXIS, Tri, & Smartfren._`
       );
     }
 
@@ -4898,7 +4078,7 @@ function getPersistentReplyKeyboard(admin = false) {
   const keyboard = [
     [{ text: "🏠 Menu Utama" }, { text: "👥 Karyawan AI" }],
     [{ text: "🌐 Website & Katalog" }, { text: "💎 Beli Kuota Pesan" }],
-    [{ text: "📱 Beli Pulsa (PPOB)" }, { text: "📊 Cek Kuota" }]
+    [{ text: "📊 Cek Kuota" }, { text: "💬 Chat AI" }]
   ];
   if (admin) {
     keyboard.push([{ text: "👑 Panel Admin" }, { text: "⚙️ Pengaturan" }]);
@@ -4934,10 +4114,9 @@ async function sendStartMenu(env, chatId, user, admin) {
     ],
     [
       { text: "💎 Beli Kuota Pesan", callback_data: "user_buy_quota" },
-      { text: "📱 Beli Pulsa (PPOB)", callback_data: "menu_ppob_user" }
+      { text: "⚙️ Pengaturan", callback_data: "menu_settings" }
     ],
     [
-      { text: "⚙️ Pengaturan", callback_data: "menu_settings" },
       { text: "ℹ️ Informasi", callback_data: "menu_info" }
     ]
   ];
@@ -5437,15 +4616,11 @@ async function sendAdminMenu(env, chatId) {
           ],
           [
             { text: "📱 Kelola WhatsApp", callback_data: "menu_whatsapp" },
-            { text: "⚡ Layanan PPOB (Pulsa)", callback_data: "menu_ppob_admin" }
+            { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" }
           ],
           [
-            { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" },
-            { text: "💎 Kelola Harga Kuota", callback_data: "menu_manage_quota_prices" }
-          ],
-          [
-            { text: "📦 Produk Digital & File", callback_data: "menu_digital_products" },
-            { text: "💳 Pembayaran DOKU", callback_data: "menu_payment" }
+            { text: "💎 Kelola Harga Kuota", callback_data: "menu_manage_quota_prices" },
+            { text: "📦 Produk Digital & File", callback_data: "menu_digital_products" }
           ],
           [
             { text: "🔑 Ganti API Key Gemini", callback_data: "edit_key" },
@@ -5453,6 +4628,9 @@ async function sendAdminMenu(env, chatId) {
           ],
           [
             { text: "🤖 Pabrik Bot AI (Multi-Bot)", callback_data: "menu_bot_factory" },
+            { text: "💳 Pembayaran DOKU", callback_data: "menu_payment" }
+          ],
+          [
             { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
           ]
         ]
@@ -5565,13 +4743,11 @@ async function sendGuideSubmenu(env, chatId, admin = false) {
     "• Gunakan menu **💬 Chat AI** untuk langsung mengobrol dengan asisten umum (Mode Default).\n" +
     "• Lampirkan file foto, dokumen PDF, atau pesan suara untuk analisis otomatis.\n" +
     "• Gunakan menu **💎 Beli Kuota Pesan** untuk menambah kuota pesan tanpa batas kedaluwarsa.\n" +
-    "• Gunakan menu **📱 Beli Pulsa (PPOB)** untuk isi ulang pulsa seluler semua operator 24 jam.\n" +
     "• Tombol **🏠 Menu Utama** selalu aktif di keyboard bawah layar dan di bawah balasan bot untuk navigasi instan.\n\n" +
     "*Daftar Perintah Cepat:*\n" +
     "• /start atau /menu - Menampilkan menu utama bot modern\n" +
     "• /karyawan - Memilih Karyawan AI spesialis\n" +
     "• /website - Membuka menu Website Utama & Katalog\n" +
-    "• /pulsa atau /ppob - Layanan isi pulsa seluler (PPOB)\n" +
     "• /usage atau /kuota - Cek kuota pemakaian harian\n" +
     "• /beli - Beli paket kuota pesan AI\n" +
     "• /reset - Menghapus konteks chat aktif saat ini\n" +
@@ -7777,282 +6953,6 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
-  // --- MENU PPOB PULSA OLEH PENGGUNA ---
-  if (data === "menu_ppob_user") {
-    await answerCallback(env, query.id);
-    await sendPpobPulsaMenu(env, chatId, userId, null);
-    return;
-  }
-
-  if (data === "ppob_input_phone") {
-    await answerCallback(env, query.id);
-    await env.DB.prepare(`
-      INSERT INTO settings(key, value) VALUES(?, 'awaiting_ppob_phone')
-      ON CONFLICT(key) DO UPDATE SET value='awaiting_ppob_phone'
-    `).bind(`user_state_${userId}`).run();
-    await sendText(env, chatId,
-      `✍️ *Masukkan Nomor HP Tujuan*\n\n` +
-      `Silakan ketik nomor HP yang ingin diisi pulsa langsung di chat ini (contoh: \`081234567890\` atau \`+6281234567890\`).\n\n` +
-      `_Ketik /cancel jika ingin membatalkan._`
-    );
-    return;
-  }
-
-  if (data.startsWith("ppob_buy_")) {
-    const parts = data.replace("ppob_buy_", "").split("_");
-    const targetPhone = parts[0];
-    const nominal = parseInt(parts[1], 10);
-
-    await answerCallback(env, query.id, "Menyiapkan invoice pulsa...");
-    const order = await createPpobPulsaOrder(env, {
-      platform: "telegram",
-      userId,
-      customerName: query.from?.first_name || "Pengguna",
-      customerPhone: userId,
-      targetPhone,
-      nominal
-    });
-
-    if (!order.ok) {
-      await sendText(env, chatId, `❌ *Gagal:* ${order.error}`);
-      return;
-    }
-
-    await sendText(env, chatId,
-      `📱 *Invoice Pembelian Pulsa Seluler* ⚡\n\n` +
-      `• *Produk:* *${order.title}*\n` +
-      `• *Nomor Tujuan:* \`${order.targetPhone}\`\n` +
-      `• *Operator:* *${order.operator}*\n` +
-      `• *Total Tagihan:* *Rp ${Number(order.price).toLocaleString("id-ID")}*\n` +
-      `• *No. Invoice:* \`${order.invoiceNumber}\`\n\n` +
-      `💳 *Silakan selesaikan pembayaran dengan menekan tombol di bawah:*\n` +
-      `Metode yang didukung: QRIS Semua Bank, Virtual Account BCA/Mandiri/BRI/BNI, GoPay, OVO, DANA, ShopeePay.\n\n` +
-      `_Pulsa akan otomatis diproses ke nomor tujuan begitu pembayaran terverifikasi._`,
-      {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: `💳 Bayar Sekarang (Rp ${Number(order.price).toLocaleString("id-ID")})`, url: order.paymentUrl }],
-            [{ text: "🔄 Cek Status Pembayaran", callback_data: `ppob_check_${order.invoiceNumber}` }],
-            [{ text: "🔙 Pilihan Nominal Lain", callback_data: "menu_ppob_user" }]
-          ]
-        }
-      }
-    );
-    return;
-  }
-
-  if (data.startsWith("ppob_check_")) {
-    const inv = data.replace("ppob_check_", "");
-    await answerCallback(env, query.id, "Memeriksa status...");
-    const trans = await env.DB.prepare("SELECT * FROM transactions WHERE invoice_number=?").bind(inv).first();
-    if (!trans) {
-      await sendText(env, chatId, "❌ Invoice tidak ditemukan.");
-      return;
-    }
-    if (trans.status === "SUCCESS") {
-      await sendText(env, chatId, `✅ *Invoice ${inv} telah LUNAS!*\n\nPulsa Anda sedang diproses oleh operator.`);
-    } else {
-      await sendText(env, chatId, `⏳ *Invoice ${inv} masih berstatus MENUNGGU PEMBAYARAN.*\n\nSilakan selesaikan pembayaran melalui tautan berikut:\n${trans.payment_url || "-"}`);
-    }
-    return;
-  }
-
-  // --- MENU PPOB ADMIN ---
-  if (data === "menu_ppob_admin") {
-    if (!admin) {
-      await answerCallback(env, query.id, "Akses ditolak: khusus admin.", true);
-      return;
-    }
-    await answerCallback(env, query.id);
-    await sendAdminPpobMenu(env, chatId);
-    return;
-  }
-
-  if (data === "ppob_admin_list") {
-    if (!admin) {
-      await answerCallback(env, query.id, "Akses ditolak: khusus admin.", true);
-      return;
-    }
-    await answerCallback(env, query.id);
-    const rows = await env.DB.prepare(
-      "SELECT invoice_number, customer_name, customer_phone, amount, status, items_json, created_at FROM transactions WHERE transaction_type='PPOB_PULSA' ORDER BY created_at DESC LIMIT 10"
-    ).all();
-    const list = rows?.results || [];
-    if (list.length === 0) {
-      await sendText(env, chatId, "📋 Belum ada transaksi PPOB yang tercatat di sistem.", {
-        reply_markup: {
-          inline_keyboard: [[{ text: "🔙 Kembali ke Menu PPOB", callback_data: "menu_ppob_admin" }]]
-        }
-      });
-      return;
-    }
-
-    let msg = `📱 *10 Transaksi PPOB Pulsa Terakhir:*\n\n`;
-    list.forEach((t, i) => {
-      let detail = "";
-      try {
-        const itemObj = JSON.parse(t.items_json || "{}");
-        detail = `${itemObj.operator || ""} ${itemObj.nominal ? (itemObj.nominal / 1000) + "k" : ""} -> \`${itemObj.targetPhone || ""}\``;
-      } catch {}
-      const st = t.status === "SUCCESS" ? "✅ LUNAS" : "⏳ PENDING";
-      msg += `${i + 1}. \`${t.invoice_number}\` (${st})\n` +
-        `   • Produk: ${detail || "Pulsa"}\n` +
-        `   • Total: Rp ${Number(t.amount).toLocaleString("id-ID")}\n` +
-        `   • Pelanggan: ${t.customer_name || "-"} (\`${t.customer_phone || "-"}\`)\n\n`;
-    });
-
-    await sendText(env, chatId, msg, {
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "🔄 Refresh", callback_data: "ppob_admin_list" }],
-          [{ text: "🔙 Kembali ke Menu PPOB", callback_data: "menu_ppob_admin" }]
-        ]
-      }
-    });
-    return;
-  }
-
-  if (data === "ppob_admin_reset_prices") {
-    if (!admin) {
-      await answerCallback(env, query.id, "Akses ditolak: khusus admin.", true);
-      return;
-    }
-    await answerCallback(env, query.id, "Mereset harga pulsa...");
-    await setPpobPulsaPackages(env, DEFAULT_PPOB_PULSA);
-    await sendText(env, chatId, "✅ Daftar harga pulsa berhasil dikembalikan ke standar default.");
-    await sendAdminPpobMenu(env, chatId);
-    return;
-  }
-
-  if (data === "ppob_tripay_settings") {
-    if (!admin) {
-      await answerCallback(env, query.id, "Akses ditolak: khusus admin.", true);
-      return;
-    }
-    await answerCallback(env, query.id);
-    await sendAdminTripayMenu(env, chatId);
-    return;
-  }
-
-  if (data === "ppob_tripay_balance") {
-    if (!admin) {
-      await answerCallback(env, query.id, "Akses ditolak: khusus admin.", true);
-      return;
-    }
-    await answerCallback(env, query.id, "Memeriksa saldo TriPay...");
-    const bRes = await checkTripayPpobBalance(env);
-    if (bRes.ok) {
-      await sendText(env, chatId,
-        `💰 *Informasi Saldo TriPay PPOB* ⚡\n\n` +
-        `• Saldo Saat Ini: *Rp ${Number(bRes.balance).toLocaleString("id-ID")}*\n` +
-        `• Status: *Online & Siap Transaksi*\n` +
-        `• Waktu Cek: ${new Date().toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta" })} WIB`,
-        {
-          reply_markup: {
-            inline_keyboard: [
-              [{ text: "🔄 Cek Ulang", callback_data: "ppob_tripay_balance" }],
-              [{ text: "⚙️ Pengaturan TriPay", callback_data: "ppob_tripay_settings" }],
-              [{ text: "🔙 Kembali ke Menu PPOB", callback_data: "menu_ppob_admin" }]
-            ]
-          }
-        }
-      );
-    } else {
-      await sendText(env, chatId,
-        `⚠️ *Gagal Cek Saldo TriPay:*\n${bRes.error}\n\nPastikan API Key sudah benar dan mode (Sandbox/Production) sesuai.`,
-        {
-          reply_markup: {
-            inline_keyboard: [
-              [{ text: "⚙️ Pengaturan TriPay", callback_data: "ppob_tripay_settings" }],
-              [{ text: "🔙 Kembali ke Menu PPOB", callback_data: "menu_ppob_admin" }]
-            ]
-          }
-        }
-      );
-    }
-    return;
-  }
-
-  if (data === "ppob_toggle_tripay_mode") {
-    if (!admin) {
-      await answerCallback(env, query.id, "Akses ditolak: khusus admin.", true);
-      return;
-    }
-    const curConfig = await getTripayPpobConfig(env);
-    const newMode = curConfig.mode === "production" ? "sandbox" : "production";
-    await saveTripayPpobConfig(env, { mode: newMode });
-    await answerCallback(env, query.id, `Mode TriPay diganti ke ${newMode.toUpperCase()}`);
-    await sendAdminTripayMenu(env, chatId);
-    return;
-  }
-
-  if (data === "ppob_toggle_tripay_status") {
-    if (!admin) {
-      await answerCallback(env, query.id, "Akses ditolak: khusus admin.", true);
-      return;
-    }
-    const curConfig = await getTripayPpobConfig(env);
-    const newStatus = !curConfig.enabled;
-    await saveTripayPpobConfig(env, { enabled: newStatus });
-    await answerCallback(env, query.id, newStatus ? "Otomasi TriPay DIAKTIFKAN" : "Otomasi TriPay DINONAKTIFKAN");
-    await sendAdminTripayMenu(env, chatId);
-    return;
-  }
-
-  if (data === "ppob_set_tripay_key") {
-    if (!admin) {
-      await answerCallback(env, query.id, "Akses ditolak: khusus admin.", true);
-      return;
-    }
-    await answerCallback(env, query.id);
-    await env.DB.prepare(`
-      INSERT INTO settings(key, value) VALUES(?, 'awaiting_tripay_key')
-      ON CONFLICT(key) DO UPDATE SET value='awaiting_tripay_key'
-    `).bind(`admin_state_${userId}`).run();
-    await sendText(env, chatId,
-      `🔑 *Input API Key TriPay PPOB*\n\n` +
-      `Silakan ketik atau tempelkan API Key TriPay Anda langsung di chat ini (didapatkan dari menu Profile > API & Callback di tripay.id).\n\n` +
-      `_Ketik /cancel jika ingin membatalkan._`
-    );
-    return;
-  }
-
-  if (data === "ppob_set_tripay_pin") {
-    if (!admin) {
-      await answerCallback(env, query.id, "Akses ditolak: khusus admin.", true);
-      return;
-    }
-    await answerCallback(env, query.id);
-    await env.DB.prepare(`
-      INSERT INTO settings(key, value) VALUES(?, 'awaiting_tripay_pin')
-      ON CONFLICT(key) DO UPDATE SET value='awaiting_tripay_pin'
-    `).bind(`admin_state_${userId}`).run();
-    await sendText(env, chatId,
-      `🔢 *Input PIN Transaksi TriPay (4 Digit)*\n\n` +
-      `Silakan ketik 4 digit PIN keamanan akun TriPay Anda yang digunakan untuk otorisasi transaksi.\n\n` +
-      `_Ketik /cancel jika ingin membatalkan._`
-    );
-    return;
-  }
-
-  if (data === "ppob_set_tripay_secret") {
-    if (!admin) {
-      await answerCallback(env, query.id, "Akses ditolak: khusus admin.", true);
-      return;
-    }
-    await answerCallback(env, query.id);
-    await env.DB.prepare(`
-      INSERT INTO settings(key, value) VALUES(?, 'awaiting_tripay_secret')
-      ON CONFLICT(key) DO UPDATE SET value='awaiting_tripay_secret'
-    `).bind(`admin_state_${userId}`).run();
-    await sendText(env, chatId,
-      `🛡️ *Input Callback Secret TriPay*\n\n` +
-      `Silakan ketik atau tempelkan Callback Secret dari profil TriPay Anda untuk memvalidasi webhook.\n\n` +
-      `_Ketik /cancel jika ingin membatalkan._`
-    );
-    return;
-  }
-
   await answerCallback(env, query.id);
 }
 
@@ -8097,7 +6997,7 @@ async function handleMessage(env, message) {
 
   // --- PRIORITAS TERTINGGI: TOMBOL KEYBOARD BAWAH & PERINTAH NAVIGASI UTAMA ---
   // Jika pengguna menekan tombol menu navigasi atau perintah cepat, selalu reset state interaktif
-  // agar pengguna tidak terjebak dalam mode input (seperti input HP pulsa atau input admin).
+  // agar pengguna tidak terjebak dalam mode input (seperti input formulir atau input admin).
 
   // 1. Tombol Batal / Cancel
   if (
@@ -8183,73 +7083,7 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // 6. Tombol Beli Pulsa (PPOB) dari keyboard bawah atau slash command
-  if (
-    text.startsWith("/pulsa") ||
-    text.startsWith("/ppob") ||
-    text.startsWith("/belipulsa") ||
-    text.startsWith("/isipulsa") ||
-    lowerText === "📱 beli pulsa (ppob)" ||
-    lowerText === "beli pulsa (ppob)" ||
-    lowerText === "beli pulsa" ||
-    lowerText === "isi pulsa" ||
-    lowerText === "pulsa" ||
-    lowerText === "ppob"
-  ) {
-    await clearAllUserStates(env, userId);
-    const parts = text.split(/\s+/).filter(Boolean);
-    if (parts.length >= 3) {
-      const candidatePhone = parts[1];
-      const candidateNominal = parts[2];
-      const nomValue = parseNominalPulsa(candidateNominal);
-      const opInfo = detectPhoneOperator(candidatePhone);
-      if (opInfo.ok && nomValue > 0) {
-        const order = await createPpobPulsaOrder(env, {
-          platform: "telegram",
-          userId,
-          customerName: user?.first_name || "Pengguna",
-          customerPhone: userId,
-          targetPhone: candidatePhone,
-          nominal: nomValue
-        });
-        if (order.ok) {
-          await sendText(env, chatId,
-            `📱 *Invoice Pembelian Pulsa Seluler* ⚡\n\n` +
-            `• *Produk:* *${order.title}*\n` +
-            `• *Nomor Tujuan:* \`${order.targetPhone}\`\n` +
-            `• *Operator:* *${order.operator}*\n` +
-            `• *Total Tagihan:* *Rp ${Number(order.price).toLocaleString("id-ID")}*\n` +
-            `• *No. Invoice:* \`${order.invoiceNumber}\`\n\n` +
-            `💳 *Silakan selesaikan pembayaran dengan menekan tombol di bawah:*\n` +
-            `Metode yang didukung: QRIS Semua Bank, Virtual Account BCA/Mandiri/BRI/BNI, GoPay, OVO, DANA, ShopeePay.\n\n` +
-            `_Pulsa akan otomatis diproses ke nomor tujuan begitu pembayaran terverifikasi._`,
-            {
-              reply_markup: {
-                inline_keyboard: [
-                  [{ text: `💳 Bayar Sekarang (Rp ${Number(order.price).toLocaleString("id-ID")})`, url: order.paymentUrl }],
-                  [{ text: "🔄 Cek Status Pembayaran", callback_data: `ppob_check_${order.invoiceNumber}` }],
-                  [{ text: "🔙 Kembali ke Menu Pulsa", callback_data: "menu_ppob_user" }]
-                ]
-              }
-            }
-          );
-          return;
-        }
-      }
-    } else if (parts.length === 2) {
-      const candidatePhone = parts[1];
-      const opInfo = detectPhoneOperator(candidatePhone);
-      if (opInfo.ok) {
-        await sendPpobPulsaMenu(env, chatId, userId, candidatePhone);
-        return;
-      }
-    }
-
-    await sendPpobPulsaMenu(env, chatId, userId, null);
-    return;
-  }
-
-  // 7. Tombol Cek Kuota dari keyboard bawah
+  // 6. Tombol Cek Kuota dari keyboard bawah
   if (
     text.startsWith("/usage") ||
     text.startsWith("/kuota") ||
@@ -8266,7 +7100,7 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // 8. Tombol Chat AI dari keyboard bawah
+  // 7. Tombol Chat AI dari keyboard bawah
   if (
     lowerText === "💬 chat ai" ||
     lowerText === "chat ai" ||
@@ -8278,7 +7112,7 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // 9. Tombol Panel Admin dari keyboard bawah
+  // 8. Tombol Panel Admin dari keyboard bawah
   if (
     lowerText === "👑 panel admin" ||
     lowerText === "panel admin" ||
@@ -8300,7 +7134,7 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // 10. Tombol Pengaturan dari keyboard bawah
+  // 9. Tombol Pengaturan dari keyboard bawah
   if (
     lowerText === "⚙️ pengaturan" ||
     lowerText === "pengaturan" ||
@@ -8313,7 +7147,7 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // 11. Tombol Panduan dari keyboard bawah
+  // 10. Tombol Panduan dari keyboard bawah
   if (
     lowerText === "📖 panduan" ||
     lowerText === "panduan" ||
@@ -8323,16 +7157,6 @@ async function handleMessage(env, message) {
   ) {
     await clearAllUserStates(env, userId);
     await sendGuideSubmenu(env, chatId, admin);
-    return;
-  }
-
-  // Handle state interaktif pengguna (PPOB Pulsa, dll) jika BUKAN tombol navigasi
-  const userStateRow = await env.DB.prepare("SELECT value FROM settings WHERE key=?")
-    .bind(`user_state_${userId}`).first();
-  const userState = userStateRow?.value;
-
-  if (userState === "awaiting_ppob_phone") {
-    await sendPpobPulsaMenu(env, chatId, userId, text);
     return;
   }
 
@@ -8346,51 +7170,6 @@ async function handleMessage(env, message) {
       if (adminState) {
         await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
         await sendText(env, chatId, "Operasi admin telah dibatalkan.");
-        return;
-      }
-    }
-
-    if (adminState === "awaiting_tripay_key") {
-      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
-      if (!text.startsWith("/cancel")) {
-        await saveTripayPpobConfig(env, { apiKey: text.trim() });
-        await sendText(env, chatId, `✅ *API Key TriPay Berhasil Disimpan!*\n\nKey: \`${text.slice(0, 6)}...${text.slice(-4)}\``, {
-          reply_markup: {
-            inline_keyboard: [[{ text: "⚙️ Kembali ke Pengaturan TriPay", callback_data: "ppob_tripay_settings" }]]
-          }
-        });
-        return;
-      }
-    }
-
-    if (adminState === "awaiting_tripay_pin") {
-      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
-      if (!text.startsWith("/cancel")) {
-        const cleanPin = text.replace(/\D/g, "");
-        if (cleanPin.length >= 4) {
-          await saveTripayPpobConfig(env, { pin: cleanPin });
-          await sendText(env, chatId, `✅ *PIN Transaksi TriPay Berhasil Disimpan!*`, {
-            reply_markup: {
-              inline_keyboard: [[{ text: "⚙️ Kembali ke Pengaturan TriPay", callback_data: "ppob_tripay_settings" }]]
-            }
-          });
-          return;
-        } else {
-          await sendText(env, chatId, "❌ PIN transaksi harus terdiri dari 4 digit angka.");
-          return;
-        }
-      }
-    }
-
-    if (adminState === "awaiting_tripay_secret") {
-      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
-      if (!text.startsWith("/cancel")) {
-        await saveTripayPpobConfig(env, { secret: text.trim() });
-        await sendText(env, chatId, `✅ *Callback Secret TriPay Berhasil Disimpan!*`, {
-          reply_markup: {
-            inline_keyboard: [[{ text: "⚙️ Kembali ke Pengaturan TriPay", callback_data: "ppob_tripay_settings" }]]
-          }
-        });
         return;
       }
     }
@@ -10230,139 +9009,6 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // Perintah Admin Layanan PPOB Pulsa
-  if (text.startsWith("/sethargapulsa")) {
-    if (!admin) {
-      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
-      return;
-    }
-    const parts = text.split(/\s+/);
-    if (parts.length >= 3) {
-      const targetNom = parseNominalPulsa(parts[1]);
-      const newPrice = parseInt(parts[2].replace(/\D/g, ""), 10);
-      if (targetNom > 0 && newPrice > 0) {
-        const packages = await getPpobPulsaPackages(env);
-        let found = false;
-        for (const p of packages) {
-          if (Number(p.nominal) === targetNom) {
-            p.price = newPrice;
-            found = true;
-            break;
-          }
-        }
-        if (!found) {
-          packages.push({
-            nominal: targetNom,
-            price: newPrice,
-            label: `Pulsa ${Number(targetNom).toLocaleString("id-ID")}`
-          });
-          packages.sort((a, b) => a.nominal - b.nominal);
-        }
-        await setPpobPulsaPackages(env, packages);
-        await sendText(env, chatId,
-          `✅ *Harga Pulsa Berhasil Diperbarui!*\n\n` +
-          `• *Nominal:* Rp ${targetNom.toLocaleString("id-ID")}\n` +
-          `• *Harga Jual Baru:* Rp ${newPrice.toLocaleString("id-ID")}`
-        );
-        await sendAdminPpobMenu(env, chatId);
-        return;
-      }
-    }
-    await sendText(env, chatId,
-      "❌ *Format salah.*\n\nGunakan:\n`/sethargapulsa <NOMINAL> <HARGA_BARU>`\n\nContoh:\n`/sethargapulsa 10000 12000` atau `/sethargapulsa 10 12000`"
-    );
-    return;
-  }
-
-  if (text.startsWith("/resethargapulsa")) {
-    if (!admin) {
-      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
-      return;
-    }
-    await setPpobPulsaPackages(env, DEFAULT_PPOB_PULSA);
-    await sendText(env, chatId, "✅ Daftar harga pulsa berhasil direset kembali ke standar.");
-    await sendAdminPpobMenu(env, chatId);
-    return;
-  }
-
-  if (text.startsWith("/listppob") || text.startsWith("/ppoblist")) {
-    if (!admin) {
-      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
-      return;
-    }
-    const rows = await env.DB.prepare(
-      "SELECT invoice_number, customer_name, customer_phone, amount, status, items_json, created_at FROM transactions WHERE transaction_type='PPOB_PULSA' ORDER BY created_at DESC LIMIT 10"
-    ).all();
-    const list = rows?.results || [];
-    if (list.length === 0) {
-      await sendText(env, chatId, "📋 Belum ada transaksi PPOB yang tercatat.");
-      return;
-    }
-    let msg = `📱 *10 Transaksi PPOB Pulsa Terakhir:*\n\n`;
-    list.forEach((t, i) => {
-      let detail = "";
-      try {
-        const itemObj = JSON.parse(t.items_json || "{}");
-        detail = `${itemObj.operator || ""} ${itemObj.nominal ? (itemObj.nominal / 1000) + "k" : ""} -> ${itemObj.targetPhone || ""}`;
-      } catch {}
-      const st = t.status === "SUCCESS" ? "✅ LUNAS" : "⏳ PENDING";
-      msg += `${i + 1}. \`${t.invoice_number}\` (${st})\n` +
-        `   • Produk: ${detail || "Pulsa"}\n` +
-        `   • Total: Rp ${Number(t.amount).toLocaleString("id-ID")}\n` +
-        `   • Pelanggan: ${t.customer_name || "-"} (\`${t.customer_phone || "-"}\`)\n\n`;
-    });
-    await sendText(env, chatId, msg);
-    return;
-  }
-
-  // Perintah Pengaturan TriPay PPOB
-  if (text.startsWith("/settripay")) {
-    if (!admin) {
-      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
-      return;
-    }
-    const parts = text.split(/\s+/);
-    if (parts.length >= 3) {
-      const apiKey = parts[1].trim();
-      const pin = parts[2].replace(/\D/g, "");
-      const secret = parts[3] ? parts[3].trim() : undefined;
-      await saveTripayPpobConfig(env, { apiKey, pin, secret, enabled: true });
-      await sendText(env, chatId,
-        `✅ *Konfigurasi TriPay PPOB Berhasil Disimpan!*\n\n` +
-        `• API Key: \`${apiKey.slice(0, 6)}...${apiKey.slice(-4)}\`\n` +
-        `• PIN Transaksi: 🔒 \`••••\`\n` +
-        (secret ? `• Secret: 🔒 \`••••\`\n` : "") +
-        `• Status: *Otomasi Aktif* ⚡\n\n` +
-        `_Gunakan /ceksaldotripay untuk memverifikasi saldo TriPay Anda._`
-      );
-      await sendAdminTripayMenu(env, chatId);
-      return;
-    }
-    await sendText(env, chatId,
-      "❌ *Format salah.*\n\nGunakan:\n`/settripay <API_KEY> <PIN_4_DIGIT> [CALLBACK_SECRET]`\n\nContoh:\n`/settripay TP-xxxx 1234 sec-xxxx`"
-    );
-    return;
-  }
-
-  if (text.startsWith("/ceksaldotripay") || text.startsWith("/saldotripay")) {
-    if (!admin) {
-      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
-      return;
-    }
-    await sendText(env, chatId, "⏳ Sedang menghubungi server TriPay...");
-    const bRes = await checkTripayPpobBalance(env);
-    if (bRes.ok) {
-      await sendText(env, chatId,
-        `💰 *Informasi Saldo TriPay PPOB* ⚡\n\n` +
-        `• Saldo: *Rp ${Number(bRes.balance).toLocaleString("id-ID")}*\n` +
-        `• Status: *Koneksi Normal*`
-      );
-    } else {
-      await sendText(env, chatId, `⚠️ *Gagal Cek Saldo:* ${bRes.error}`);
-    }
-    return;
-  }
-
   // Perintah Pabrik Bot AI (Multi-Bot Platform)
   if (text.startsWith("/daftarkanbot") || text.startsWith("/buatbot")) {
     if (!admin) {
@@ -11807,125 +10453,6 @@ small{color:#94a3b8}
   <div class="panel">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
       <div>
-        <h3 style="margin:0 0 4px">📱 Layanan PPOB (Penjualan Pulsa Seluler)</h3>
-        <p class="muted" style="margin:0;font-size:13px">Atur harga jual pulsa seluler dan pantau pesanan pulsa masuk dari WhatsApp &amp; Telegram.</p>
-      </div>
-      <div id="ppobStatsBadge" class="badge badge-green">Memuat...</div>
-    </div>
-
-    <div style="background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:12px;margin-bottom:16px">
-      <div style="font-size:13px;font-weight:600;margin-bottom:6px;color:#93c5fd">Operator Didukung:</div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;font-size:12px">
-        <span class="badge" style="background:#dc2626;color:white">Telkomsel</span>
-        <span class="badge" style="background:#eab308;color:black">Indosat Ooredoo</span>
-        <span class="badge" style="background:#2563eb;color:white">XL Axiata</span>
-        <span class="badge" style="background:#9333ea;color:white">AXIS</span>
-        <span class="badge" style="background:#ea580c;color:white">Tri (3)</span>
-        <span class="badge" style="background:#e11d48;color:white">Smartfren</span>
-      </div>
-    </div>
-
-    <div style="background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:14px;margin-bottom:16px">
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
-        <div>
-          <div style="font-size:14px;font-weight:700;color:#f8fafc">⚡ Otomasi Pengisian Pulsa (TriPay H2H)</div>
-          <div class="muted" style="font-size:12px">Isi pulsa otomatis detik itu juga begitu pembayaran pembeli terverifikasi lunas.</div>
-        </div>
-        <div id="tripayStatusBadge" class="badge">Memuat...</div>
-      </div>
-
-      <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(200px, 1fr));gap:10px;margin-bottom:12px">
-        <div style="background:#1e293b;border-radius:8px;padding:10px">
-          <div class="muted" style="font-size:11px">Saldo Akun TriPay</div>
-          <div id="tripayBalanceText" style="font-size:18px;font-weight:700;color:#10b981">Rp -</div>
-        </div>
-        <div style="background:#1e293b;border-radius:8px;padding:10px">
-          <div class="muted" style="font-size:11px">Webhook Callback URL (Pasang di Profile TriPay)</div>
-          <div style="display:flex;gap:4px;margin-top:2px">
-            <input type="text" id="tripayWebhookInput" readonly style="font-size:11px;padding:4px 6px;flex:1;background:#0f172a;color:#cbd5e1;border:1px solid #334155" />
-            <button onclick="copyTripayWebhook()" style="padding:4px 8px;font-size:11px;margin:0">Salin</button>
-          </div>
-        </div>
-      </div>
-
-      <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(180px, 1fr));gap:10px;margin-bottom:12px">
-        <div>
-          <label style="font-size:12px;color:#94a3b8;display:block;margin-bottom:4px">API Key TriPay:</label>
-          <input type="password" id="tripayApiKeyInput" placeholder="Masukkan API Key (TP-...)" style="width:100%;padding:6px 10px;font-size:12px" />
-        </div>
-        <div>
-          <label style="font-size:12px;color:#94a3b8;display:block;margin-bottom:4px">PIN Transaksi (4 digit):</label>
-          <input type="password" id="tripayPinInput" maxlength="6" placeholder="Contoh: 1234" style="width:100%;padding:6px 10px;font-size:12px" />
-        </div>
-        <div>
-          <label style="font-size:12px;color:#94a3b8;display:block;margin-bottom:4px">Callback Secret:</label>
-          <input type="password" id="tripaySecretInput" placeholder="Secret dari profil TriPay" style="width:100%;padding:6px 10px;font-size:12px" />
-        </div>
-        <div>
-          <label style="font-size:12px;color:#94a3b8;display:block;margin-bottom:4px">Mode Transaksi:</label>
-          <select id="tripayModeSelect" style="width:100%;padding:6px 10px;font-size:12px">
-            <option value="sandbox">🟡 Mode Sandbox (Testing)</option>
-            <option value="production">🔴 Mode Production (Live Saldo)</option>
-          </select>
-        </div>
-      </div>
-
-      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
-        <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
-          <input type="checkbox" id="tripayEnabledCheckbox" />
-          <span>Aktifkan Pengisian Pulsa Otomatis via TriPay</span>
-        </label>
-        <div style="display:flex;gap:6px">
-          <button onclick="checkTripayBalanceLive()" style="padding:6px 12px;font-size:12px;background:#334155;margin:0">Cek Saldo TriPay</button>
-          <button onclick="saveTripayConfig()" style="padding:6px 14px;font-size:12px;background:#10b981;margin:0">Simpan Pengaturan TriPay</button>
-        </div>
-      </div>
-      <div id="tripaySaveStatus" class="muted" style="font-size:11px;margin-top:6px"></div>
-    </div>
-
-    <h4 style="margin:10px 0 6px;font-size:14px;color:#cbd5e1">Daftar Harga Jual Pulsa:</h4>
-    <div class="tablewrap" style="margin-bottom:12px">
-      <table>
-        <thead>
-          <tr>
-            <th>Nominal Pulsa</th>
-            <th>Harga Jual (Rp)</th>
-            <th style="text-align:center">Aksi</th>
-          </tr>
-        </thead>
-        <tbody id="ppobPriceList">
-          <tr><td colspan="3" class="muted" style="text-align:center;padding:12px">Memuat harga pulsa...</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <div style="display:flex;gap:8px">
-      <button onclick="resetPpobPrices()" style="flex:1;background:#334155;font-size:13px">Reset Harga Standar</button>
-      <button onclick="loadPpobData()" style="flex:1;background:#2563eb;font-size:13px">Refresh Data PPOB</button>
-    </div>
-
-    <h4 style="margin:18px 0 6px;font-size:14px;color:#cbd5e1">10 Transaksi Pulsa Terakhir:</h4>
-    <div class="tablewrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Invoice</th>
-            <th>Tujuan</th>
-            <th>Produk</th>
-            <th>Tagihan</th>
-            <th>Platform</th>
-            <th>Status</th>
-          </tr>
-        </thead>
-        <tbody id="ppobTransList">
-          <tr><td colspan="6" class="muted" style="text-align:center;padding:12px">Memuat transaksi PPOB...</td></tr>
-        </tbody>
-      </table>
-    </div>
-  </div>
-
-  <div class="panel">
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
-      <div>
         <h3 style="margin:0 0 4px">👥 Daftar Pengguna &amp; Kuota Pesan Individual</h3>
         <p class="muted" style="margin:0;font-size:13px">Kelola kuota pesan khusus per masing-masing akun, reset pemakaian hari ini, atau atur kuota tanpa batas.</p>
       </div>
@@ -12050,7 +10577,6 @@ function showDashboard(stats) {
   loadGhToken();
   loadWaConfig();
   loadBots();
-  loadPpobData();
 }
 
 async function handleLogin() {
@@ -13013,215 +11539,6 @@ async function checkWaStatus() {
   msg.textContent = "Status diperbarui pada " + new Date().toLocaleTimeString();
 }
 
-async function loadPpobData() {
-  const badge = document.getElementById("ppobStatsBadge");
-  const pList = document.getElementById("ppobPriceList");
-  const tList = document.getElementById("ppobTransList");
-  loadTripayConfig();
-  try {
-    const resP = await api("/admin/api/ppob/prices");
-    const pkgs = resP.packages || [];
-    if (pList) {
-      pList.innerHTML = pkgs.map(p => {
-        return '<tr>' +
-          '<td><b>' + esc(p.label || ('Pulsa ' + p.nominal)) + '</b></td>' +
-          '<td><input type="number" id="ppob_prc_' + p.nominal + '" value="' + p.price + '" style="width:130px;padding:6px 10px;font-size:13px" /></td>' +
-          '<td style="text-align:center"><button onclick="updatePpobPrice(' + p.nominal + ')" style="padding:6px 12px;font-size:12px;margin:0">Simpan</button></td>' +
-        '</tr>';
-      }).join("");
-    }
-
-    const resT = await api("/admin/api/ppob/transactions");
-    if (badge && resT.stats) {
-      badge.textContent = "Lunas: " + (resT.stats.totalSuccess || 0) + " / " + (resT.stats.totalOrders || 0) + " (Rp " + (resT.stats.totalRevenue || 0).toLocaleString("id-ID") + ")";
-    }
-    const trans = resT.transactions || [];
-    if (tList) {
-      if (trans.length === 0) {
-        tList.innerHTML = '<tr><td colspan="6" class="muted" style="text-align:center;padding:12px">Belum ada transaksi PPOB.</td></tr>';
-      } else {
-        tList.innerHTML = trans.slice(0, 10).map(t => {
-          let detail = "";
-          try {
-            const item = JSON.parse(t.items_json || "{}");
-            detail = (item.operator || "") + " " + (item.nominal ? (item.nominal / 1000) + "k" : "");
-          } catch {}
-          const isLunas = t.status === "SUCCESS";
-          return '<tr>' +
-            '<td><code>' + esc(t.invoice_number) + '</code></td>' +
-            '<td><b>' + esc(t.customer_phone || "-") + '</b></td>' +
-            '<td>' + esc(detail || "Pulsa") + '</td>' +
-            '<td>Rp ' + (t.amount || 0).toLocaleString("id-ID") + '</td>' +
-            '<td><span class="badge ' + (t.platform === "whatsapp" ? "badge-green" : "badge-blue") + '">' + esc(t.platform || "-") + '</span></td>' +
-            '<td><span class="badge ' + (isLunas ? "badge-green" : "") + '">' + (isLunas ? "LUNAS" : "PENDING") + '</span></td>' +
-          '</tr>';
-        }).join("");
-      }
-    }
-  } catch (e) {
-    if (badge) badge.textContent = "Error";
-    console.error("Gagal memuat PPOB:", e);
-  }
-}
-
-async function loadTripayConfig() {
-  const badge = document.getElementById("tripayStatusBadge");
-  const balEl = document.getElementById("tripayBalanceText");
-  const urlInp = document.getElementById("tripayWebhookInput");
-  const keyInp = document.getElementById("tripayApiKeyInput");
-  const pinInp = document.getElementById("tripayPinInput");
-  const secInp = document.getElementById("tripaySecretInput");
-  const modeSel = document.getElementById("tripayModeSelect");
-  const enCb = document.getElementById("tripayEnabledCheckbox");
-
-  if (urlInp) {
-    urlInp.value = window.location.origin + "/api/ppob/tripay-callback";
-  }
-
-  try {
-    const res = await api("/admin/api/ppob/tripay");
-    if (res) {
-      if (keyInp && res.hasApiKey) keyInp.placeholder = "Tersimpan: (" + res.apiKeyMasked + ")";
-      if (pinInp && res.hasPin) pinInp.placeholder = "Tersimpan: (••••)";
-      if (secInp && res.hasSecret) secInp.placeholder = "Tersimpan: (••••••••)";
-      if (modeSel && res.mode) modeSel.value = res.mode;
-      if (enCb) enCb.checked = Boolean(res.enabled);
-
-      if (badge) {
-        if (res.enabled && res.hasApiKey) {
-          badge.className = "badge badge-green";
-          badge.textContent = "AKTIF (" + (res.mode === "production" ? "PROD" : "SANDBOX") + ")";
-        } else {
-          badge.className = "badge";
-          badge.textContent = "NONAKTIF";
-        }
-      }
-
-      if (balEl) {
-        if (res.balance !== null && res.balance !== undefined) {
-          balEl.textContent = "Rp " + Number(res.balance).toLocaleString("id-ID");
-          balEl.style.color = "#10b981";
-        } else if (res.balanceError) {
-          balEl.textContent = res.balanceError;
-          balEl.style.color = "#ef4444";
-        } else {
-          balEl.textContent = "Rp - (Belum dicek)";
-          balEl.style.color = "#94a3b8";
-        }
-      }
-    }
-  } catch (e) {
-    console.error("Gagal load config TriPay:", e);
-    if (badge) badge.textContent = "Error";
-  }
-}
-
-async function saveTripayConfig() {
-  const statusEl = document.getElementById("tripaySaveStatus");
-  const keyInp = document.getElementById("tripayApiKeyInput");
-  const pinInp = document.getElementById("tripayPinInput");
-  const secInp = document.getElementById("tripaySecretInput");
-  const modeSel = document.getElementById("tripayModeSelect");
-  const enCb = document.getElementById("tripayEnabledCheckbox");
-
-  if (statusEl) {
-    statusEl.textContent = "Menyimpan pengaturan TriPay...";
-    statusEl.style.color = "#94a3b8";
-  }
-
-  const payload = {
-    apiKey: keyInp ? keyInp.value.trim() : "",
-    pin: pinInp ? pinInp.value.trim() : "",
-    secret: secInp ? secInp.value.trim() : "",
-    mode: modeSel ? modeSel.value : "sandbox",
-    enabled: enCb ? enCb.checked : false
-  };
-
-  try {
-    await api("/admin/api/ppob/tripay", {
-      method: "POST",
-      body: JSON.stringify(payload)
-    });
-    if (statusEl) {
-      statusEl.textContent = "✅ Pengaturan TriPay berhasil disimpan pada " + new Date().toLocaleTimeString();
-      statusEl.style.color = "#10b981";
-    }
-    if (keyInp) keyInp.value = "";
-    if (pinInp) pinInp.value = "";
-    if (secInp) secInp.value = "";
-    loadTripayConfig();
-  } catch (e) {
-    if (statusEl) {
-      statusEl.textContent = "❌ Gagal menyimpan: " + e.message;
-      statusEl.style.color = "#ef4444";
-    }
-  }
-}
-
-async function checkTripayBalanceLive() {
-  const balEl = document.getElementById("tripayBalanceText");
-  if (balEl) balEl.textContent = "Memeriksa...";
-  try {
-    const res = await api("/admin/api/ppob/tripay/balance");
-    if (res && res.ok) {
-      if (balEl) {
-        balEl.textContent = "Rp " + Number(res.balance).toLocaleString("id-ID");
-        balEl.style.color = "#10b981";
-      }
-      alert("Saldo TriPay terkini: Rp " + Number(res.balance).toLocaleString("id-ID"));
-    } else {
-      if (balEl) {
-        balEl.textContent = "Gagal: " + (res?.error || "Error");
-        balEl.style.color = "#ef4444";
-      }
-      alert("Gagal cek saldo: " + (res?.error || "Koneksi bermasalah"));
-    }
-  } catch (e) {
-    if (balEl) balEl.textContent = "Error: " + e.message;
-    alert("Error cek saldo: " + e.message);
-  }
-}
-
-function copyTripayWebhook() {
-  const inp = document.getElementById("tripayWebhookInput");
-  if (inp) {
-    inp.select();
-    navigator.clipboard.writeText(inp.value);
-    alert("URL Callback Webhook berhasil disalin: " + inp.value);
-  }
-}
-
-async function updatePpobPrice(nominal) {
-  const input = document.getElementById("ppob_prc_" + nominal);
-  if (!input) return;
-  const price = parseInt(input.value, 10);
-  if (!price || price <= 0) return alert("Harga tidak valid");
-  try {
-    await api("/admin/api/ppob/prices", {
-      method: "POST",
-      body: JSON.stringify({ nominal, price })
-    });
-    alert("Harga pulsa berhasil diperbarui!");
-    loadPpobData();
-  } catch (e) {
-    alert("Gagal memperbarui harga: " + e.message);
-  }
-}
-
-async function resetPpobPrices() {
-  if (!confirm("Kembalikan seluruh harga pulsa ke standar default?")) return;
-  try {
-    await api("/admin/api/ppob/prices", {
-      method: "POST",
-      body: JSON.stringify({ reset: true })
-    });
-    alert("Harga pulsa berhasil direset ke standar!");
-    loadPpobData();
-  } catch (e) {
-    alert("Gagal reset harga: " + e.message);
-  }
-}
-
 function startApp() {
   const p = document.getElementById("loginPassword");
   if (p) {
@@ -13838,99 +12155,6 @@ async function adminApi(request, env, pathname, url) {
     }
   }
 
-  // --- API PPOB PULSA ---
-  if (pathname === "/admin/api/ppob/transactions" && request.method === "GET") {
-    const rows = await env.DB.prepare(
-      "SELECT id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, items_json, payment_url, created_at, updated_at FROM transactions WHERE transaction_type='PPOB_PULSA' ORDER BY created_at DESC LIMIT 50"
-    ).all();
-    const stats1 = await env.DB.prepare("SELECT COUNT(*) as count, SUM(amount) as sum FROM transactions WHERE transaction_type='PPOB_PULSA' AND status='SUCCESS'").first();
-    const stats2 = await env.DB.prepare("SELECT COUNT(*) as count FROM transactions WHERE transaction_type='PPOB_PULSA'").first();
-    return json({
-      transactions: rows?.results || [],
-      stats: {
-        totalOrders: stats2?.count || 0,
-        totalSuccess: stats1?.count || 0,
-        totalRevenue: stats1?.sum || 0
-      }
-    });
-  }
-
-  if (pathname === "/admin/api/ppob/prices" && request.method === "GET") {
-    const packages = await getPpobPulsaPackages(env);
-    return json({ packages });
-  }
-
-  if (pathname === "/admin/api/ppob/prices" && request.method === "POST") {
-    const body = await request.json();
-    if (body.reset) {
-      await setPpobPulsaPackages(env, DEFAULT_PPOB_PULSA);
-      return json({ ok: true, packages: DEFAULT_PPOB_PULSA });
-    }
-    if (Array.isArray(body.packages)) {
-      await setPpobPulsaPackages(env, body.packages);
-      return json({ ok: true, packages: body.packages });
-    }
-    if (body.nominal && body.price) {
-      const nom = parseNominalPulsa(body.nominal);
-      const prc = parseInt(body.price, 10);
-      const packages = await getPpobPulsaPackages(env);
-      let found = false;
-      for (const p of packages) {
-        if (Number(p.nominal) === nom) {
-          p.price = prc;
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        packages.push({ nominal: nom, price: prc, label: `Pulsa ${Number(nom).toLocaleString("id-ID")}` });
-        packages.sort((a, b) => a.nominal - b.nominal);
-      }
-      await setPpobPulsaPackages(env, packages);
-      return json({ ok: true, packages });
-    }
-    return json({ ok: false, error: "Data paket tidak valid" }, 400);
-  }
-
-  if (pathname === "/admin/api/ppob/tripay" && request.method === "GET") {
-    const config = await getTripayPpobConfig(env);
-    let balance = null;
-    let balanceError = null;
-    if (config.apiKey) {
-      const bRes = await checkTripayPpobBalance(env);
-      if (bRes.ok) balance = bRes.balance;
-      else balanceError = bRes.error;
-    }
-    return json({
-      apiKeyMasked: config.apiKey ? config.apiKey.slice(0, 6) + "..." + config.apiKey.slice(-4) : "",
-      hasApiKey: Boolean(config.apiKey),
-      hasPin: Boolean(config.pin),
-      hasSecret: Boolean(config.secret),
-      mode: config.mode,
-      enabled: config.enabled,
-      balance,
-      balanceError,
-      webhookUrl: `${url.origin}/api/ppob/tripay-callback`
-    });
-  }
-
-  if (pathname === "/admin/api/ppob/tripay" && request.method === "POST") {
-    const body = await request.json();
-    await saveTripayPpobConfig(env, {
-      apiKey: body.apiKey !== undefined && body.apiKey !== "" ? body.apiKey : undefined,
-      pin: body.pin !== undefined && body.pin !== "" ? body.pin : undefined,
-      secret: body.secret !== undefined && body.secret !== "" ? body.secret : undefined,
-      mode: body.mode,
-      enabled: body.enabled
-    });
-    return json({ ok: true, message: "Konfigurasi TriPay PPOB berhasil disimpan" });
-  }
-
-  if (pathname === "/admin/api/ppob/tripay/balance" && request.method === "GET") {
-    const bRes = await checkTripayPpobBalance(env);
-    return json(bRes);
-  }
-
   return json({ error: "Not found" }, 404);
 }
 
@@ -14127,11 +12351,6 @@ export default {
         console.error("DOKU webhook error:", e);
         return json({ ok: false, error: e.message }, 500);
       }
-    }
-
-    // Webhook Callback TriPay PPOB
-    if ((url.pathname === "/api/ppob/tripay-callback" || url.pathname === "/api/tripay/callback") && request.method === "POST") {
-      return handleTripayPpobCallback(request, env);
     }
 
     if (url.pathname === "/payment/checkout" && request.method === "GET") {
