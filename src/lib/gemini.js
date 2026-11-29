@@ -313,8 +313,8 @@ export async function askGemini(
 
   if (media) {
     parts.push({
-      inline_data: {
-        mime_type: media.mimeType,
+      inlineData: {
+        mimeType: media.mimeType || "image/jpeg",
         data: bytesToBase64(media.bytes)
       }
     });

@@ -442,8 +442,19 @@ class WhatsAppSession {
 
           // Buka pembungkus pesan (ephemeralMessage / viewOnce / documentWithCaption)
           let rawMsg = m.message;
-          while (rawMsg?.ephemeralMessage?.message || rawMsg?.viewOnceMessage?.message || rawMsg?.viewOnceMessageV2?.message || rawMsg?.documentWithCaptionMessage?.message) {
-            rawMsg = rawMsg.ephemeralMessage?.message || rawMsg.viewOnceMessage?.message || rawMsg.viewOnceMessageV2?.message || rawMsg.documentWithCaptionMessage?.message;
+          while (
+            rawMsg?.ephemeralMessage?.message ||
+            rawMsg?.viewOnceMessage?.message ||
+            rawMsg?.viewOnceMessageV2?.message ||
+            rawMsg?.viewOnceMessageV2Extension?.message ||
+            rawMsg?.documentWithCaptionMessage?.message
+          ) {
+            rawMsg =
+              rawMsg.ephemeralMessage?.message ||
+              rawMsg.viewOnceMessage?.message ||
+              rawMsg.viewOnceMessageV2?.message ||
+              rawMsg.viewOnceMessageV2Extension?.message ||
+              rawMsg.documentWithCaptionMessage?.message;
           }
 
           // Deteksi Pesanan Katalog WhatsApp (Cart Order atau Product Message)
@@ -476,22 +487,50 @@ class WhatsAppSession {
             };
           }
 
+          const isImageMsg = Boolean(rawMsg?.imageMessage);
+          const isDocImage = Boolean(
+            rawMsg?.documentMessage &&
+            String(rawMsg.documentMessage.mimetype || "").startsWith("image/")
+          );
           let imagePayload = null;
-          if (rawMsg?.imageMessage && typeof downloadMediaMessage === "function") {
+          let imageDownloadError = null;
+
+          if ((isImageMsg || isDocImage) && typeof downloadMediaMessage === "function") {
             try {
-              const buffer = await downloadMediaMessage(m, "buffer", {}, { logger });
+              const msgToDownload = {
+                key: m.key,
+                message: rawMsg
+              };
+              const buffer = await downloadMediaMessage(
+                msgToDownload,
+                "buffer",
+                {},
+                {
+                  logger,
+                  reuploadRequest: this.sock?.updateMediaMessage ? this.sock.updateMediaMessage.bind(this.sock) : undefined
+                }
+              );
               if (buffer && buffer.length > 0) {
+                const mime = (isImageMsg ? rawMsg.imageMessage?.mimetype : rawMsg.documentMessage?.mimetype) || "image/jpeg";
                 imagePayload = {
                   base64: buffer.toString("base64"),
-                  mimeType: rawMsg.imageMessage.mimetype || "image/jpeg"
+                  mimeType: mime
                 };
               }
             } catch (err) {
+              imageDownloadError = err.message || "Gagal mengunduh gambar";
               logger.warn({ session: this.id, err: err.message }, "Gagal mendownload media gambar WhatsApp");
             }
           }
 
-          const messageText =
+          if (!imagePayload && (isImageMsg || isDocImage)) {
+            imagePayload = {
+              failed: true,
+              error: imageDownloadError || "Unduh media gambar tidak menghasilkan data"
+            };
+          }
+
+          let messageText =
             rawMsg?.conversation ||
             rawMsg?.extendedTextMessage?.text ||
             rawMsg?.imageMessage?.caption ||
@@ -500,6 +539,10 @@ class WhatsAppSession {
             rawMsg?.orderMessage?.message ||
             (orderData ? `[PESANAN_KATALOG] ${orderData.orderTitle} (${orderData.itemCount} item)`.trim() : "") ||
             "";
+
+          if (!messageText.trim() && (isImageMsg || isDocImage)) {
+            messageText = "[BUKTI_PEMBAYARAN_GAMBAR]";
+          }
 
           if (!messageText.trim() && !orderData && !imagePayload) continue;
 

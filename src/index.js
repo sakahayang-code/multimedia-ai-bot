@@ -3327,6 +3327,14 @@ async function handleWhatsAppMessage(env, payload, origin) {
     }
 
     // 0.1 Penanganan Verifikasi Bukti Transfer DANA via WhatsApp
+    if (payload.image && payload.image.failed) {
+      return (
+        `⚠️ *Gambar bukti transfer terdeteksi, namun sistem gagal mengunduh berkas dari WhatsApp.*\n\n` +
+        `Keterangan: ${payload.image.error || "Gagal memproses media"}\n\n` +
+        `Mohon coba kirimkan ulang bukti bayar Anda sebagai foto biasa (bukan dokumen) dengan koneksi internet stabil.`
+      );
+    }
+
     if (payload.image && payload.image.base64) {
       try {
         const danaConfig = await getDanaConfig(env);
@@ -3335,7 +3343,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
         const analysis = await verifyPaymentReceiptWithAI(env, fileBytes, mimeType, danaConfig);
 
         const captionText = (payload.text || "").toLowerCase();
-        const hasReceiptKeywords = /bukti|transfer|dana|struk|bayar|lunas|topup|kuota/i.test(captionText);
+        const hasReceiptKeywords = /bukti|transfer|dana|struk|bayar|lunas|topup|kuota|bjb|bca|bni|bri|mandiri/i.test(captionText);
 
         if (analysis && analysis.is_payment_receipt) {
           await ensureReceiptVerificationsTable(env);
@@ -3363,8 +3371,8 @@ async function handleWhatsAppMessage(env, payload, origin) {
             return (
               `⚠️ *Status Transaksi Belum Berhasil*\n\n` +
               `• *Status Terdeteksi:* *${statusIndo}*\n` +
-              `• *Keterangan:* ${analysis.rejection_reason || "Transaksi belum berstatus 'Berhasil' di aplikasi DANA."}\n\n` +
-              `Pastikan transaksi transfer Anda telah selesai dan berstatus *Berhasil* di aplikasi DANA sebelum mengirimkan bukti bayar.`
+              `• *Keterangan:* ${analysis.rejection_reason || "Transaksi belum berstatus 'Berhasil' di aplikasi DANA/bank."}\n\n` +
+              `Pastikan transaksi transfer Anda telah selesai dan berstatus *Berhasil* sebelum mengirimkan bukti bayar.`
             );
           }
 
@@ -3389,9 +3397,6 @@ async function handleWhatsAppMessage(env, payload, origin) {
           const waUserId = "wa:" + (fromPhone || incomingLid || effectivePhone);
           const packages = await getQuotaPackages(env);
           let matchedPkg = packages.find(p => Math.abs(Number(p.price) - amountTransferred) <= 1000);
-          if (!matchedPkg) {
-            matchedPkg = [...packages].sort((a, b) => Math.abs(Number(a.price) - amountTransferred) - Math.abs(Number(b.price) - amountTransferred))[0];
-          }
 
           let quotaToAdd = 50;
           let packageLabel = "50 Kuota Pesan AI";
@@ -3399,8 +3404,17 @@ async function handleWhatsAppMessage(env, payload, origin) {
             quotaToAdd = matchedPkg.quota;
             packageLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan AI)`;
           } else {
-            quotaToAdd = Math.max(50, Math.floor(amountTransferred / 200));
-            packageLabel = `${quotaToAdd} Kuota Pesan AI`;
+            const sorted = [...packages].sort((a, b) => Number(a.price) - Number(b.price));
+            const maxPkg = sorted[sorted.length - 1];
+            if (maxPkg && amountTransferred > Number(maxPkg.price)) {
+              const rate = Number(maxPkg.price) / Number(maxPkg.quota);
+              quotaToAdd = Math.max(Number(maxPkg.quota), Math.round(amountTransferred / (rate || 60)));
+              packageLabel = `Paket Kustom (${quotaToAdd} Pesan AI)`;
+            } else {
+              const closest = [...packages].sort((a, b) => Math.abs(Number(a.price) - amountTransferred) - Math.abs(Number(b.price) - amountTransferred))[0];
+              quotaToAdd = closest ? closest.quota : Math.max(50, Math.floor(amountTransferred / 100));
+              packageLabel = closest ? `${closest.name} (${closest.quota} Pesan AI)` : `${quotaToAdd} Kuota Pesan AI`;
+            }
           }
 
           const targetInvoice = `INV-DANA-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
@@ -3437,8 +3451,8 @@ async function handleWhatsAppMessage(env, payload, origin) {
           const effective = await getEffectiveUserLimit(env, waUserId);
 
           return (
-            `🎉 *BUKTI TRANSFER DANA TERVERIFIKASI OTOMATIS!* 💎\n\n` +
-            `AI Gemini telah memverifikasi bukti pembayaran Anda dengan sukses:\n\n` +
+            `🎉 *BUKTI TRANSFER TERVERIFIKASI OTOMATIS!* 💎\n\n` +
+            `AI telah memverifikasi bukti pembayaran Anda dengan sukses:\n\n` +
             `• *No. Invoice:* \`${targetInvoice}\`\n` +
             `• *No. Referensi / Trx:* \`${recordRef}\`\n` +
             `• *Penerima:* *${danaConfig.name}* (\`${danaConfig.number}\`)\n` +
@@ -3449,15 +3463,32 @@ async function handleWhatsAppMessage(env, payload, origin) {
             `• *Status:* ✅ *LUNAS & AKTIF*\n\n` +
             `🚀 Kuota pesan AI Anda telah ditambahkan tanpa batas kadaluarsa dan siap digunakan di WhatsApp ini. Terima kasih! 🙏`
           );
-        } else if (hasReceiptKeywords || !text) {
+        } else if (hasReceiptKeywords || !text || text.includes("[BUKTI_PEMBAYARAN_GAMBAR]")) {
           return (
             `⚠️ *Gambar tidak terdeteksi sebagai bukti transfer pembayaran DANA.*\n\n` +
-            `Mohon kirimkan tangkapan layar (screenshot) struk bukti pembayaran DANA Anda yang jelas dan tidak terpotong.`
+            `AI tidak menemukan rincian transaksi pembayaran yang sah pada gambar ini.\n\n` +
+            `💡 *Panduan:*\n` +
+            `• Pastikan gambar adalah screenshot struk bukti transfer atau m-banking yang jelas.\n` +
+            `• Pastikan nama penerima (*${danaConfig.name}*), status berhasil, dan nominal transfer terlihat jelas.\n` +
+            `• Kirimkan foto asli/screenshot tanpa terpotong.`
           );
         }
       } catch (receiptErr) {
         console.error("Gagal verifikasi struk di WhatsApp:", receiptErr);
+        return (
+          `⚠️ *Terjadi kendala saat memverifikasi bukti pembayaran.*\n\n` +
+          `Sistem AI mengalami kendala teknis saat membaca gambar: ${receiptErr.message || "Batas waktu atau server AI sibuk"}.\n\n` +
+          `Silakan kirim ulang bukti bayar Anda beberapa saat lagi atau hubungi admin jika kendala berlanjut.`
+        );
       }
+    }
+
+    if (text.includes("[BUKTI_PEMBAYARAN_GAMBAR]")) {
+      return (
+        `⚠️ *Bukti transfer tidak dapat diproses.*\n\n` +
+        `Gambar bukti pembayaran tidak terlampir atau format gambar tidak terbaca oleh sistem.\n\n` +
+        `Mohon kirimkan ulang tangkapan layar (screenshot) bukti pembayaran Anda dengan jelas.`
+      );
     }
 
     const lowerText = text.toLowerCase();
@@ -13410,6 +13441,28 @@ export default {
       return new Response(atob(WA_INDEX_BASE64), {
         headers: { "content-type": "application/javascript; charset=utf-8" }
       });
+    }
+    if (url.pathname === "/wa/trigger-update") {
+      try {
+        const waConfig = await getWaGatewayConfig(env);
+        if (!waConfig.url) {
+          return json({ ok: false, error: "URL WhatsApp Gateway belum dikonfigurasi di bot." }, 400);
+        }
+        const secretKey = waConfig.secret || "multimedia-wa-secret-2026";
+        const updateUrl = `${waConfig.url.replace(/\/+$/, "")}/update`;
+        const resp = await fetch(updateUrl, {
+          method: "POST",
+          headers: {
+            "x-gateway-secret": secretKey,
+            "content-type": "application/json"
+          },
+          body: JSON.stringify({ trigger: "worker_remote" })
+        });
+        const resJson = await resp.json().catch(() => ({}));
+        return json({ ok: resp.ok, status: resp.status, gatewayResponse: resJson });
+      } catch (err) {
+        return json({ ok: false, error: err.message }, 500);
+      }
     }
     if (url.pathname === "/wa/open" && request.method === "GET") {
       const html = `<!DOCTYPE html>
