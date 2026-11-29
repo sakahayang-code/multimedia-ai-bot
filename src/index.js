@@ -1624,7 +1624,7 @@ async function createDokuPaymentInvoice(env, params, workerOrigin) {
   };
 }
 
-async function fulfillTransaction(env, invoiceNumber, paymentMethod = "Multimediatama QRIS") {
+async function fulfillTransaction(env, invoiceNumber, paymentMethod = "Multimediatama QRIS", options = {}) {
   try {
     await env.DB.prepare(`
       CREATE TABLE IF NOT EXISTS transactions (
@@ -1678,26 +1678,21 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "Multimedi
         } catch {}
       }
 
-      // Sinkronkan paket berdasarkan kuota atau nominal harga yang dibayarkan
-      let matchedPkg = null;
-      if (quotaToAdd > 0) {
-        matchedPkg = packages.find(p => Number(p.quota) === quotaToAdd);
-      }
-      if (!matchedPkg && amt > 0) {
-        matchedPkg = packages.find(p => Math.abs(Number(p.price) - amt) <= 1000);
-      }
-      if (!matchedPkg && packages.length > 0 && amt > 0) {
-        matchedPkg = [...packages].sort((a, b) => Math.abs(Number(a.price) - amt) - Math.abs(Number(b.price) - amt))[0];
-      }
-
-      if (matchedPkg) {
-        quotaToAdd = matchedPkg.quota;
-        packageLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan AI)`;
-      } else {
-        if (!quotaToAdd || quotaToAdd <= 0) {
-          quotaToAdd = Math.max(50, Math.floor(amt / 200));
+      // Hanya cari paket fallback jika quotaToAdd belum ditentukan dari pesanan
+      if (!quotaToAdd || quotaToAdd <= 0) {
+        let matchedPkg = null;
+        if (amt > 0) {
+          matchedPkg = packages.find(p => Math.abs(Number(p.price) - amt) <= 1000);
         }
-        if (!packageLabel) {
+        if (!matchedPkg && packages.length > 0 && amt > 0) {
+          matchedPkg = [...packages].sort((a, b) => Math.abs(Number(a.price) - amt) - Math.abs(Number(b.price) - amt))[0];
+        }
+
+        if (matchedPkg) {
+          quotaToAdd = matchedPkg.quota;
+          packageLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan AI)`;
+        } else {
+          quotaToAdd = Math.max(50, Math.floor(amt / 200));
           packageLabel = `${quotaToAdd} Kuota Pesan AI`;
         }
       }
@@ -1718,10 +1713,12 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "Multimedi
         `🚀 *Bonus kuota tambahan sebesar +${quotaToAdd} Pesan AI* telah otomatis diaktifkan di akun Anda!\n` +
         `Kuota ini tanpa batas kadaluarsa dan otomatis digunakan setiap kali kuota harian gratis Anda habis. Ketik /kuota atau /usage untuk memeriksa sisa kuota. Selamat berkarya! 🙏`;
 
-      if (trans.platform === "whatsapp") {
-        await sendWaText(env, trans.user_id, successMsg);
-      } else {
-        await sendText(env, trans.user_id, successMsg);
+      if (!options.skipNotification) {
+        if (trans.platform === "whatsapp") {
+          await sendWaText(env, trans.user_id, successMsg);
+        } else {
+          await sendText(env, trans.user_id, successMsg);
+        }
       }
 
       await broadcastToAdmins(env,
@@ -1953,33 +1950,49 @@ function extractJsonFromText(rawText) {
   return null;
 }
 
-function isDanaRecipientMatch(extractedName, extractedNumber, targetName, targetNumber) {
+function isDanaRecipientMatch(extractedName, extractedNumber, targetName, targetNumber, paymentMethod = "") {
   const normTargetNum = (targetNumber || "").replace(/\D/g, "");
-  const targetSuffix = normTargetNum.slice(-4);
-  const targetPrefix = normTargetNum.slice(0, 4);
-
+  const targetSuffix = normTargetNum.slice(-4); // e.g. "6057"
   const normExtractedNum = (extractedNumber || "").replace(/[^0-9*]/g, "");
 
+  const normTargetName = (targetName || "").toLowerCase().replace(/[^a-z0-9]/g, " ").trim();
+  const normExtractedName = (extractedName || "").toLowerCase().replace(/[^a-z0-9]/g, " ").trim();
+
+  // 1. Deteksi rekening bank reguler (NON-DANA)
+  // Jika nomor rekening tujuan berupa rekening bank non-DANA (misal BJB 00123... / 8+ digit angka yang bukan 6057)
   if (normExtractedNum) {
-    if (normTargetNum && (normExtractedNum.includes(normTargetNum) || normTargetNum.includes(normExtractedNum))) {
-      return true;
-    }
-    if (targetPrefix && targetSuffix && normExtractedNum.startsWith(targetPrefix) && normExtractedNum.endsWith(targetSuffix)) {
-      return true;
+    const rawDigits = normExtractedNum.replace(/\*/g, "");
+    if (rawDigits.length >= 8 && !rawDigits.endsWith(targetSuffix) && !rawDigits.includes(normTargetNum)) {
+      return false;
     }
   }
 
-  const normTargetName = (targetName || "").toLowerCase().replace(/[^a-z0-9]/g, " ");
-  const normExtractedName = (extractedName || "").toLowerCase().replace(/[^a-z0-9]/g, " ");
+  // 2. Validasi Nama Penerima:
+  // Untuk "Muhdir Abdillah", harus ada kata "muhdir" DAN ("abdillah" ATAU sensor "a***" / "abdi" / "a." / "a")
+  let nameMatches = false;
+  if (normExtractedName) {
+    const words = normTargetName.split(/\s+/).filter(w => w.length >= 3);
+    const firstName = words[0] || "muhdir";
+    const lastName = words[1] || "abdillah";
 
-  const targetWords = normTargetName.split(/\s+/).filter(w => w.length >= 3);
-  for (const word of targetWords) {
-    if (normExtractedName.includes(word)) {
-      return true;
+    const hasFirst = normExtractedName.includes(firstName);
+    const hasLast =
+      normExtractedName.includes(lastName) ||
+      normExtractedName.includes("abdi") ||
+      normExtractedName.includes(" a ") ||
+      normExtractedName.includes(" a*") ||
+      normExtractedName.includes(" a.") ||
+      normExtractedName.endsWith(" a") ||
+      normExtractedName.endsWith(" a*");
+
+    if (hasFirst && hasLast) {
+      nameMatches = true;
+    } else if (hasFirst && !normExtractedName.includes(" ")) {
+      nameMatches = true;
     }
   }
 
-  return false;
+  return nameMatches;
 }
 
 function base64ToUint8Array(base64) {
@@ -1992,13 +2005,28 @@ function base64ToUint8Array(base64) {
   return bytes;
 }
 
-async function verifyPaymentReceiptWithAI(env, fileBytes, mimeType, danaConfig) {
+async function verifyPaymentReceiptWithAI(env, fileBytes, mimeType, danaConfig, expectedOptions = {}) {
+  const todayStr = expectedOptions.todayDate || new Intl.DateTimeFormat("id-ID", {
+    timeZone: "Asia/Jakarta",
+    day: "numeric",
+    month: "long",
+    year: "numeric"
+  }).format(new Date());
+
+  const expectedAmountInfo = expectedOptions.expectedAmount
+    ? `- Nominal Tagihan Invoice: Rp ${Number(expectedOptions.expectedAmount).toLocaleString("id-ID")}`
+    : (expectedOptions.allowedAmounts && expectedOptions.allowedAmounts.length > 0
+        ? `- Pilihan Nominal Paket Resmi: ${expectedOptions.allowedAmounts.map(a => "Rp " + Number(a).toLocaleString("id-ID")).join(", ")}`
+        : "- Nominal harus sesuai paket resmi");
+
   const systemPrompt =
-    `Anda adalah sistem verifikasi bukti transfer e-wallet (DANA / QRIS / Transfer Bank) otomatis untuk bot kuota pesan AI.\n\n` +
-    `DATA REKENING DANA RESMI PEMILIK BOT:\n` +
+    `Anda adalah sistem verifikasi bukti transfer e-wallet (DANA / Bank ke DANA) yang SANGAT KETAT, KRITIS, DAN ANTI-FRAUD untuk bot kuota pesan AI.\n\n` +
+    `DATA RESMI BOT MULTIMEDIATAMA:\n` +
     `- Nomor HP DANA Resmi: "${danaConfig.number}"\n` +
-    `- Nama Penerima Resmi: "${danaConfig.name}"\n\n` +
-    `Tugas Anda adalah membaca gambar secara akurat dan mengembalikan analisis HANYA dalam format JSON valid tanpa penjelasan markdown atau obrolan tambahan:\n` +
+    `- Nama Penerima Resmi: "${danaConfig.name}" (di aplikasi DANA sering disensor "Muhdir A***")\n` +
+    `- Tanggal Hari Ini (WIB): "${todayStr}"\n` +
+    `${expectedAmountInfo}\n\n` +
+    `Tugas Anda adalah membaca gambar bukti transfer secara akurat dan mengembalikan analisis HANYA dalam format JSON valid:\n` +
     `{\n` +
     `  "is_payment_receipt": boolean,\n` +
     `  "status": "SUCCESS" | "PENDING" | "FAILED" | "UNKNOWN",\n` +
@@ -2008,23 +2036,27 @@ async function verifyPaymentReceiptWithAI(env, fileBytes, mimeType, danaConfig) 
     `  "reference_id": string,\n` +
     `  "transaction_date": string,\n` +
     `  "payment_method": string,\n` +
+    `  "is_dana_destination": boolean,\n` +
     `  "recipient_match": boolean,\n` +
+    `  "is_date_today": boolean,\n` +
+    `  "is_amount_match": boolean,\n` +
     `  "is_valid": boolean,\n` +
     `  "rejection_reason": string | null\n` +
     `}\n\n` +
-    `Panduan Analisis:\n` +
-    `1. is_payment_receipt: true jika gambar merupakan struk bukti transfer atau tangkapan layar pembayaran aplikasi e-wallet / m-banking. false jika ini foto selain struk pembayaran (misalnya foto orang, foto hewan, meme, gambar dokumen umum, diagram, dll).\n` +
-    `2. status: "SUCCESS" jika transaksi tertulis Berhasil, Sukses, Transaksi Berhasil, Success, atau ada tanda centang hijau transfer selesai di DANA/bank. Jika masih diproses/menunggu set "PENDING", jika gagal/batal set "FAILED".\n` +
-    `3. amount: integer murni nominal uang yang ditransfer (misal: 10000, 25000, 50000, 60000). Jika tidak terbaca atau 0 tulis 0.\n` +
-    `4. recipient_name & recipient_number: ekstrak nama dan nomor akun tujuan yang tertera pada bukti transfer.\n` +
-    `5. reference_id: nomor transaksi, nomor referensi DANA, ID transaksi, atau kode unik transaksi yang tertera di struk. Wajib dicatat.\n` +
-    `6. recipient_match: true jika penerima di struk cocok dengan "${danaConfig.name}" ATAU "${danaConfig.number}". Catatan: Di aplikasi DANA nama sering disensor sebagian seperti "Muhdir A***" atau nomor "0853****6057", ini tetap SAH dan bernilai true.\n` +
-    `7. is_valid: bernilai true HANYA JIKA is_payment_receipt=true, status="SUCCESS", amount > 0, dan (recipient_match=true atau nama/nomor cocok).\n` +
-    `8. rejection_reason: berikan alasan jelas dalam bahasa Indonesia jika is_valid=false pada gambar struk (contoh: "Rekening tujuan tidak sesuai", "Status transaksi belum berhasil", "Nominal tidak terbaca").`;
+    `ATURAN VERIFIKASI KETAT & ANTI-FRAUD (WAJIB DIPATUHI):\n` +
+    `1. is_payment_receipt: true HANYA jika gambar adalah bukti transfer pembayaran (aplikasi DANA, m-Banking transfer ke DANA, atau struk transfer). Jika gambar berupa saldo akun, foto diri, invoice pemesanan yang belum dibayar, tangkapan layar chat, atau dokumen selain bukti bayar, set false.\n` +
+    `2. status: "SUCCESS" jika transaksi tertulis Berhasil, Sukses, Transaksi Berhasil, Success, atau centang hijau transfer selesai. Jika Tertunda, Masih Diproses, Menunggu, atau Gagal, set sesuai dan is_valid: false.\n` +
+    `3. is_dana_destination & recipient_match (SANGAT KRITIS):\n` +
+    `   - Tujuan transfer HARUS akun DANA resmi bot: nama "${danaConfig.name}" dan nomor "${danaConfig.number}" (atau VA Top Up DANA yang berakhiran "6057").\n` +
+    `   - JIKA struk adalah transfer antar rekening bank biasa (misal Rekening Bank BJB, Rekening BCA, Rekening BRI ke sesama rekening bank biasa bukan DANA), MAKA BUKAN DANA! Set is_dana_destination: false, recipient_match: false, is_valid: false, rejection_reason: "Rekening tujuan pada struk bukan akun DANA resmi bot (${danaConfig.number})".\n` +
+    `4. is_date_today: Tanggal transaksi pada struk WAJIB tanggal hari ini (${todayStr}). Jika struk bertanggal kemarin, bulan lalu, atau tahun lalu, set is_date_today: false, is_valid: false, rejection_reason: "Bukti transfer sudah kadaluarsa (bukan transaksi hari ini)".\n` +
+    `5. is_amount_match: Nominal pada struk HARUS cocok dengan tagihan/paket resmi. Jika ada selisih besar (misal tagihan 5.000 tapi struk 1.800.000 atau sebaliknya), set is_amount_match: false, is_valid: false, rejection_reason: "Nominal transfer tidak sesuai tagihan".\n` +
+    `6. reference_id: Ekstrak nomor referensi, nomor transaksi, atau ID transaksi resmi dari struk. Wajib ada minimal 6 karakter. Jika tidak ada ID transaksi, is_valid: false.\n` +
+    `7. is_valid: Bernilai true HANYA JIKA is_payment_receipt=true, status="SUCCESS", is_dana_destination=true, recipient_match=true, is_date_today=true, is_amount_match=true, dan reference_id valid.`;
 
   try {
     const rawAnswer = await askGemini(env, {
-      prompt: "Analisis struk pembayaran ini dan berikan output JSON sesuai instruksi.",
+      prompt: "Analisis struk pembayaran ini secara ketat dan berikan output JSON sesuai instruksi.",
       systemPrompt,
       media: {
         bytes: fileBytes,
@@ -2063,13 +2095,39 @@ async function handleIncomingPaymentReceipt(env, chatId, userId, user, admin, me
     const caption = (message.caption || "").toLowerCase();
     const hasReceiptKeywords = /bukti|transfer|dana|struk|bayar|lunas|topup|kuota/i.test(caption);
 
+    // Cari transaksi pending terakhir dari pengguna ini di Telegram
+    let pendingTrans = null;
+    try {
+      pendingTrans = await env.DB.prepare(`
+        SELECT * FROM transactions
+        WHERE user_id = ? AND platform = 'telegram' AND status = 'PENDING' AND transaction_type = 'QUOTA'
+        ORDER BY created_at DESC LIMIT 1
+      `).bind(userId).first();
+    } catch {}
+
+    const packages = await getQuotaPackages(env);
+    const allowedAmounts = packages.map(p => Number(p.price));
+    const todayDateStr = new Intl.DateTimeFormat("id-ID", {
+      timeZone: userTz || "Asia/Jakarta",
+      day: "numeric",
+      month: "long",
+      year: "numeric"
+    }).format(new Date());
+
+    const expectedOptions = {
+      expectedAmount: pendingTrans ? Number(pendingTrans.amount) : null,
+      packageLabel: pendingTrans?.items_json ? (JSON.parse(pendingTrans.items_json).package || null) : null,
+      allowedAmounts,
+      todayDate: todayDateStr
+    };
+
     // Kirim feedback bahwa sistem sedang membaca gambar
     await telegram(env, "sendChatAction", { chat_id: chatId, action: "typing" });
 
     const file = await getTelegramFile(env, fileId);
     if (!file || !file.bytes) return false;
 
-    const analysis = await verifyPaymentReceiptWithAI(env, file.bytes, mimeType, danaConfig);
+    const analysis = await verifyPaymentReceiptWithAI(env, file.bytes, mimeType, danaConfig, expectedOptions);
     if (!analysis) return false;
 
     // Jika BUKAN struk pembayaran sama sekali dan pengguna tidak sedang dalam mode upload struk:
@@ -2089,27 +2147,30 @@ async function handleIncomingPaymentReceipt(env, chatId, userId, user, admin, me
     await ensureReceiptVerificationsTable(env);
     await clearAllUserStates(env, userId);
 
-    // 1. Cek kecocokan nama & nomor penerima (fallback check di kode)
-    const codeMatch = isDanaRecipientMatch(analysis.recipient_name, analysis.recipient_number, danaConfig.name, danaConfig.number);
-    const isRecipientOk = analysis.recipient_match || codeMatch;
-
-    // 2. Cek Anti-Fraud / Duplikasi Nomor Referensi
+    // 1. Cek Anti-Fraud / Duplikasi Nomor Referensi
     const cleanRef = (analysis.reference_id || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
-    if (cleanRef && cleanRef.length >= 6) {
-      const existingRef = await env.DB.prepare("SELECT * FROM receipt_verifications WHERE reference_id = ?").bind(cleanRef).first();
-      if (existingRef) {
-        await sendText(env, chatId,
-          `⛔ *Bukti Pembayaran Sudah Pernah Digunakan!*\n\n` +
-          `• *No. Referensi:* \`${cleanRef}\`\n` +
-          `• *Nominal:* *Rp ${Number(analysis.amount || 0).toLocaleString("id-ID")}*\n\n` +
-          `Sistem mencatat bahwa bukti pembayaran ini sudah pernah diverifikasi sebelumnya pada sistem kami. Setiap struk pembayaran hanya dapat digunakan satu kali.\n\n` +
-          `Jika Anda merasa ini kekeliruan, silakan hubungi admin bot.`
-        );
-        return true;
-      }
+    if (!cleanRef || cleanRef.length < 6 || cleanRef === "UNKNOWN" || cleanRef.startsWith("REFUNKNOWN")) {
+      await sendText(env, chatId,
+        "⚠️ *Nomor Referensi Transaksi Tidak Terbaca*\n\n" +
+        "AI tidak dapat mendeteksi nomor referensi atau ID transaksi yang jelas pada struk ini.\n\n" +
+        "Pastikan seluruh bagian struk terlihat jelas, tidak terpotong, dan tidak buram."
+      );
+      return true;
     }
 
-    // 3. Validasi Status Transaksi
+    const existingRef = await env.DB.prepare("SELECT * FROM receipt_verifications WHERE reference_id = ?").bind(cleanRef).first();
+    if (existingRef) {
+      await sendText(env, chatId,
+        `⛔ *Bukti Pembayaran Sudah Pernah Digunakan!*\n\n` +
+        `• *No. Referensi:* \`${cleanRef}\`\n` +
+        `• *Nominal:* *Rp ${Number(analysis.amount || 0).toLocaleString("id-ID")}*\n\n` +
+        `Sistem mencatat bahwa bukti pembayaran ini sudah pernah diverifikasi sebelumnya pada sistem kami. Setiap struk pembayaran hanya dapat digunakan satu kali.\n\n` +
+        `Jika Anda merasa ini kekeliruan, silakan hubungi admin bot.`
+      );
+      return true;
+    }
+
+    // 2. Validasi Status Transaksi
     const isStatusOk = analysis.status === "SUCCESS" || (analysis.is_valid && analysis.status !== "FAILED");
     if (!isStatusOk) {
       const statusIndo = analysis.status === "PENDING" ? "Tertunda / Masih Diproses" : (analysis.status === "FAILED" ? "Gagal / Dibatalkan" : "Tidak Valid");
@@ -2122,13 +2183,25 @@ async function handleIncomingPaymentReceipt(env, chatId, userId, user, admin, me
       return true;
     }
 
-    // 4. Validasi Penerima
-    if (!isRecipientOk) {
+    // 3. Validasi Tanggal Transaksi (Wajib Hari Ini)
+    if (analysis.is_date_today === false) {
+      await sendText(env, chatId,
+        `❌ *Bukti Transfer Sudah Kedaluwarsa*\n\n` +
+        `• *Tanggal di Struk:* ${analysis.transaction_date || "Bukan hari ini"}\n` +
+        `• *Tanggal Hari Ini:* ${todayDateStr}\n\n` +
+        `Sistem hanya menerima bukti transfer yang dilakukan pada hari ini (${todayDateStr}). Transaksi dari hari kemarin atau waktu yang lalu tidak dapat digunakan.`
+      );
+      return true;
+    }
+
+    // 4. Validasi Penerima (SANGAT KETAT)
+    const codeMatch = isDanaRecipientMatch(analysis.recipient_name, analysis.recipient_number, danaConfig.name, danaConfig.number, analysis.payment_method);
+    if (analysis.is_dana_destination === false || !analysis.recipient_match || !codeMatch) {
       await sendText(env, chatId,
         `❌ *Rekening Tujuan Tidak Sesuai*\n\n` +
-        `• *Tujuan di Struk:* ${analysis.recipient_name || "-"} (${analysis.recipient_number || "-"})\n` +
-        `• *Rekening Resmi Bot:* *${danaConfig.name}* (\`${danaConfig.number}\`)\n\n` +
-        `Pembayaran harus ditujukan ke akun DANA resmi bot di atas. Silakan periksa kembali transaksi Anda.`
+        `• *Tujuan di Struk:* ${analysis.recipient_name || "-"} (${analysis.recipient_number || analysis.payment_method || "-"})\n` +
+        `• *Rekening Resmi Bot:* Akun DANA *${danaConfig.name}* (\`${danaConfig.number}\`)\n\n` +
+        `Pembayaran harus ditujukan ke akun DANA resmi bot di atas (bukan transfer ke rekening bank biasa). Silakan periksa kembali transaksi Anda.`
       );
       return true;
     }
@@ -2146,43 +2219,50 @@ async function handleIncomingPaymentReceipt(env, chatId, userId, user, admin, me
 
     // 6. Tentukan Paket Kuota & Fulfill Transaksi
     let targetInvoice = null;
-    let pendingTrans = null;
-    try {
-      pendingTrans = await env.DB.prepare(`
-        SELECT * FROM transactions
-        WHERE user_id = ? AND platform = 'telegram' AND status = 'PENDING' AND transaction_type = 'QUOTA'
-        ORDER BY created_at DESC LIMIT 1
-      `).bind(userId).first();
-    } catch {}
-
-    const packages = await getQuotaPackages(env);
-    let matchedPkg = packages.find(p => Math.abs(Number(p.price) - amountTransferred) <= 1000);
-    if (!matchedPkg && packages.length > 0) {
-      matchedPkg = [...packages].sort((a, b) => Math.abs(Number(a.price) - amountTransferred) - Math.abs(Number(b.price) - amountTransferred))[0];
-    }
-
-    if (pendingTrans && Math.abs(Number(pendingTrans.amount) - amountTransferred) <= 1000) {
-      targetInvoice = pendingTrans.invoice_number;
-    }
-
     let quotaToAdd = 50;
     let packageLabel = "50 Kuota Pesan AI";
-    if (matchedPkg) {
-      quotaToAdd = matchedPkg.quota;
-      packageLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan AI)`;
-    } else if (pendingTrans && pendingTrans.items_json) {
+
+    if (pendingTrans) {
+      const expectedAmt = Number(pendingTrans.amount || 0);
+      if (Math.abs(amountTransferred - expectedAmt) > 500) {
+        let pendingPkgName = "Paket Kuota";
+        try {
+          const pObj = JSON.parse(pendingTrans.items_json);
+          if (pObj.package) pendingPkgName = pObj.package;
+        } catch {}
+        await sendText(env, chatId,
+          `❌ *Nominal Bukti Transfer Tidak Sesuai Tagihan*\n\n` +
+          `• *No. Invoice:* \`${pendingTrans.invoice_number}\`\n` +
+          `• *Paket Dipesan:* *${pendingPkgName}*\n` +
+          `• *Tagihan Invoice:* *Rp ${expectedAmt.toLocaleString("id-ID")}*\n` +
+          `• *Terdeteksi di Struk:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n\n` +
+          `Nominal yang Anda transfer berbeda dengan jumlah tagihan invoice di atas. Sistem menolak bukti transfer ini demi keamanan data transaksi.\n\n` +
+          `💡 Ketik /topup jika Anda ingin membuat pesanan paket baru yang sesuai.`
+        );
+        return true;
+      }
+      targetInvoice = pendingTrans.invoice_number;
       try {
         const itemObj = JSON.parse(pendingTrans.items_json);
-        if (itemObj.quota) quotaToAdd = Number(itemObj.quota);
-        if (itemObj.package) packageLabel = itemObj.package;
+        quotaToAdd = Number(itemObj.quota || 0);
+        packageLabel = itemObj.package || `${quotaToAdd} Kuota Pesan AI`;
       } catch {}
     } else {
-      quotaToAdd = Math.max(50, Math.floor(amountTransferred / 200));
-      packageLabel = `${quotaToAdd} Kuota Pesan AI`;
-    }
+      const matchedPkg = packages.find(p => Math.abs(Number(p.price) - amountTransferred) <= 100);
+      if (!matchedPkg) {
+        await sendText(env, chatId,
+          `❌ *Nominal Tidak Sesuai Pilihan Paket Resmi*\n\n` +
+          `• *Terdeteksi di Struk:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n\n` +
+          `Nominal transfer Anda tidak sesuai dengan paket resmi kuota AI Multimediatama:\n` +
+          packages.map(p => `• *${p.name}:* Rp ${Number(p.price).toLocaleString("id-ID")} (${p.quota} Kuota)`).join("\n") + `\n\n` +
+          `Silakan buat pesanan terlebih dahulu melalui menu /topup.`
+        );
+        return true;
+      }
+      targetInvoice = `INV-Q-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+      quotaToAdd = matchedPkg.quota;
+      packageLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan AI)`;
 
-    if (!targetInvoice) {
-      targetInvoice = `INV-DANA-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
       await env.DB.prepare(`
         INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json)
         VALUES (?, ?, ?, 'telegram', ?, ?, ?, 'PENDING', 'QUOTA', ?)
@@ -2197,11 +2277,11 @@ async function handleIncomingPaymentReceipt(env, chatId, userId, user, admin, me
       ).run();
     }
 
-    // Fulfill transaksi (menambahkan kuota ke database & notifikasi admin)
-    await fulfillTransaction(env, targetInvoice, `DANA Transfer AI (${cleanRef || "Valid"})`);
+    // Fulfill transaksi (dengan skipNotification agar tidak ada balasan ganda)
+    await fulfillTransaction(env, targetInvoice, `DANA Transfer AI (${cleanRef})`, { skipNotification: true });
 
     // Catat ke tabel receipt_verifications untuk proteksi anti-fraud
-    const recordRef = cleanRef || `REF-${Date.now()}-${userId}`;
+    const recordRef = cleanRef;
     await env.DB.prepare(`
       INSERT INTO receipt_verifications (id, reference_id, invoice_number, user_id, platform, amount, raw_ai_response)
       VALUES (?, ?, ?, ?, 'telegram', ?, ?)
@@ -2217,17 +2297,20 @@ async function handleIncomingPaymentReceipt(env, chatId, userId, user, admin, me
 
     // Ambil status sisa kuota terbaru
     const effective = await getEffectiveUserLimit(env, userId);
+    const totalQuotaDisplay = (effective.isUnlimited || effective.limit === -1)
+      ? "Unlimited / Tanpa Batas (Admin)"
+      : `${effective.limit} Pesan`;
 
     await sendText(env, chatId,
-      `🎉 *BUKTI TRANSFER DANA TERVERIFIKASI OTOMATIS!* 💎\n\n` +
-      `AI Gemini telah memverifikasi bukti pembayaran Anda dengan sukses:\n\n` +
+      `🎉 *BUKTI PEMBAYARAN TERVERIFIKASI RESMI!* 💎\n\n` +
+      `AI telah memverifikasi bukti pembayaran Anda dengan sukses:\n\n` +
       `• *No. Invoice:* \`${targetInvoice}\`\n` +
       `• *No. Referensi / Trx:* \`${recordRef}\`\n` +
       `• *Penerima:* *${danaConfig.name}* (\`${danaConfig.number}\`)\n` +
       `• *Nominal Transfer:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n` +
       `• *Paket:* ${packageLabel}\n` +
       `• *Bonus Kuota:* *+${quotaToAdd} Pesan AI*\n` +
-      `• *Total Kuota Tersedia:* *${effective.limit} Pesan*\n` +
+      `• *Total Kuota Tersedia:* *${totalQuotaDisplay}*\n` +
       `• *Status:* ✅ *LUNAS & AKTIF*\n\n` +
       `🚀 Kuota pesan Anda telah ditambahkan tanpa masa kadaluarsa dan langsung dapat digunakan sekarang juga. Terima kasih atas dukungan Anda! 🙏`,
       {
@@ -3338,33 +3421,77 @@ async function handleWhatsAppMessage(env, payload, origin) {
     if (payload.image && payload.image.base64) {
       try {
         const danaConfig = await getDanaConfig(env);
+        const waUserId = "wa:" + (fromPhone || incomingLid || effectivePhone);
+
+        // 1. Cari transaksi pending terakhir dari pengguna ini di WhatsApp
+        const pendingTrans = await env.DB.prepare(`
+          SELECT * FROM transactions
+          WHERE (user_id = ? OR customer_phone = ? OR customer_phone = ? OR user_id = ?)
+            AND platform = 'whatsapp'
+            AND status = 'PENDING'
+            AND transaction_type = 'QUOTA'
+          ORDER BY created_at DESC LIMIT 1
+        `).bind(waUserId, fromPhone, effectivePhone, fromPhone).first();
+
+        const packages = await getQuotaPackages(env);
+        const allowedAmounts = packages.map(p => Number(p.price));
+        const todayDateStr = new Intl.DateTimeFormat("id-ID", {
+          timeZone: "Asia/Jakarta",
+          day: "numeric",
+          month: "long",
+          year: "numeric"
+        }).format(new Date());
+
+        const expectedOptions = {
+          expectedAmount: pendingTrans ? Number(pendingTrans.amount) : null,
+          packageLabel: pendingTrans?.items_json ? (JSON.parse(pendingTrans.items_json).package || null) : null,
+          allowedAmounts,
+          todayDate: todayDateStr
+        };
+
         const fileBytes = base64ToUint8Array(payload.image.base64);
         const mimeType = payload.image.mimeType || "image/jpeg";
-        const analysis = await verifyPaymentReceiptWithAI(env, fileBytes, mimeType, danaConfig);
+        const analysis = await verifyPaymentReceiptWithAI(env, fileBytes, mimeType, danaConfig, expectedOptions);
 
         const captionText = (payload.text || "").toLowerCase();
         const hasReceiptKeywords = /bukti|transfer|dana|struk|bayar|lunas|topup|kuota|bjb|bca|bni|bri|mandiri/i.test(captionText);
 
-        if (analysis && analysis.is_payment_receipt) {
+        if (!analysis || !analysis.is_payment_receipt) {
+          if (hasReceiptKeywords || !text || text.includes("[BUKTI_PEMBAYARAN_GAMBAR]")) {
+            return (
+              `⚠️ *Gambar tidak terdeteksi sebagai bukti transfer pembayaran DANA.*\n\n` +
+              `AI tidak menemukan rincian transaksi pembayaran yang sah pada gambar ini.\n\n` +
+              `💡 *Panduan:*\n` +
+              `• Pastikan gambar adalah screenshot struk bukti transfer atau m-banking yang jelas.\n` +
+              `• Pastikan nama penerima (*${danaConfig.name}*), status berhasil, dan nominal transfer terlihat jelas.\n` +
+              `• Kirimkan foto asli/screenshot tanpa terpotong.`
+            );
+          }
+        } else {
           await ensureReceiptVerificationsTable(env);
 
-          const codeMatch = isDanaRecipientMatch(analysis.recipient_name, analysis.recipient_number, danaConfig.name, danaConfig.number);
-          const isRecipientOk = analysis.recipient_match || codeMatch;
-
+          // 2. Validasi Nomor Referensi / ID Transaksi
           const cleanRef = (analysis.reference_id || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
-          if (cleanRef && cleanRef.length >= 6) {
-            const existingRef = await env.DB.prepare("SELECT * FROM receipt_verifications WHERE reference_id = ?").bind(cleanRef).first();
-            if (existingRef) {
-              return (
-                `⛔ *Bukti Pembayaran Sudah Pernah Digunakan!*\n\n` +
-                `• *No. Referensi:* \`${cleanRef}\`\n` +
-                `• *Nominal:* *Rp ${Number(analysis.amount || 0).toLocaleString("id-ID")}*\n\n` +
-                `Sistem mencatat bahwa bukti pembayaran ini sudah pernah diverifikasi sebelumnya. Setiap struk pembayaran hanya dapat digunakan satu kali.\n\n` +
-                `Jika Anda merasa ini kekeliruan, silakan hubungi admin.`
-              );
-            }
+          if (!cleanRef || cleanRef.length < 6 || cleanRef === "UNKNOWN" || cleanRef.startsWith("REFUNKNOWN")) {
+            return (
+              `⚠️ *Nomor Referensi Transaksi Tidak Terbaca*\n\n` +
+              `AI tidak dapat mendeteksi nomor referensi atau ID transaksi yang jelas pada struk ini.\n\n` +
+              `Pastikan seluruh bagian struk (terutama No. Transaksi/Referensi) terlihat jelas, tidak terpotong, dan tidak buram.`
+            );
           }
 
+          const existingRef = await env.DB.prepare("SELECT * FROM receipt_verifications WHERE reference_id = ?").bind(cleanRef).first();
+          if (existingRef) {
+            return (
+              `⛔ *Bukti Pembayaran Sudah Pernah Digunakan!*\n\n` +
+              `• *No. Referensi:* \`${cleanRef}\`\n` +
+              `• *Nominal:* *Rp ${Number(analysis.amount || 0).toLocaleString("id-ID")}*\n\n` +
+              `Sistem mencatat bahwa nomor referensi transaksi ini sudah pernah diverifikasi sebelumnya. Setiap bukti pembayaran hanya dapat digunakan satu kali.\n\n` +
+              `Jika Anda merasa ini kekeliruan, silakan hubungi admin.`
+            );
+          }
+
+          // 3. Validasi Status Transaksi
           const isStatusOk = analysis.status === "SUCCESS" || (analysis.is_valid && analysis.status !== "FAILED");
           if (!isStatusOk) {
             const statusIndo = analysis.status === "PENDING" ? "Tertunda / Masih Diproses" : (analysis.status === "FAILED" ? "Gagal / Dibatalkan" : "Tidak Valid");
@@ -3376,15 +3503,28 @@ async function handleWhatsAppMessage(env, payload, origin) {
             );
           }
 
-          if (!isRecipientOk) {
+          // 4. Validasi Tanggal Transaksi (Wajib Hari Ini)
+          if (analysis.is_date_today === false) {
             return (
-              `❌ *Rekening Tujuan Tidak Sesuai*\n\n` +
-              `• *Tujuan di Struk:* ${analysis.recipient_name || "-"} (${analysis.recipient_number || "-"})\n` +
-              `• *Rekening Resmi Bot:* *${danaConfig.name}* (\`${danaConfig.number}\`)\n\n` +
-              `Pembayaran harus ditujukan ke akun DANA resmi bot di atas. Silakan periksa kembali transaksi Anda.`
+              `❌ *Bukti Transfer Sudah Kedaluwarsa*\n\n` +
+              `• *Tanggal di Struk:* ${analysis.transaction_date || "Bukan hari ini"}\n` +
+              `• *Tanggal Hari Ini:* ${todayDateStr}\n\n` +
+              `Sistem hanya menerima bukti transfer yang dilakukan pada hari ini (${todayDateStr}). Transaksi dari hari kemarin atau waktu yang lalu tidak dapat digunakan.`
             );
           }
 
+          // 5. Validasi Akun Penerima & Metode DANA (SANGAT KETAT)
+          const codeMatch = isDanaRecipientMatch(analysis.recipient_name, analysis.recipient_number, danaConfig.name, danaConfig.number, analysis.payment_method);
+          if (analysis.is_dana_destination === false || !analysis.recipient_match || !codeMatch) {
+            return (
+              `❌ *Rekening Tujuan Tidak Sesuai*\n\n` +
+              `• *Tujuan di Struk:* ${analysis.recipient_name || "-"} (${analysis.recipient_number || analysis.payment_method || "-"})\n` +
+              `• *Rekening Resmi Bot:* Akun DANA *${danaConfig.name}* (\`${danaConfig.number}\`)\n\n` +
+              `Pembayaran harus ditujukan ke akun DANA resmi bot di atas (bukan transfer ke rekening bank biasa). Silakan periksa kembali transaksi Anda.`
+            );
+          }
+
+          // 6. Validasi Nominal & Kesesuaian Tagihan Invoice
           const amountTransferred = Number(analysis.amount) || 0;
           if (amountTransferred < 1000) {
             return (
@@ -3394,47 +3534,69 @@ async function handleWhatsAppMessage(env, payload, origin) {
             );
           }
 
-          const waUserId = "wa:" + (fromPhone || incomingLid || effectivePhone);
-          const packages = await getQuotaPackages(env);
-          let matchedPkg = packages.find(p => Math.abs(Number(p.price) - amountTransferred) <= 1000);
+          let targetInvoice = null;
+          let quotaToAdd = 0;
+          let packageLabel = "";
 
-          let quotaToAdd = 50;
-          let packageLabel = "50 Kuota Pesan AI";
-          if (matchedPkg) {
+          if (pendingTrans) {
+            const expectedAmt = Number(pendingTrans.amount || 0);
+            if (Math.abs(amountTransferred - expectedAmt) > 500) {
+              let pendingPkgName = "Paket Kuota";
+              try {
+                const pObj = JSON.parse(pendingTrans.items_json);
+                if (pObj.package) pendingPkgName = pObj.package;
+              } catch {}
+              return (
+                `❌ *Nominal Bukti Transfer Tidak Sesuai Tagihan*\n\n` +
+                `• *No. Invoice:* \`${pendingTrans.invoice_number}\`\n` +
+                `• *Paket Dipesan:* *${pendingPkgName}*\n` +
+                `• *Tagihan Invoice:* *Rp ${expectedAmt.toLocaleString("id-ID")}*\n` +
+                `• *Terdeteksi di Struk:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n\n` +
+                `Nominal yang Anda transfer berbeda dengan jumlah tagihan invoice di atas. Sistem menolak bukti transfer ini demi keamanan data transaksi.\n\n` +
+                `💡 Ketik *topup* jika Anda ingin membuat pesanan paket baru yang sesuai.`
+              );
+            }
+            targetInvoice = pendingTrans.invoice_number;
+            try {
+              const itemObj = JSON.parse(pendingTrans.items_json);
+              quotaToAdd = Number(itemObj.quota || 0);
+              packageLabel = itemObj.package || `${quotaToAdd} Kuota Pesan AI`;
+            } catch {}
+          } else {
+            // Jika tidak ada invoice pending, cek apakah nominal cocok persis dengan salah satu paket resmi
+            const matchedPkg = packages.find(p => Math.abs(Number(p.price) - amountTransferred) <= 100);
+            if (!matchedPkg) {
+              return (
+                `❌ *Nominal Tidak Sesuai Pilihan Paket Resmi*\n\n` +
+                `• *Terdeteksi di Struk:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n\n` +
+                `Nominal transfer Anda tidak sesuai dengan paket resmi kuota AI Multimediatama:\n` +
+                packages.map(p => `• *${p.name}:* Rp ${Number(p.price).toLocaleString("id-ID")} (${p.quota} Kuota)`).join("\n") + `\n\n` +
+                `Silakan buat pesanan terlebih dahulu dengan mengetik *topup* di chat ini.`
+              );
+            }
+            targetInvoice = `INV-Q-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
             quotaToAdd = matchedPkg.quota;
             packageLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan AI)`;
-          } else {
-            const sorted = [...packages].sort((a, b) => Number(a.price) - Number(b.price));
-            const maxPkg = sorted[sorted.length - 1];
-            if (maxPkg && amountTransferred > Number(maxPkg.price)) {
-              const rate = Number(maxPkg.price) / Number(maxPkg.quota);
-              quotaToAdd = Math.max(Number(maxPkg.quota), Math.round(amountTransferred / (rate || 60)));
-              packageLabel = `Paket Kustom (${quotaToAdd} Pesan AI)`;
-            } else {
-              const closest = [...packages].sort((a, b) => Math.abs(Number(a.price) - amountTransferred) - Math.abs(Number(b.price) - amountTransferred))[0];
-              quotaToAdd = closest ? closest.quota : Math.max(50, Math.floor(amountTransferred / 100));
-              packageLabel = closest ? `${closest.name} (${closest.quota} Pesan AI)` : `${quotaToAdd} Kuota Pesan AI`;
-            }
+
+            await env.DB.prepare(`
+              INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json)
+              VALUES (?, ?, ?, 'whatsapp', ?, ?, ?, 'PENDING', 'QUOTA', ?)
+            `).bind(
+              crypto.randomUUID(),
+              targetInvoice,
+              waUserId,
+              pushName,
+              fromPhone || effectivePhone,
+              amountTransferred,
+              JSON.stringify({ package: packageLabel, amount: amountTransferred, quota: quotaToAdd, method: "DANA" })
+            ).run();
           }
 
-          const targetInvoice = `INV-DANA-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+          // 7. Fulfill Transaksi (dengan skipNotification agar tidak ada balasan ganda)
+          await fulfillTransaction(env, targetInvoice, `DANA Transfer AI (${cleanRef})`, { skipNotification: true });
 
-          await env.DB.prepare(`
-            INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json)
-            VALUES (?, ?, ?, 'whatsapp', ?, ?, ?, 'PENDING', 'QUOTA', ?)
-          `).bind(
-            crypto.randomUUID(),
-            targetInvoice,
-            waUserId,
-            pushName,
-            fromPhone || effectivePhone,
-            amountTransferred,
-            JSON.stringify({ package: packageLabel, amount: amountTransferred, quota: quotaToAdd, method: "DANA" })
-          ).run();
-
-          await fulfillTransaction(env, targetInvoice, `DANA Transfer AI (${cleanRef || "Valid"})`);
-
-          const recordRef = cleanRef || `REF-${Date.now()}-${fromPhone || "wa"}`;
+          // 8. Catat nomor referensi ke tabel anti-fraud
+          const recordRef = cleanRef;
           await env.DB.prepare(`
             INSERT INTO receipt_verifications (id, reference_id, invoice_number, user_id, platform, amount, raw_ai_response)
             VALUES (?, ?, ?, ?, 'whatsapp', ?, ?)
@@ -3449,9 +3611,12 @@ async function handleWhatsAppMessage(env, payload, origin) {
           ).run().catch(() => {});
 
           const effective = await getEffectiveUserLimit(env, waUserId);
+          const totalQuotaDisplay = (effective.isUnlimited || effective.limit === -1)
+            ? "Unlimited / Tanpa Batas (Admin)"
+            : `${effective.limit} Pesan`;
 
           return (
-            `🎉 *BUKTI TRANSFER TERVERIFIKASI OTOMATIS!* 💎\n\n` +
+            `🎉 *BUKTI PEMBAYARAN TERVERIFIKASI RESMI!* 💎\n\n` +
             `AI telah memverifikasi bukti pembayaran Anda dengan sukses:\n\n` +
             `• *No. Invoice:* \`${targetInvoice}\`\n` +
             `• *No. Referensi / Trx:* \`${recordRef}\`\n` +
@@ -3459,18 +3624,9 @@ async function handleWhatsAppMessage(env, payload, origin) {
             `• *Nominal Transfer:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n` +
             `• *Paket:* ${packageLabel}\n` +
             `• *Bonus Kuota:* *+${quotaToAdd} Pesan AI*\n` +
-            `• *Total Kuota Tersedia:* *${effective.limit} Pesan*\n` +
+            `• *Total Kuota Tersedia:* *${totalQuotaDisplay}*\n` +
             `• *Status:* ✅ *LUNAS & AKTIF*\n\n` +
-            `🚀 Kuota pesan AI Anda telah ditambahkan tanpa batas kadaluarsa dan siap digunakan di WhatsApp ini. Terima kasih! 🙏`
-          );
-        } else if (hasReceiptKeywords || !text || text.includes("[BUKTI_PEMBAYARAN_GAMBAR]")) {
-          return (
-            `⚠️ *Gambar tidak terdeteksi sebagai bukti transfer pembayaran DANA.*\n\n` +
-            `AI tidak menemukan rincian transaksi pembayaran yang sah pada gambar ini.\n\n` +
-            `💡 *Panduan:*\n` +
-            `• Pastikan gambar adalah screenshot struk bukti transfer atau m-banking yang jelas.\n` +
-            `• Pastikan nama penerima (*${danaConfig.name}*), status berhasil, dan nominal transfer terlihat jelas.\n` +
-            `• Kirimkan foto asli/screenshot tanpa terpotong.`
+            `🚀 Kuota pesan AI Anda telah berhasil ditambahkan dan siap digunakan di WhatsApp ini. Terima kasih! 🙏`
           );
         }
       } catch (receiptErr) {
