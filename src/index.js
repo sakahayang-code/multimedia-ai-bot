@@ -1855,6 +1855,428 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "DOKU QRIS
   }
 }
 
+// --- PENGATURAN REKENING DANA & VERIFIKASI BUKTI BAYAR AI VISION ---
+const DEFAULT_DANA_NUMBER = "085318766057";
+const DEFAULT_DANA_NAME = "Muhdir Abdillah";
+
+async function getDanaConfig(env) {
+  try {
+    if (env.DB) {
+      const numRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'dana_account_number'").first();
+      const nameRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'dana_account_name'").first();
+      const enabledRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'dana_ai_verification_enabled'").first();
+      return {
+        number: (numRow?.value || DEFAULT_DANA_NUMBER).trim(),
+        name: (nameRow?.value || DEFAULT_DANA_NAME).trim(),
+        enabled: enabledRow?.value !== "0"
+      };
+    }
+  } catch (e) {
+    console.error("Gagal getDanaConfig:", e);
+  }
+  return { number: DEFAULT_DANA_NUMBER, name: DEFAULT_DANA_NAME, enabled: true };
+}
+
+async function setDanaConfig(env, number, name, enabled) {
+  try {
+    if (env.DB) {
+      if (number !== undefined && number !== null) {
+        await env.DB.prepare("INSERT INTO settings(key, value) VALUES('dana_account_number', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+          .bind(String(number).trim()).run();
+      }
+      if (name !== undefined && name !== null) {
+        await env.DB.prepare("INSERT INTO settings(key, value) VALUES('dana_account_name', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+          .bind(String(name).trim()).run();
+      }
+      if (enabled !== undefined && enabled !== null) {
+        await env.DB.prepare("INSERT INTO settings(key, value) VALUES('dana_ai_verification_enabled', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+          .bind(enabled ? "1" : "0").run();
+      }
+    }
+    return true;
+  } catch (e) {
+    console.error("Gagal setDanaConfig:", e);
+    return false;
+  }
+}
+
+async function ensureReceiptVerificationsTable(env) {
+  try {
+    if (env.DB) {
+      await env.DB.prepare(`
+        CREATE TABLE IF NOT EXISTS receipt_verifications (
+          id TEXT PRIMARY KEY,
+          reference_id TEXT UNIQUE,
+          invoice_number TEXT,
+          user_id TEXT NOT NULL,
+          platform TEXT NOT NULL DEFAULT 'telegram',
+          amount INTEGER NOT NULL,
+          raw_ai_response TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+      `).run();
+    }
+  } catch (e) {
+    console.error("Gagal inisialisasi tabel receipt_verifications:", e);
+  }
+}
+
+function extractJsonFromText(rawText) {
+  if (!rawText) return null;
+  const clean = rawText.trim();
+  try {
+    return JSON.parse(clean);
+  } catch (e) {}
+
+  const blockMatch = clean.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
+  if (blockMatch) {
+    try {
+      return JSON.parse(blockMatch[1]);
+    } catch (e) {}
+  }
+
+  const start = clean.indexOf("{");
+  const end = clean.lastIndexOf("}");
+  if (start !== -1 && end !== -1 && end > start) {
+    try {
+      return JSON.parse(clean.slice(start, end + 1));
+    } catch (e) {}
+  }
+
+  return null;
+}
+
+function isDanaRecipientMatch(extractedName, extractedNumber, targetName, targetNumber) {
+  const normTargetNum = (targetNumber || "").replace(/\D/g, "");
+  const targetSuffix = normTargetNum.slice(-4);
+  const targetPrefix = normTargetNum.slice(0, 4);
+
+  const normExtractedNum = (extractedNumber || "").replace(/[^0-9*]/g, "");
+
+  if (normExtractedNum) {
+    if (normTargetNum && (normExtractedNum.includes(normTargetNum) || normTargetNum.includes(normExtractedNum))) {
+      return true;
+    }
+    if (targetPrefix && targetSuffix && normExtractedNum.startsWith(targetPrefix) && normExtractedNum.endsWith(targetSuffix)) {
+      return true;
+    }
+  }
+
+  const normTargetName = (targetName || "").toLowerCase().replace(/[^a-z0-9]/g, " ");
+  const normExtractedName = (extractedName || "").toLowerCase().replace(/[^a-z0-9]/g, " ");
+
+  const targetWords = normTargetName.split(/\s+/).filter(w => w.length >= 3);
+  for (const word of targetWords) {
+    if (normExtractedName.includes(word)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+async function verifyPaymentReceiptWithAI(env, fileBytes, mimeType, danaConfig) {
+  const systemPrompt =
+    `Anda adalah sistem verifikasi bukti transfer e-wallet (DANA / QRIS / Transfer Bank) otomatis untuk bot kuota pesan AI.\n\n` +
+    `DATA REKENING DANA RESMI PEMILIK BOT:\n` +
+    `- Nomor HP DANA Resmi: "${danaConfig.number}"\n` +
+    `- Nama Penerima Resmi: "${danaConfig.name}"\n\n` +
+    `Tugas Anda adalah membaca gambar secara akurat dan mengembalikan analisis HANYA dalam format JSON valid tanpa penjelasan markdown atau obrolan tambahan:\n` +
+    `{\n` +
+    `  "is_payment_receipt": boolean,\n` +
+    `  "status": "SUCCESS" | "PENDING" | "FAILED" | "UNKNOWN",\n` +
+    `  "amount": number,\n` +
+    `  "recipient_name": string,\n` +
+    `  "recipient_number": string,\n` +
+    `  "reference_id": string,\n` +
+    `  "transaction_date": string,\n` +
+    `  "payment_method": string,\n` +
+    `  "recipient_match": boolean,\n` +
+    `  "is_valid": boolean,\n` +
+    `  "rejection_reason": string | null\n` +
+    `}\n\n` +
+    `Panduan Analisis:\n` +
+    `1. is_payment_receipt: true jika gambar merupakan struk bukti transfer atau tangkapan layar pembayaran aplikasi e-wallet / m-banking. false jika ini foto selain struk pembayaran (misalnya foto orang, foto hewan, meme, gambar dokumen umum, diagram, dll).\n` +
+    `2. status: "SUCCESS" jika transaksi tertulis Berhasil, Sukses, Transaksi Berhasil, Success, atau ada tanda centang hijau transfer selesai di DANA/bank. Jika masih diproses/menunggu set "PENDING", jika gagal/batal set "FAILED".\n` +
+    `3. amount: integer murni nominal uang yang ditransfer (misal: 10000, 25000, 50000, 60000). Jika tidak terbaca atau 0 tulis 0.\n` +
+    `4. recipient_name & recipient_number: ekstrak nama dan nomor akun tujuan yang tertera pada bukti transfer.\n` +
+    `5. reference_id: nomor transaksi, nomor referensi DANA, ID transaksi, atau kode unik transaksi yang tertera di struk. Wajib dicatat.\n` +
+    `6. recipient_match: true jika penerima di struk cocok dengan "${danaConfig.name}" ATAU "${danaConfig.number}". Catatan: Di aplikasi DANA nama sering disensor sebagian seperti "Muhdir A***" atau nomor "0853****6057", ini tetap SAH dan bernilai true.\n` +
+    `7. is_valid: bernilai true HANYA JIKA is_payment_receipt=true, status="SUCCESS", amount > 0, dan (recipient_match=true atau nama/nomor cocok).\n` +
+    `8. rejection_reason: berikan alasan jelas dalam bahasa Indonesia jika is_valid=false pada gambar struk (contoh: "Rekening tujuan tidak sesuai", "Status transaksi belum berhasil", "Nominal tidak terbaca").`;
+
+  try {
+    const rawAnswer = await askGemini(env, {
+      prompt: "Analisis struk pembayaran ini dan berikan output JSON sesuai instruksi.",
+      systemPrompt,
+      media: {
+        bytes: fileBytes,
+        mimeType: mimeType || "image/jpeg"
+      }
+    });
+
+    return extractJsonFromText(rawAnswer);
+  } catch (e) {
+    console.error("Gagal askGemini saat verifyPaymentReceiptWithAI:", e);
+    return null;
+  }
+}
+
+async function handleIncomingPaymentReceipt(env, chatId, userId, user, admin, message, userTz) {
+  try {
+    const danaConfig = await getDanaConfig(env);
+    if (!danaConfig.enabled) return false;
+
+    // 1. Cek apakah ada file foto atau dokumen gambar
+    let fileId = null;
+    let mimeType = "image/jpeg";
+    if (message.photo?.length) {
+      fileId = message.photo[message.photo.length - 1].file_id;
+    } else if (message.document && (message.document.mime_type || "").startsWith("image/")) {
+      fileId = message.document.file_id;
+      mimeType = message.document.mime_type || "image/jpeg";
+    }
+
+    if (!fileId) return false;
+
+    // Cek user state atau caption
+    const userStateRow = await env.DB.prepare("SELECT value FROM settings WHERE key=?").bind(`user_state_${userId}`).first();
+    const userState = userStateRow?.value || "";
+    const isExplicitReceiptAwaiting = userState.startsWith("awaiting_dana_receipt_");
+    const caption = (message.caption || "").toLowerCase();
+    const hasReceiptKeywords = /bukti|transfer|dana|struk|bayar|lunas|topup|kuota/i.test(caption);
+
+    // Kirim feedback bahwa sistem sedang membaca gambar
+    await telegram(env, "sendChatAction", { chat_id: chatId, action: "typing" });
+
+    const file = await getTelegramFile(env, fileId);
+    if (!file || !file.bytes) return false;
+
+    const analysis = await verifyPaymentReceiptWithAI(env, file.bytes, mimeType, danaConfig);
+    if (!analysis) return false;
+
+    // Jika BUKAN struk pembayaran sama sekali dan pengguna tidak sedang dalam mode upload struk:
+    if (!analysis.is_payment_receipt) {
+      if (isExplicitReceiptAwaiting) {
+        await sendText(env, chatId,
+          "⚠️ *Gambar yang dikirim tidak terdeteksi sebagai bukti transfer pembayaran.*\n\n" +
+          "Mohon kirimkan tangkapan layar (screenshot) struk bukti pembayaran DANA Anda yang jelas.\n" +
+          "Ketik /cancel jika ingin membatalkan."
+        );
+        return true;
+      }
+      return false;
+    }
+
+    // Jika ini adalah struk bukti pembayaran:
+    await ensureReceiptVerificationsTable(env);
+    await clearAllUserStates(env, userId);
+
+    // 1. Cek kecocokan nama & nomor penerima (fallback check di kode)
+    const codeMatch = isDanaRecipientMatch(analysis.recipient_name, analysis.recipient_number, danaConfig.name, danaConfig.number);
+    const isRecipientOk = analysis.recipient_match || codeMatch;
+
+    // 2. Cek Anti-Fraud / Duplikasi Nomor Referensi
+    const cleanRef = (analysis.reference_id || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+    if (cleanRef && cleanRef.length >= 6) {
+      const existingRef = await env.DB.prepare("SELECT * FROM receipt_verifications WHERE reference_id = ?").bind(cleanRef).first();
+      if (existingRef) {
+        await sendText(env, chatId,
+          `⛔ *Bukti Pembayaran Sudah Pernah Digunakan!*\n\n` +
+          `• *No. Referensi:* \`${cleanRef}\`\n` +
+          `• *Nominal:* *Rp ${Number(analysis.amount || 0).toLocaleString("id-ID")}*\n\n` +
+          `Sistem mencatat bahwa bukti pembayaran ini sudah pernah diverifikasi sebelumnya pada sistem kami. Setiap struk pembayaran hanya dapat digunakan satu kali.\n\n` +
+          `Jika Anda merasa ini kekeliruan, silakan hubungi admin bot.`
+        );
+        return true;
+      }
+    }
+
+    // 3. Validasi Status Transaksi
+    const isStatusOk = analysis.status === "SUCCESS" || (analysis.is_valid && analysis.status !== "FAILED");
+    if (!isStatusOk) {
+      const statusIndo = analysis.status === "PENDING" ? "Tertunda / Masih Diproses" : (analysis.status === "FAILED" ? "Gagal / Dibatalkan" : "Tidak Valid");
+      await sendText(env, chatId,
+        `⚠️ *Status Transaksi Belum Berhasil*\n\n` +
+        `• *Status Terdeteksi:* *${statusIndo}*\n` +
+        `• *Keterangan:* ${analysis.rejection_reason || "Transaksi belum berstatus 'Berhasil' di aplikasi DANA."}\n\n` +
+        `Pastikan transaksi transfer Anda telah selesai dan berstatus *Berhasil* di aplikasi DANA sebelum mengirimkan bukti bayar.`
+      );
+      return true;
+    }
+
+    // 4. Validasi Penerima
+    if (!isRecipientOk) {
+      await sendText(env, chatId,
+        `❌ *Rekening Tujuan Tidak Sesuai*\n\n` +
+        `• *Tujuan di Struk:* ${analysis.recipient_name || "-"} (${analysis.recipient_number || "-"})\n` +
+        `• *Rekening Resmi Bot:* *${danaConfig.name}* (\`${danaConfig.number}\`)\n\n` +
+        `Pembayaran harus ditujukan ke akun DANA resmi bot di atas. Silakan periksa kembali transaksi Anda.`
+      );
+      return true;
+    }
+
+    // 5. Validasi Nominal Transfer
+    const amountTransferred = Number(analysis.amount) || 0;
+    if (amountTransferred < 1000) {
+      await sendText(env, chatId,
+        `⚠️ *Nominal Transfer Tidak Terbaca*\n\n` +
+        `AI tidak dapat membaca jumlah nominal transfer pada gambar yang Anda kirimkan.\n` +
+        `Mohon kirimkan screenshot bukti transfer yang lebih jelas dan tidak terpotong.`
+      );
+      return true;
+    }
+
+    // 6. Tentukan Paket Kuota & Fulfill Transaksi
+    let targetInvoice = null;
+    let pendingTrans = null;
+    try {
+      pendingTrans = await env.DB.prepare(`
+        SELECT * FROM transactions
+        WHERE user_id = ? AND platform = 'telegram' AND status = 'PENDING' AND transaction_type = 'QUOTA'
+        ORDER BY created_at DESC LIMIT 1
+      `).bind(userId).first();
+    } catch {}
+
+    const packages = await getQuotaPackages(env);
+    let matchedPkg = null;
+
+    if (pendingTrans && Math.abs(Number(pendingTrans.amount) - amountTransferred) <= 1000) {
+      targetInvoice = pendingTrans.invoice_number;
+    } else {
+      matchedPkg = packages.find(p => Math.abs(Number(p.price) - amountTransferred) <= 1000);
+      if (!matchedPkg) {
+        matchedPkg = [...packages].sort((a, b) => Math.abs(Number(a.price) - amountTransferred) - Math.abs(Number(b.price) - amountTransferred))[0];
+      }
+    }
+
+    let quotaToAdd = 50;
+    let packageLabel = "50 Kuota Pesan AI";
+    if (matchedPkg) {
+      quotaToAdd = matchedPkg.quota;
+      packageLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan)`;
+    } else if (pendingTrans && pendingTrans.items_json) {
+      try {
+        const itemObj = JSON.parse(pendingTrans.items_json);
+        if (itemObj.quota) quotaToAdd = Number(itemObj.quota);
+        if (itemObj.package) packageLabel = itemObj.package;
+      } catch {}
+    } else {
+      quotaToAdd = Math.max(50, Math.floor(amountTransferred / 200));
+      packageLabel = `${quotaToAdd} Kuota Pesan AI`;
+    }
+
+    if (!targetInvoice) {
+      targetInvoice = `INV-DANA-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+      await env.DB.prepare(`
+        INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json)
+        VALUES (?, ?, ?, 'telegram', ?, ?, ?, 'PENDING', 'QUOTA', ?)
+      `).bind(
+        crypto.randomUUID(),
+        targetInvoice,
+        userId,
+        user.first_name || "Pengguna",
+        userId,
+        amountTransferred,
+        JSON.stringify({ package: packageLabel, amount: amountTransferred, quota: quotaToAdd, method: "DANA" })
+      ).run();
+    }
+
+    // Fulfill transaksi (menambahkan kuota ke database & notifikasi admin)
+    await fulfillTransaction(env, targetInvoice, `DANA Transfer AI (${cleanRef || "Valid"})`);
+
+    // Catat ke tabel receipt_verifications untuk proteksi anti-fraud
+    const recordRef = cleanRef || `REF-${Date.now()}-${userId}`;
+    await env.DB.prepare(`
+      INSERT INTO receipt_verifications (id, reference_id, invoice_number, user_id, platform, amount, raw_ai_response)
+      VALUES (?, ?, ?, ?, 'telegram', ?, ?)
+      ON CONFLICT(reference_id) DO NOTHING
+    `).bind(
+      crypto.randomUUID(),
+      recordRef,
+      targetInvoice,
+      userId,
+      amountTransferred,
+      JSON.stringify(analysis)
+    ).run().catch(() => {});
+
+    // Ambil status sisa kuota terbaru
+    const effective = await getEffectiveUserLimit(env, userId);
+
+    await sendText(env, chatId,
+      `🎉 *BUKTI TRANSFER DANA TERVERIFIKASI OTOMATIS!* 💎\n\n` +
+      `AI Gemini telah memverifikasi bukti pembayaran Anda dengan sukses:\n\n` +
+      `• *No. Invoice:* \`${targetInvoice}\`\n` +
+      `• *No. Referensi / Trx:* \`${recordRef}\`\n` +
+      `• *Penerima:* *${danaConfig.name}* (\`${danaConfig.number}\`)\n` +
+      `• *Nominal Transfer:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n` +
+      `• *Paket:* ${packageLabel}\n` +
+      `• *Bonus Kuota:* *+${quotaToAdd} Pesan AI*\n` +
+      `• *Total Kuota Tersedia:* *${effective.limit} Pesan*\n` +
+      `• *Status:* ✅ *LUNAS & AKTIF*\n\n` +
+      `🚀 Kuota pesan Anda telah ditambahkan tanpa masa kadaluarsa dan langsung dapat digunakan sekarang juga. Terima kasih atas dukungan Anda! 🙏`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "💬 Mulai Chat dengan AI", callback_data: "menu_home" }],
+            [{ text: "📊 Periksa Sisa Kuota", callback_data: "menu_home" }]
+          ]
+        }
+      }
+    );
+
+    return true;
+  } catch (err) {
+    console.error("Error pada handleIncomingPaymentReceipt:", err);
+    return false;
+  }
+}
+
+async function sendAdminDanaMenu(env, chatId) {
+  const danaConfig = await getDanaConfig(env);
+  let totalVerif = 0;
+  let totalAmount = 0;
+  try {
+    const stats = await env.DB.prepare("SELECT COUNT(*) as cnt, SUM(amount) as total FROM receipt_verifications").first();
+    totalVerif = stats?.cnt || 0;
+    totalAmount = stats?.total || 0;
+  } catch {}
+
+  const statusBadge = danaConfig.enabled ? "🟢 Aktif (AI Gemini Vision)" : "🔴 Dinonaktifkan";
+
+  const text =
+    `📱 *Pengaturan Rekening DANA & Verifikasi AI*\n\n` +
+    `Fitur ini memungkinkan pembeli mentransfer pembayaran langsung ke akun DANA Anda, mengirimkan screenshot bukti bayar, dan diverifikasi otomatis oleh AI Gemini untuk penambahan kuota instan.\n\n` +
+    `• *Nomor Akun DANA:* \`${danaConfig.number}\`\n` +
+    `• *Nama Penerima:* *${danaConfig.name}*\n` +
+    `• *Status Verifikasi AI:* ${statusBadge}\n` +
+    `• *Total Verifikasi AI Berhasil:* *${totalVerif} transaksi* (Rp ${Number(totalAmount).toLocaleString("id-ID")})\n\n` +
+    `*Perintah Cepat via Chat:*\n` +
+    `• \`/setdana <NOMOR> <NAMA>\`\n` +
+    `  _Contoh:_ \`/setdana 085318766057 Muhdir Abdillah\`\n` +
+    `• \`/dana\` — Tampilkan info rekening DANA`;
+
+  await sendText(env, chatId, text, {
+    parse_mode: "Markdown",
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: "✏️ Ubah Nomor DANA", callback_data: "dana_set_num" },
+          { text: "✏️ Ubah Nama Penerima", callback_data: "dana_set_name" }
+        ],
+        [
+          { text: danaConfig.enabled ? "⏸️ Nonaktifkan Verifikasi AI" : "▶️ Aktifkan Verifikasi AI", callback_data: "dana_toggle_ai" },
+          { text: "📋 Riwayat Verifikasi AI", callback_data: "dana_list_verif" }
+        ],
+        [
+          { text: "👑 Panel Admin", callback_data: "menu_admin" },
+          { text: "🏠 Menu Utama", callback_data: "menu_home" }
+        ]
+      ]
+    }
+  });
+}
+
 function renderCheckoutHtml(trans, dokuConfig, origin) {
   const amountFormatted = Number(trans?.amount || 0).toLocaleString("id-ID");
   const isPending = trans?.status === "PENDING";
@@ -3005,6 +3427,8 @@ async function handleWhatsAppMessage(env, payload, origin) {
         dokuResult.paymentUrl
       ).run();
 
+      const danaConfig = await getDanaConfig(env);
+
       let pkgListMsg = "";
       if (packages.length > 1) {
         pkgListMsg = `\n_Pilihan paket lain:_\n` + packages.map(p => `• Ketik *topup ${p.quota}* untuk ${p.name} (Rp ${Number(p.price).toLocaleString("id-ID")})`).join("\n") + "\n\n";
@@ -3015,7 +3439,15 @@ async function handleWhatsAppMessage(env, payload, origin) {
         `• *Paket:* ${selected.name} (${quotaNum} Kuota Pesan AI)\n` +
         `• *Harga:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
         `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
-        `💳 *Bayar Sekarang via QRIS / VA / DOKU:*\n` +
+        `━━━━━━━━━━━━━━━━━━\n` +
+        `📱 *METODE 1: TRANSFER DANA (VERIFIKASI AI INSTAN)*\n` +
+        `Kirim langsung ke akun DANA:\n` +
+        `• *Nomor DANA:* \`${danaConfig.number}\`\n` +
+        `• *Atas Nama:* *${danaConfig.name}*\n` +
+        `• *Nominal:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
+        `📸 Kirimkan bukti transfer ke Telegram bot (@MultimediaAiBot) atau admin untuk verifikasi otomatis!\n\n` +
+        `━━━━━━━━━━━━━━━━━━\n` +
+        `💳 *METODE 2: QRIS / VA / DOKU:*\n` +
         `👉 ${dokuResult.paymentUrl}\n\n` +
         pkgListMsg +
         `_Kuota akan langsung ditambahkan otomatis begitu pembayaran berhasil._`
@@ -4448,16 +4880,20 @@ async function resetQuotaPackages(env) {
 
 async function sendUserBuyQuotaMenu(env, chatId) {
   const packages = await getQuotaPackages(env);
+  const danaConfig = await getDanaConfig(env);
   let text =
     `💎 *Pilihan Paket Kuota Chat AI Gemini* 💎\n\n` +
-    `Tingkatkan kuota pesan AI bot Anda tanpa batas harian. Pembayaran didukung otomatis via QRIS (BCA, Mandiri, BRI, BNI, GoPay, OVO, Dana, ShopeePay), Virtual Account, & Retail:\n\n`;
+    `Tingkatkan kuota pesan AI bot Anda tanpa batas harian. Pembayaran didukung via *Transfer DANA (Verifikasi AI Instan)* & QRIS Semua Bank:\n\n`;
 
   const numberEmojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
   packages.forEach((pkg, index) => {
     const num = numberEmojis[index] || "🔹";
     text += `${num} *${pkg.name}:* ${pkg.quota} Kuota Pesan — *Rp ${Number(pkg.price).toLocaleString("id-ID")}*\n`;
   });
-  text += `\nSilakan pilih paket di bawah untuk langsung membayar:`;
+  text +=
+    `\n📱 *Rekening DANA Pemilik:* \`${danaConfig.number}\` (a.n. *${danaConfig.name}*)\n` +
+    `_Kirim bukti transfer ke chat ini, AI akan otomatis memverifikasi dan menambah kuota Anda._\n\n` +
+    `Silakan pilih paket di bawah untuk melanjutkan:`;
 
   const buttons = packages.map(pkg => [
     {
@@ -4628,9 +5064,10 @@ async function sendAdminMenu(env, chatId) {
           ],
           [
             { text: "🤖 Pabrik Bot AI (Multi-Bot)", callback_data: "menu_bot_factory" },
-            { text: "💳 Pembayaran DOKU", callback_data: "menu_payment" }
+            { text: "📱 Rekening DANA (AI)", callback_data: "menu_admin_dana" }
           ],
           [
+            { text: "💳 Pembayaran DOKU", callback_data: "menu_payment" },
             { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
           ]
         ]
@@ -6653,6 +7090,100 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // --- SUBMENU & AKSI PENGATURAN REKENING DANA & AI VERIFIKASI ---
+  if (data === "menu_admin_dana") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await sendAdminDanaMenu(env, chatId);
+    return;
+  }
+
+  if (data === "dana_set_num") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_dana_num') ON CONFLICT(key) DO UPDATE SET value='awaiting_dana_num'").bind(`admin_state_${userId}`).run();
+    await sendText(env, chatId,
+      "📱 *Ubah Nomor Akun DANA*\n\n" +
+      "Silakan kirimkan nomor HP akun DANA Anda sekarang (contoh: `085318766057`).\n\n" +
+      "Ketik /cancel untuk membatalkan."
+    );
+    return;
+  }
+
+  if (data === "dana_set_name") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_dana_name') ON CONFLICT(key) DO UPDATE SET value='awaiting_dana_name'").bind(`admin_state_${userId}`).run();
+    await sendText(env, chatId,
+      "👤 *Ubah Nama Penerima Akun DANA*\n\n" +
+      "Silakan kirimkan nama penerima akun DANA Anda sekarang (contoh: `Muhdir Abdillah`).\n\n" +
+      "Ketik /cancel untuk membatalkan."
+    );
+    return;
+  }
+
+  if (data === "dana_toggle_ai") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const cur = await getDanaConfig(env);
+    await setDanaConfig(env, null, null, !cur.enabled);
+    await answerCallback(env, query.id, `Verifikasi AI ${!cur.enabled ? "Diaktifkan" : "Dinonaktifkan"}`);
+    await sendAdminDanaMenu(env, chatId);
+    return;
+  }
+
+  if (data === "dana_list_verif") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    let list = [];
+    try {
+      const rows = await env.DB.prepare("SELECT * FROM receipt_verifications ORDER BY created_at DESC LIMIT 5").all();
+      list = rows?.results || [];
+    } catch {}
+
+    if (list.length === 0) {
+      await sendText(env, chatId, "📋 Belum ada riwayat verifikasi struk DANA yang tercatat.", {
+        reply_markup: {
+          inline_keyboard: [[{ text: "🔙 Kembali ke Menu DANA", callback_data: "menu_admin_dana" }]]
+        }
+      });
+      return;
+    }
+
+    const itemsText = list.map((item, idx) => {
+      const date = item.created_at ? item.created_at.slice(0, 16) : "-";
+      return `${idx + 1}. 🟢 *\`${item.reference_id || "-"}\`*\n   • Nominal: *Rp ${Number(item.amount).toLocaleString("id-ID")}*\n   • User: \`${item.user_id}\` (${item.platform})\n   • Invoice: \`${item.invoice_number}\`\n   • Waktu: ${date}`;
+    }).join("\n\n");
+
+    await sendText(env, chatId,
+      `📋 *5 Verifikasi Bukti Bayar DANA Terakhir:*\n\n${itemsText}`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🔄 Refresh", callback_data: "dana_list_verif" }],
+            [{ text: "🔙 Kembali ke Menu DANA", callback_data: "menu_admin_dana" }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
   // --- SUBMENU & AKSI PEMBAYARAN DOKU ---
   if (data === "menu_payment") {
     if (!admin) {
@@ -6933,19 +7464,56 @@ async function handleCallbackQuery(env, query) {
       dokuResult.paymentUrl
     ).run();
 
+    const danaConfig = await getDanaConfig(env);
+
     await sendText(env, chatId,
-      `💎 *Invoice Pembelian Kuota AI Gemini*\n\n` +
+      `💎 *Invoice Pembelian Kuota AI Gemini* 💎\n\n` +
       `• *Paket:* ${label}\n` +
       `• *Total Tagihan:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
       `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
-      `💳 *Silakan selesaikan pembayaran dengan menekan tombol di bawah:*\n` +
-      `Metode yang didukung: QRIS Semua Bank, Virtual Account BCA/Mandiri/BRI/BNI, GoPay, OVO, DANA, ShopeePay.\n\n` +
-      `_Kuota Anda akan otomatis aktif detik itu juga setelah pembayaran berhasil._`,
+      `━━━━━━━━━━━━━━━━━━\n` +
+      `📱 *METODE 1: TRANSFER DANA (VERIFIKASI AI INSTAN)*\n` +
+      `Kirim langsung ke rekening DANA pemilik bot:\n` +
+      `• *Nomor DANA:* \`${danaConfig.number}\`\n` +
+      `• *Atas Nama:* *${danaConfig.name}*\n` +
+      `• *Nominal:* *Rp ${amount.toLocaleString("id-ID")}*\n\n` +
+      `📸 *Langkah Konfirmasi:*\n` +
+      `1. Transfer sebesar *Rp ${amount.toLocaleString("id-ID")}* ke DANA di atas.\n` +
+      `2. Kirimkan foto / screenshot struk bukti transfer ke chat bot ini (atau klik tombol *📸 Kirim Bukti Transfer DANA* di bawah).\n` +
+      `3. AI Vision kami akan langsung memverifikasi struk dan kuota pesan Anda otomatis aktif detik itu juga!\n\n` +
+      `━━━━━━━━━━━━━━━━━━\n` +
+      `💳 *METODE 2: QRIS SEMUA BANK / VIRTUAL ACCOUNT*\n` +
+      `Bagi yang ingin membayar via BCA, Mandiri, BRI, BNI, OVO, ShopeePay, silakan klik tombol *💳 Bayar via QRIS / VA* di bawah.`,
       {
         reply_markup: {
           inline_keyboard: [
-            [{ text: `💳 Bayar Sekarang (Rp ${amount.toLocaleString("id-ID")})`, url: dokuResult.paymentUrl }],
+            [{ text: "📸 Kirim Bukti Transfer DANA", callback_data: `info_upload_receipt_${invoiceNumber}` }],
+            [{ text: `💳 Bayar via QRIS / VA (Rp ${amount.toLocaleString("id-ID")})`, url: dokuResult.paymentUrl }],
             [{ text: "🔙 Pilihan Paket Lain", callback_data: "user_buy_quota" }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  if (data.startsWith("info_upload_receipt_")) {
+    const invNumber = data.replace("info_upload_receipt_", "");
+    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .bind(`user_state_${userId}`, `awaiting_dana_receipt_${invNumber}`).run();
+    await answerCallback(env, query.id, "Kirimkan bukti bayar...");
+    await sendText(env, chatId,
+      `📸 *Kirimkan Foto / Screenshot Bukti Transfer DANA*\n\n` +
+      `Silakan langsung kirimkan foto struk bukti pembayaran DANA Anda ke chat ini.\n\n` +
+      `💡 *Tips agar verifikasi berhasil instan:*\n` +
+      `• Pastikan gambar struk jelas dan tidak terpotong\n` +
+      `• Status transaksi harus *Berhasil*\n` +
+      `• Nomor referensi dan nama penerima terlihat jelas\n\n` +
+      `_AI Gemini Vision akan langsung membaca struk dan mengaktifkan kuota Anda detik itu juga!_`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "❌ Batalkan", callback_data: "user_buy_quota" }]
           ]
         }
       }
@@ -7807,6 +8375,36 @@ async function handleMessage(env, message) {
           `Website ini kini otomatis tampil di menu Daftar Website untuk seluruh pengguna.`
         );
         await sendAdminWebsitesMenu(env, chatId);
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_dana_num") {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (!text.startsWith("/cancel")) {
+        const cleanNum = text.replace(/[^0-9+]/g, "").trim();
+        if (cleanNum && cleanNum.length >= 8) {
+          await setDanaConfig(env, cleanNum, null);
+          await sendText(env, chatId, `✅ *Nomor Akun DANA Berhasil Diperbarui:*\n\`${cleanNum}\``);
+        } else {
+          await sendText(env, chatId, "❌ Nomor HP tidak valid. Masukkan minimal 8 digit angka.");
+        }
+        await sendAdminDanaMenu(env, chatId);
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_dana_name") {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (!text.startsWith("/cancel")) {
+        const cleanName = text.trim();
+        if (cleanName && cleanName.length >= 2) {
+          await setDanaConfig(env, null, cleanName);
+          await sendText(env, chatId, `✅ *Nama Penerima DANA Berhasil Diperbarui:*\n*${cleanName}*`);
+        } else {
+          await sendText(env, chatId, "❌ Nama tidak valid.");
+        }
+        await sendAdminDanaMenu(env, chatId);
         return;
       }
     }
@@ -9088,6 +9686,60 @@ async function handleMessage(env, message) {
     return;
   }
 
+  // Pengaturan Akun DANA & Verifikasi AI
+  if (text.startsWith("/setdana")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length >= 3) {
+      const danaNum = parts[1].replace(/[^0-9+]/g, "").trim();
+      const danaName = parts.slice(2).join(" ").trim();
+      if (danaNum && danaName) {
+        await setDanaConfig(env, danaNum, danaName);
+        await sendText(env, chatId,
+          `✅ *Rekening DANA Berhasil Diperbarui!*\n\n` +
+          `• *Nomor DANA:* \`${danaNum}\`\n` +
+          `• *Atas Nama:* *${danaName}*\n` +
+          `• *Verifikasi AI:* 🟢 Aktif (Gemini Vision)\n\n` +
+          `Pengguna dapat langsung transfer ke akun ini dan mengirimkan screenshot bukti bayar untuk penambahan kuota instan.`
+        );
+        return;
+      }
+    }
+    await sendText(env, chatId,
+      "❌ *Format perintah /setdana:*\n\n" +
+      "`/setdana <NOMOR_HP> <NAMA_PENERIMA>`\n\n" +
+      "*Contoh:*\n" +
+      "`/setdana 085318766057 Muhdir Abdillah`"
+    );
+    return;
+  }
+
+  if (text === "/dana" || text.startsWith("/getdana") || lowerText === "rekening dana") {
+    if (!admin) {
+      const danaConfig = await getDanaConfig(env);
+      await sendText(env, chatId,
+        `💎 *Rekening Pembayaran DANA Resmi*\n\n` +
+        `• *Nomor DANA:* \`${danaConfig.number}\`\n` +
+        `• *Atas Nama:* *${danaConfig.name}*\n\n` +
+        `Transfer sesuai nominal paket kuota yang Anda inginkan, lalu kirimkan screenshot bukti transfer ke chat ini. AI kami akan memverifikasi dan mengaktifkan kuota Anda secara otomatis!`,
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "💎 Beli Kuota Pesan", callback_data: "user_buy_quota" }],
+              [{ text: "🏠 Menu Utama", callback_data: "menu_home" }]
+            ]
+          }
+        }
+      );
+      return;
+    }
+    await sendAdminDanaMenu(env, chatId);
+    return;
+  }
+
   // Pengaturan API Key oleh Admin
   if (text.startsWith("/setkey") || text.startsWith("/apikey")) {
     if (!admin) {
@@ -9958,6 +10610,13 @@ async function handleMessage(env, message) {
     return;
   }
   const userTz = await getUserTimezone(env, userId);
+
+  // --- VERIFIKASI BUKTI TRANSFER DANA OTOMATIS OLEH AI VISION ---
+  if (message.photo?.length || (message.document && (message.document.mime_type || "").startsWith("image/"))) {
+    const isHandledReceipt = await handleIncomingPaymentReceipt(env, chatId, userId, user, admin, message, userTz);
+    if (isHandledReceipt) return;
+  }
+
   if (!await allowed(env, userId, admin, userTz)) {
     const effective = await getEffectiveUserLimit(env, userId);
     const tzMeta = TIMEZONE_OPTIONS[userTz] || { name: userTz, short: userTz };
@@ -12056,6 +12715,16 @@ async function adminApi(request, env, pathname, url) {
   if (pathname === "/admin/api/quota-packages/reset" && request.method === "POST") {
     await resetQuotaPackages(env);
     return json({ ok: true, packages: DEFAULT_QUOTA_PACKAGES });
+  }
+  if (pathname === "/admin/api/dana" && request.method === "GET") {
+    const danaConfig = await getDanaConfig(env);
+    return json(danaConfig);
+  }
+  if (pathname === "/admin/api/dana" && request.method === "POST") {
+    const body = await request.json();
+    await setDanaConfig(env, body.number, body.name, body.enabled);
+    const updated = await getDanaConfig(env);
+    return json({ ok: true, dana: updated });
   }
   if (pathname === "/admin/api/key" && request.method === "GET") {
     const currentKey = await getActiveGeminiKey(env);
