@@ -3423,6 +3423,30 @@ async function setUserCustomLimit(env, userId, limit) {
   return { ok: true, reset: false, limit: finalVal };
 }
 
+async function deleteUserRecord(env, userId) {
+  const cleanId = String(userId || "").trim();
+  if (!cleanId) return { ok: false, error: "ID Telegram tidak valid." };
+
+  if (isAdmin(env, cleanId) || (await isUserAdmin(env, cleanId))) {
+    return { ok: false, error: "Akun Administrator tidak dapat dihapus demi keamanan." };
+  }
+
+  if (env.DB) {
+    await env.DB.prepare("DELETE FROM users WHERE telegram_id=?").bind(cleanId).run();
+    await env.DB.prepare("DELETE FROM messages WHERE telegram_id=?").bind(cleanId).run();
+    await env.DB.prepare("DELETE FROM usage_daily WHERE telegram_id=?").bind(cleanId).run();
+    await env.DB.prepare("DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?)").bind(
+      `user_limit_${cleanId}`,
+      `user_extra_quota_${cleanId}`,
+      `user_role_${cleanId}`,
+      `user_tz_${cleanId}`,
+      `admin_state_${cleanId}`
+    ).run();
+  }
+
+  return { ok: true, deleted: cleanId };
+}
+
 async function getUserExtraQuota(env, userId) {
   if (!env.DB) return 0;
   try {
@@ -3595,6 +3619,9 @@ async function sendUserQuotaDetailMenu(env, chatId, targetId) {
     ],
     [
       { text: `🔄 Reset Pemakaian Hari Ini (${count} ➔ 0)`, callback_data: `sq_resetusage_${targetId}` }
+    ],
+    [
+      { text: "🗑️ Hapus Pengguna", callback_data: `sq_del_${targetId}` }
     ],
     [
       { text: "🔙 Kembali ke Daftar Pengguna", callback_data: "edit_quota" }
@@ -6096,6 +6123,67 @@ async function handleCallbackQuery(env, query) {
       return;
     }
 
+    if (data.startsWith("sq_del_")) {
+      await answerCallback(env, query.id);
+      const targetId = data.replace("sq_del_", "");
+      if (isAdmin(env, targetId) || (await isUserAdmin(env, targetId))) {
+        await answerCallback(env, query.id, "Akun Administrator tidak dapat dihapus!", true);
+        return;
+      }
+      const targetUser = await env.DB.prepare("SELECT telegram_id, username, first_name FROM users WHERE telegram_id=?").bind(targetId).first();
+      const displayName = targetUser
+        ? `${targetUser.first_name || ""}${targetUser.username ? ` (@${targetUser.username})` : ""}`.trim()
+        : `ID ${targetId}`;
+
+      const confirmText =
+        `⚠️ *Konfirmasi Hapus Pengguna*\n\n` +
+        `Apakah Anda yakin ingin menghapus pengguna ini secara permanen dari database?\n\n` +
+        `• 👤 *Nama Pengguna:* *${escapeHtml(displayName)}*\n` +
+        `• 🆔 *ID Telegram:* \`${targetId}\`\n\n` +
+        `⚠️ *Peringatan:* Semua riwayat pesan, kuota khusus, dan statistik pemakaian pengguna ini akan dihapus secara permanen. Tindakan ini tidak dapat dibatalkan!`;
+
+      await sendText(env, chatId, confirmText, {
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: "🗑️ Ya, Hapus Pengguna Ini", callback_data: `sq_confirmdel_${targetId}` }
+            ],
+            [
+              { text: "❌ Batalkan", callback_data: `q_user_${targetId}` }
+            ]
+          ]
+        }
+      });
+      return;
+    }
+
+    if (data.startsWith("sq_confirmdel_")) {
+      const targetId = data.replace("sq_confirmdel_", "");
+      if (isAdmin(env, targetId) || (await isUserAdmin(env, targetId))) {
+        await answerCallback(env, query.id, "Akun Administrator tidak dapat dihapus!", true);
+        return;
+      }
+      const res = await deleteUserRecord(env, targetId);
+      if (res.ok) {
+        await answerCallback(env, query.id, "Pengguna berhasil dihapus!", true);
+        await sendText(env, chatId,
+          `✅ *Pengguna Berhasil Dihapus!*\n\n` +
+          `Pengguna dengan ID \`${targetId}\` beserta seluruh data riwayat dan pengaturannya telah dihapus dari database.`,
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "🔙 Kembali ke Daftar Pengguna", callback_data: "edit_quota" }],
+                [{ text: "👑 Panel Admin", callback_data: "menu_admin" }]
+              ]
+            }
+          }
+        );
+      } else {
+        await answerCallback(env, query.id, "Gagal: " + (res.error || "Terjadi kesalahan"), true);
+      }
+      return;
+    }
+
     const rest = data.replace("sq_", "");
     const lastUnderscore = rest.lastIndexOf("_");
     if (lastUnderscore !== -1) {
@@ -8307,6 +8395,7 @@ async function handleMessage(env, message) {
         "• /getkuota : Cek batas kuota pengguna & statistik pemakaian\n" +
         "• /resetkuota : Kembalikan batas kuota ke default Cloudflare\n" +
         "• /resetuser <ID> : Reset pemakaian hari ini untuk ID user tertentu\n" +
+        "• /hapususer <ID> : Hapus pengguna & riwayatnya secara permanen\n" +
         "• /setkey <KEY> : Ganti API Key Gemini bot\n" +
         "• /getkey : Cek status & sumber API Key yang aktif\n" +
         "• /resetkey : Hapus API Key kustom & kembali ke default Cloudflare\n" +
@@ -8541,6 +8630,58 @@ async function handleMessage(env, message) {
     await setUserCustomLimit(env, targetId, "reset");
     const globalLimit = await getDailyLimit(env);
     await sendText(env, chatId, `✅ Kuota khusus untuk pengguna ID \`${targetId}\` telah dihapus. Pengguna kini mengikuti kuota umum (${globalLimit} pesan/hari).`);
+    return;
+  }
+
+  if (
+    text.startsWith("/hapususer") ||
+    text.startsWith("/deluser") ||
+    text.startsWith("/hapuspengguna")
+  ) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const parts = text.split(/\s+/);
+    if (parts.length < 2) {
+      await sendText(env, chatId,
+        "🗑️ *Hapus Pengguna dari Database*\n\n" +
+        "Gunakan format:\n" +
+        "`/hapususer <ID_TELEGRAM>`\n\n" +
+        "Contoh: `/hapususer 123456789`\n\n" +
+        "⚠️ *Peringatan:* Tindakan ini akan menghapus permanen data pengguna, riwayat pesan, dan kuotanya."
+      );
+      return;
+    }
+    const targetId = parts[1].trim();
+    if (isAdmin(env, targetId) || (await isUserAdmin(env, targetId))) {
+      await sendText(env, chatId, "❌ Akun Administrator tidak dapat dihapus demi keamanan.");
+      return;
+    }
+    const targetUser = await env.DB.prepare("SELECT first_name, username FROM users WHERE telegram_id=?").bind(targetId).first();
+    const displayName = targetUser
+      ? `${targetUser.first_name || ""}${targetUser.username ? ` (@${targetUser.username})` : ""}`.trim()
+      : `ID ${targetId}`;
+
+    const confirmText =
+      `⚠️ *Konfirmasi Hapus Pengguna*\n\n` +
+      `Apakah Anda yakin ingin menghapus pengguna ini secara permanen dari database?\n\n` +
+      `• 👤 *Nama Pengguna:* *${escapeHtml(displayName)}*\n` +
+      `• 🆔 *ID Telegram:* \`${targetId}\`\n\n` +
+      `⚠️ *Peringatan:* Semua riwayat chat, batas kuota, dan data pemakaian akan dihapus permanen!`;
+
+    await sendText(env, chatId, confirmText, {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: "🗑️ Ya, Hapus Pengguna Ini", callback_data: `sq_confirmdel_${targetId}` }
+          ],
+          [
+            { text: "❌ Batalkan", callback_data: "edit_quota" }
+          ]
+        ]
+      }
+    });
     return;
   }
 
@@ -10353,6 +10494,7 @@ async function loadUsers() {
         '<td style="text-align:center;white-space:nowrap">' +
           '<button data-id="' + esc(x.telegram_id) + '" data-name="' + esc(x.first_name || x.telegram_id) + '" data-curr="' + esc(x.customLimit || '') + '" onclick="editUserQuota(this.dataset.id, this.dataset.name, this.dataset.curr)" style="background:#2563eb;width:auto;margin:0 2px;padding:5px 9px;font-size:12px;border-radius:6px">⚙️ Kuota</button>' +
           '<button data-id="' + esc(x.telegram_id) + '" onclick="resetUserUsage(this.dataset.id)" style="background:#475569;width:auto;margin:0 2px;padding:5px 9px;font-size:12px;border-radius:6px">🔄 Reset</button>' +
+          '<button data-id="' + esc(x.telegram_id) + '" data-name="' + esc(x.first_name || x.telegram_id) + '" onclick="deleteUser(this.dataset.id, this.dataset.name)" style="background:#dc2626;width:auto;margin:0 2px;padding:5px 9px;font-size:12px;border-radius:6px">🗑️ Hapus</button>' +
         '</td>' +
       '</tr>';
     }).join("");
@@ -10396,6 +10538,20 @@ async function resetUserUsage(telegramId) {
     await loadUsers();
   } catch (e) {
     alert("Gagal reset penggunaan: " + e.message);
+  }
+}
+
+async function deleteUser(telegramId, name) {
+  if (!confirm("Apakah Anda yakin ingin menghapus pengguna " + name + " (ID: " + telegramId + ")?\\n\\nSemua riwayat percakapan, batas kuota khusus, dan statistik pemakaian pengguna ini akan dihapus secara permanen.")) return;
+  try {
+    await api("/admin/api/users/delete", {
+      method: "POST",
+      body: JSON.stringify({ telegram_id: telegramId })
+    });
+    alert("Pengguna " + name + " berhasil dihapus!");
+    await loadUsers();
+  } catch (e) {
+    alert("Gagal menghapus pengguna: " + e.message);
   }
 }
 
@@ -11573,6 +11729,17 @@ async function adminApi(request, env, pathname, url) {
     const targetTz = await getUserTimezone(env, telegramId);
     await env.DB.prepare("DELETE FROM usage_daily WHERE telegram_id=? AND usage_date=?").bind(telegramId, today(targetTz)).run();
     return json({ ok: true, telegram_id: telegramId });
+  }
+
+  if (pathname === "/admin/api/users/delete" && request.method === "POST") {
+    const body = await request.json();
+    const telegramId = String(body.telegram_id || "").trim();
+    if (!telegramId) return json({ ok: false, error: "ID Telegram diperlukan." }, 400);
+    if (isAdmin(env, telegramId) || (await isUserAdmin(env, telegramId))) {
+      return json({ ok: false, error: "Akun Administrator tidak dapat dihapus demi keamanan." }, 403);
+    }
+    const res = await deleteUserRecord(env, telegramId);
+    return json(res);
   }
   if (pathname === "/admin/api/websites" && request.method === "GET") {
     const data = await getWebsites(env);
