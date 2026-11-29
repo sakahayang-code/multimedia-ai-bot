@@ -3312,6 +3312,9 @@ async function handleWhatsAppMessage(env, payload, origin) {
     if (!fromPhone && !incomingLid) return null;
     if (!text && !payload.image) return null;
 
+    const effectiveId = fromPhone || (incomingLid ? "lid_" + incomingLid : "guest");
+    const waUserId = "wa:" + effectiveId;
+
     const replyMode = await getWaReplyMode(env);
     const keywords = await getWaKeywords(env);
     const waConfig = await getWaGatewayConfig(env);
@@ -3827,6 +3830,46 @@ async function handleWhatsAppMessage(env, payload, origin) {
     const lowerText = text.toLowerCase();
     const cleanLowerText = lowerText.replace(/[?!.,;:]+$/, "").trim();
 
+    // 0.2 Trigger Menu Layanan WhatsApp (Ketik: menu, help, bantuan, panduan, /menu, /help)
+    const isMenuCheck =
+      cleanLowerText === "menu" ||
+      cleanLowerText === "/menu" ||
+      cleanLowerText === "!menu" ||
+      cleanLowerText === "help" ||
+      cleanLowerText === "/help" ||
+      cleanLowerText === "!help" ||
+      cleanLowerText === "bantuan" ||
+      cleanLowerText === "panduan" ||
+      cleanLowerText === "/start" ||
+      cleanLowerText === "start";
+
+    if (isMenuCheck) {
+      let menuMsg =
+        `🤖 *Menu Layanan Multimediatama Ai Bot* 🤖\n\n` +
+        `Halo Kak *${pushName}*! Berikut daftar layanan & kata kunci yang dapat Anda gunakan di WhatsApp ini:\n\n` +
+        `1. 💎 *Beli Kuota Pesan AI*\n` +
+        `   • Ketik: *beli kuota* atau *topup*\n` +
+        `   _Melihat daftar paket dan menambah kuota pesan AI tanpa batas kedaluwarsa._\n\n` +
+        `2. 📊 *Cek Status Kuota*\n` +
+        `   • Ketik: *kuota* atau *cek kuota*\n` +
+        `   _Mengecek sisa kuota harian & kuota tambahan akun Anda._\n\n` +
+        `3. 💬 *Tanya Jawab AI Gemini*\n` +
+        `   • Ketik: *Tanya ai <pertanyaan>* (atau langsung tanyakan topik apa saja)\n` +
+        `   _Konsultasi bisnis, ide konten TikTok/Shopee, naskah, kode pemrograman, dll._\n\n` +
+        `4. 🛍️ *Katalog Produk*\n` +
+        `   • Lihat profil WhatsApp kami untuk memilih produk digital / katalog kami.\n\n` +
+        `5. 📁 *Permintaan Arsip Dokumen*\n` +
+        `   • Ketik: *minta file <nama dokumen>* (khusus nomor yang telah diizinkan admin).\n\n` +
+        `──────────────────\n` +
+        `💡 *Tips:* Ketik *beli kuota* sekarang untuk memilih paket kuota hemat.`;
+
+      const disclaimer = await getWaAiDisclaimer(env);
+      if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
+        menuMsg = `${menuMsg.trim()}\n\n──────────────────\n${disclaimer.trim()}`;
+      }
+      return menuMsg;
+    }
+
     // Trigger cek kuota pesan lewat chat WhatsApp
     const isQuotaCheck =
       cleanLowerText === "/kuota" ||
@@ -3887,8 +3930,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
         }
       }
 
-      const effectiveId = fromPhone || (incomingLid ? "lid_" + incomingLid : "guest");
-      const userId = "wa:" + effectiveId;
+      const userId = waUserId;
       await ensureUser(env, {
         id: userId,
         username: fromPhone || incomingLid || effectiveId,
@@ -3898,33 +3940,102 @@ async function handleWhatsAppMessage(env, payload, origin) {
       return await getWhatsAppQuotaReply(env, userId, fromPhone, pushName, isSenderAdmin);
     }
 
-    // Trigger pembelian kuota lewat chat WhatsApp
-    if (
-      ["beli kuota pesan", "beli kuota", "topup kuota", "topup", "beli paket", "paket kuota"].includes(lowerText) ||
-      lowerText.startsWith("beli kuota pesan") ||
-      lowerText.startsWith("beli kuota ") ||
-      lowerText.startsWith("topup ")
-    ) {
+    // 0.3 Trigger Pembelian Kuota Pesan AI via WhatsApp
+    const isBuyQuotaCheck =
+      cleanLowerText === "beli kuota" ||
+      cleanLowerText === "beli kuota pesan" ||
+      cleanLowerText === "beli kuota ai" ||
+      cleanLowerText === "topup" ||
+      cleanLowerText === "top up" ||
+      cleanLowerText === "topup kuota" ||
+      cleanLowerText === "top up kuota" ||
+      cleanLowerText === "beli paket" ||
+      cleanLowerText === "paket kuota" ||
+      cleanLowerText === "daftar paket" ||
+      cleanLowerText === "isi kuota" ||
+      cleanLowerText === "/beli" ||
+      cleanLowerText === "/topup" ||
+      cleanLowerText === "!beli" ||
+      cleanLowerText === "!topup" ||
+      cleanLowerText.startsWith("beli kuota") ||
+      cleanLowerText.startsWith("beli paket") ||
+      cleanLowerText.startsWith("topup") ||
+      cleanLowerText.startsWith("top up") ||
+      cleanLowerText.startsWith("/beli") ||
+      cleanLowerText.startsWith("/topup");
+
+    if (isBuyQuotaCheck) {
       const packages = await getQuotaPackages(env);
-      let selected = packages[0] || { id: "50", name: "Paket Hemat", quota: 50, price: 10000 };
-      const words = lowerText.split(/\s+/);
-      if (words.length > 1) {
-        const queryQuota = words[words.length - 1];
-        const match = packages.find(p => String(p.id) === queryQuota || String(p.quota) === queryQuota);
-        if (match) selected = match;
+      const danaConfig = await getDanaConfig(env);
+
+      // Cek apakah ada spesifikasi paket atau kuota (misal: "topup 50", "beli kuota 100", "topup 250", "beli 50")
+      const numberMatches = cleanLowerText.match(/\b(\d+)\b/);
+      let selected = null;
+
+      if (numberMatches) {
+        const targetNum = parseInt(numberMatches[1], 10);
+        selected = packages.find(p => p.quota === targetNum || Number(p.id) === targetNum || Number(p.price) === targetNum);
+      } else {
+        for (const p of packages) {
+          const pNameLower = (p.name || "").toLowerCase();
+          if (pNameLower && cleanLowerText.includes(pNameLower)) {
+            selected = p;
+            break;
+          }
+        }
       }
+
+      // JIKA PENGGUNA BELUM MENENTUKAN JUMLAH/PAKET SPESIFIK (CONTOH: "BELI KUOTA", "TOPUP", "PAKET KUOTA"):
+      // Tampilkan daftar seluruh paket kuota dengan harga dan panduan cara beli langsung
+      if (!selected) {
+        let pkgMenu =
+          `💎 *PILIHAN PAKET KUOTA CHAT AI MULTIMEDIATAMA* 💎\n\n` +
+          `Halo Kak *${pushName}*! Silakan pilih paket kuota pesan AI yang Anda butuhkan (kuota aktif selamanya tanpa batas kedaluwarsa):\n\n`;
+
+        packages.forEach((pkg, idx) => {
+          pkgMenu += `${idx + 1}. *${pkg.name}*\n` +
+            `   • Kuota: *${pkg.quota} Pesan AI*\n` +
+            `   • Harga: *Rp ${Number(pkg.price).toLocaleString("id-ID")}*\n` +
+            `   • Cara Beli: Ketik *topup ${pkg.quota}* atau *beli ${pkg.quota}*\n\n`;
+        });
+
+        pkgMenu +=
+          `━━━━━━━━━━━━━━━━━━\n` +
+          `📱 *METODE PEMBAYARAN RESMI:*\n` +
+          `Transfer DANA (Verifikasi AI Instan)\n` +
+          `• *Nomor DANA:* \`${danaConfig.number}\`\n` +
+          `• *Atas Nama:* *${danaConfig.name}*\n\n` +
+          `💡 *Cara Pesan:*\n` +
+          `Balas pesan ini dengan mengetik *topup <jumlah_kuota>*\n` +
+          `Contoh: *topup 50* atau *topup 100*`;
+
+        const disclaimer = await getWaAiDisclaimer(env);
+        if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
+          pkgMenu = `${pkgMenu.trim()}\n\n──────────────────\n${disclaimer.trim()}`;
+        }
+        return pkgMenu;
+      }
+
+      // JIKA PENGGUNA MEMILIH PAKET SPESIFIK (MISAL "TOPUP 50", "BELI 100", "BELI KUOTA 50"):
       const amount = selected.price;
       const quotaNum = selected.quota;
       const label = `${selected.name} (${quotaNum} Kuota AI)`;
       const invoiceNumber = `INV-Q-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
-      const dokuResult = await createDokuPaymentInvoice(env, {
-        invoiceNumber,
-        amount,
-        customerName: pushName,
-        customerPhone: fromPhone || effectivePhone,
-        description: `Topup ${label}`,
-        callbackUrl: `${workerOrigin}/payment/success?inv=${encodeURIComponent(invoiceNumber)}`
-      }, workerOrigin);
+
+      let paymentUrl = "";
+      try {
+        const dokuResult = await createDokuPaymentInvoice(env, {
+          invoiceNumber,
+          amount,
+          customerName: pushName,
+          customerPhone: fromPhone || effectivePhone,
+          description: `Topup ${label}`,
+          callbackUrl: `${workerOrigin}/payment/success?inv=${encodeURIComponent(invoiceNumber)}`
+        }, workerOrigin);
+        paymentUrl = dokuResult?.paymentUrl || "";
+      } catch (dErr) {
+        console.warn("Gagal createDokuPaymentInvoice:", dErr);
+      }
 
       await env.DB.prepare(`
         INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json, payment_url)
@@ -3937,10 +4048,8 @@ async function handleWhatsAppMessage(env, payload, origin) {
         fromPhone || effectivePhone,
         amount,
         JSON.stringify({ package: label, amount, quota: quotaNum }),
-        dokuResult.paymentUrl
+        paymentUrl
       ).run();
-
-      const danaConfig = await getDanaConfig(env);
 
       await broadcastToAdmins(env,
         `💎 *PESANAN TOP UP KUOTA AI BARU (WHATSAPP)!* 🛒\n\n` +
@@ -3952,15 +4061,11 @@ async function handleWhatsAppMessage(env, payload, origin) {
         `Pelanggan telah menerima rincian invoice dan instruksi transfer DANA a.n. ${danaConfig.name} (\`${danaConfig.number}\`).`
       );
 
-      let pkgListMsg = "";
-      if (packages.length > 1) {
-        pkgListMsg = `\n_Pilihan paket lain:_\n` + packages.map(p => `• Ketik *topup ${p.quota}* untuk ${p.name} (Rp ${Number(p.price).toLocaleString("id-ID")})`).join("\n") + "\n\n";
-      }
-
-      return (
-        `💎 *Top Up Kuota Chat AI Multimediatama* 💎\n\n` +
+      let invoiceMsg =
+        `💎 *TAGIHAN TOP UP KUOTA CHAT AI* 💎\n\n` +
+        `Halo Kak *${pushName}*! Berikut rincian tagihan pesanan kuota Anda:\n` +
         `• *Paket:* ${selected.name} (${quotaNum} Kuota Pesan AI)\n` +
-        `• *Harga:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
+        `• *Total Tagihan:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
         `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
         `━━━━━━━━━━━━━━━━━━\n` +
         `📱 *TRANSFER DANA (VERIFIKASI AI INSTAN)*\n` +
@@ -3969,9 +4074,13 @@ async function handleWhatsAppMessage(env, payload, origin) {
         `• *Atas Nama:* *${danaConfig.name}*\n` +
         `• *Nominal:* *Rp ${amount.toLocaleString("id-ID")}*\n\n` +
         `📸 Kirim bukti transfer ke chat ini untuk verifikasi\n\n` +
-        pkgListMsg +
-        `_Kuota akan langsung ditambahkan otomatis begitu pembayaran berhasil._`
-      );
+        `_Setelah Anda mengirimkan foto struk bukti bayar ke chat ini, AI kami akan langsung memverifikasi dan kuota Anda otomatis aktif!_`;
+
+      const disclaimer = await getWaAiDisclaimer(env);
+      if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
+        invoiceMsg = `${invoiceMsg.trim()}\n\n──────────────────\n${disclaimer.trim()}`;
+      }
+      return invoiceMsg;
     }
 
     let matchedKeyword = null;
@@ -4074,8 +4183,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
     // 5. Jika kata kunci cocok dan BUKAN memanggil AI ([AI]):
     if (matchedKeyword && (matchedKeyword.reply || "").trim().toUpperCase() !== "[AI]") {
       if ((matchedKeyword.reply || "").trim().toUpperCase() === "[KUOTA]") {
-        const effectiveId = fromPhone || (incomingLid ? "lid_" + incomingLid : "guest");
-        const userId = "wa:" + effectiveId;
+        const userId = waUserId;
         await ensureUser(env, {
           id: userId,
           username: fromPhone || incomingLid || effectiveId,
@@ -4107,8 +4215,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
       }
     }
 
-    const effectiveId = fromPhone || (incomingLid ? "lid_" + incomingLid : "guest");
-    const userId = "wa:" + effectiveId;
+    const userId = waUserId;
     const user = await ensureUser(env, {
       id: userId,
       username: fromPhone || incomingLid || effectiveId,
