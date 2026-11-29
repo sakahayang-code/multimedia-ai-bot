@@ -1485,7 +1485,7 @@ async function findMatchingDigitalProduct(env, searchTitle) {
   return null;
 }
 
-// --- DOKU PAYMENT GATEWAY & TRANSACTION HELPERS ---
+// --- MULTIMEDIATAMA PAYMENT GATEWAY & TRANSACTION HELPERS ---
 async function getDokuConfig(env) {
   let clientId = env.DOKU_CLIENT_ID || "";
   let secretKey = env.DOKU_SECRET_KEY || "";
@@ -1624,7 +1624,7 @@ async function createDokuPaymentInvoice(env, params, workerOrigin) {
   };
 }
 
-async function fulfillTransaction(env, invoiceNumber, paymentMethod = "DOKU QRIS") {
+async function fulfillTransaction(env, invoiceNumber, paymentMethod = "Multimediatama QRIS") {
   try {
     await env.DB.prepare(`
       CREATE TABLE IF NOT EXISTS transactions (
@@ -2295,7 +2295,7 @@ function renderCheckoutHtml(trans, dokuConfig, origin) {
     <!-- Header -->
     <div class="bg-gradient-to-r from-red-600 to-rose-600 p-6 text-white text-center relative">
       <div class="inline-flex items-center gap-2 bg-white/20 backdrop-blur px-3 py-1 rounded-full text-xs font-semibold mb-2">
-        <span>🛡️ DOKU Secure Payment</span>
+        <span>🛡️ Multimediatama Secure Payment</span>
         <span class="bg-amber-400 text-slate-900 px-1.5 py-0.5 rounded text-[10px] uppercase font-bold">${dokuConfig?.mode || "SANDBOX"}</span>
       </div>
       <h1 class="text-xl font-bold">Multimediatama Checkout</h1>
@@ -2331,9 +2331,9 @@ function renderCheckoutHtml(trans, dokuConfig, origin) {
         </div>
       </div>
 
-      <!-- Metode Pembayaran DOKU -->
+      <!-- Metode Pembayaran Multimediatama -->
       <div>
-        <span class="text-xs font-semibold text-slate-500 block mb-2 uppercase">Didukung Oleh DOKU:</span>
+        <span class="text-xs font-semibold text-slate-500 block mb-2 uppercase">Didukung Oleh Multimediatama:</span>
         <div class="grid grid-cols-4 gap-2 text-center text-xs font-medium text-slate-700">
           <div class="p-2 border rounded-lg bg-slate-50">QRIS</div>
           <div class="p-2 border rounded-lg bg-slate-50">BCA VA</div>
@@ -2365,7 +2365,7 @@ function renderCheckoutHtml(trans, dokuConfig, origin) {
 
     <!-- Footer -->
     <div class="p-4 bg-slate-50 border-t border-slate-100 text-center text-xs text-slate-400">
-      &copy; 2026 Multimediatama Ai Bot &bull; Powered by DOKU Payment Gateway
+      &copy; 2026 Multimediatama Ai Bot &bull; Powered by Multimediatama Payment Gateway
     </div>
   </div>
 
@@ -3271,7 +3271,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
           `• *Total Tagihan:* *Rp ${orderAmount.toLocaleString("id-ID")}*\n` +
           `• *Status:* ⏳ Menunggu Pembayaran\n` +
           `• *Link Pembayaran:* ${dokuResult.paymentUrl}\n\n` +
-          `Sistem telah mengirimkan rincian invoice dan link bayar DOKU kepada pelanggan secara otomatis.`
+          `Sistem telah mengirimkan rincian invoice dan link bayar Multimediatama kepada pelanggan secara otomatis.`
         );
 
         return (
@@ -3295,7 +3295,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
           `• *Catatan:* ${order.note || "-"}\n` +
           `• *Estimasi Total:* *Rp 0* (Harga belum dicantumkan di katalog)\n\n` +
           `💡 *Kirimkan Tagihan ke Pelanggan:*\n` +
-          `Gunakan perintah di bawah ini untuk membuat dan mengirim link bayar DOKU langsung ke WhatsApp pelanggan:\n` +
+          `Gunakan perintah di bawah ini untuk membuat dan mengirim link bayar Multimediatama langsung ke WhatsApp pelanggan:\n` +
           `\`/tagih ${fromPhone || effectivePhone} <nominal> ${orderTitle}\``
         );
 
@@ -3447,7 +3447,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
         `• *Nominal:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
         `📸 Kirimkan bukti transfer ke Telegram bot (@MultimediaAiBot) atau admin untuk verifikasi otomatis!\n\n` +
         `━━━━━━━━━━━━━━━━━━\n` +
-        `💳 *METODE 2: QRIS / VA / DOKU:*\n` +
+        `💳 *METODE 2: QRIS / VIRTUAL ACCOUNT (MULTIMEDIATAMA):*\n` +
         `👉 ${dokuResult.paymentUrl}\n\n` +
         pkgListMsg +
         `_Kuota akan langsung ditambahkan otomatis begitu pembayaran berhasil._`
@@ -4734,7 +4734,7 @@ async function sendAdminPaymentMenu(env, chatId) {
     : "🔴 *Belum Dikonfigurasi*";
 
   const text =
-    `💳 *Integrasi Pembayaran DOKU (Jokul Checkout)*\n\n` +
+    `💳 *Integrasi Pembayaran Multimediatama (QRIS & Payment Gateway)*\n\n` +
     `• *Status Gateway:* ${statusBadge}\n` +
     `• *Client ID:* \`${doku.clientId || "Belum diisi"}\`\n` +
     `• *Secret Key:* \`${doku.secretKey ? "••••••••" + doku.secretKey.slice(-4) : "Belum diisi"}\`\n` +
@@ -4742,9 +4742,9 @@ async function sendAdminPaymentMenu(env, chatId) {
     `📊 *Ringkasan Transaksi Lunas:*\n` +
     `• Berhasil: \`${totalSuccess}\` transaksi\n` +
     `• Omset Masuk: *Rp ${Number(totalAmount).toLocaleString("id-ID")}*\n\n` +
-    `🔗 *URL Webhook Notifikasi DOKU:*\n` +
+    `🔗 *URL Webhook Notifikasi Multimediatama:*\n` +
     `\`${webhookUrl}\`\n\n` +
-    `_Daftarkan URL Webhook di atas pada Dashboard DOKU Merchant Anda._`;
+    `_Daftarkan URL Webhook di atas pada Dashboard Merchant Anda._`;
 
   const buttons = [
     [
@@ -5067,7 +5067,7 @@ async function sendAdminMenu(env, chatId) {
             { text: "📱 Rekening DANA (AI)", callback_data: "menu_admin_dana" }
           ],
           [
-            { text: "💳 Pembayaran DOKU", callback_data: "menu_payment" },
+            { text: "💳 Pembayaran Multimediatama", callback_data: "menu_payment" },
             { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
           ]
         ]
@@ -7184,7 +7184,7 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
-  // --- SUBMENU & AKSI PEMBAYARAN DOKU ---
+  // --- SUBMENU & AKSI PEMBAYARAN MULTIMEDIATAMA ---
   if (data === "menu_payment") {
     if (!admin) {
       await answerCallback(env, query.id, "Khusus administrator!", true);
@@ -7203,8 +7203,8 @@ async function handleCallbackQuery(env, query) {
     await answerCallback(env, query.id);
     await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_doku_client_id') ON CONFLICT(key) DO UPDATE SET value='awaiting_doku_client_id'").bind(`admin_state_${userId}`).run();
     await sendText(env, chatId,
-      "🔑 *Pengaturan Client ID DOKU*\n\n" +
-      "Silakan kirimkan Client ID merchant DOKU Anda sekarang.\n\n" +
+      "🔑 *Pengaturan Client ID Multimediatama*\n\n" +
+      "Silakan kirimkan Client ID merchant Multimediatama Anda sekarang.\n\n" +
       "💡 Dapatkan Client ID di https://dashboard.doku.com/\n" +
       "Ketik /cancel untuk membatalkan."
     );
@@ -7219,8 +7219,8 @@ async function handleCallbackQuery(env, query) {
     await answerCallback(env, query.id);
     await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_doku_secret_key') ON CONFLICT(key) DO UPDATE SET value='awaiting_doku_secret_key'").bind(`admin_state_${userId}`).run();
     await sendText(env, chatId,
-      "🔐 *Pengaturan Secret Key DOKU*\n\n" +
-      "Silakan kirimkan Secret Key merchant DOKU Anda sekarang.\n\n" +
+      "🔐 *Pengaturan Secret Key Multimediatama*\n\n" +
+      "Silakan kirimkan Secret Key merchant Multimediatama Anda sekarang.\n\n" +
       "💡 Dapatkan Secret Key di https://dashboard.doku.com/\n" +
       "Ketik /cancel untuk membatalkan."
     );
@@ -7297,7 +7297,7 @@ async function handleCallbackQuery(env, query) {
       `\`08123456789 50000 Pembayaran Kaos Ukuran L\`\n\n` +
       `📌 *Contoh 2 (Tagihan Jasa):*\n` +
       `\`08987654321 250000 Jasa Desain Grafis & Logo\`\n\n` +
-      `_Bot akan otomatis menerbitkan invoice DOKU dan mengirimkannya ke WhatsApp target (jika nomor HP)._\n\n` +
+      `_Bot akan otomatis menerbitkan invoice Multimediatama dan mengirimkannya ke WhatsApp target (jika nomor HP)._\n\n` +
       `Ketik /cancel untuk membatalkan.`
     );
     return;
@@ -8413,7 +8413,7 @@ async function handleMessage(env, message) {
       await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
       if (!text.startsWith("/cancel")) {
         await setDokuConfig(env, { clientId: text.trim() });
-        await sendText(env, chatId, `✅ *Client ID DOKU Berhasil Disimpan!*\n\nClient ID: \`${text.trim()}\``);
+        await sendText(env, chatId, `✅ *Client ID Multimediatama Berhasil Disimpan!*\n\nClient ID: \`${text.trim()}\``);
         await sendAdminPaymentMenu(env, chatId);
         return;
       }
@@ -8423,7 +8423,7 @@ async function handleMessage(env, message) {
       await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
       if (!text.startsWith("/cancel")) {
         await setDokuConfig(env, { secretKey: text.trim() });
-        await sendText(env, chatId, `✅ *Secret Key DOKU Berhasil Disimpan!*\n\nSecret Key telah tersimpan aman.`);
+        await sendText(env, chatId, `✅ *Secret Key Multimediatama Berhasil Disimpan!*\n\nSecret Key telah tersimpan aman.`);
         await sendAdminPaymentMenu(env, chatId);
         return;
       }
@@ -8474,7 +8474,7 @@ async function handleMessage(env, message) {
                 `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
                 `💳 *Silakan lakukan pembayaran melalui tautan berikut:*\n` +
                 `👉 ${dokuResult.paymentUrl}\n\n` +
-                `_Didukung oleh DOKU (QRIS Semua Bank, Virtual Account, e-Wallet)._`;
+                `_Didukung oleh Multimediatama (QRIS Semua Bank, Virtual Account, e-Wallet)._`;
               waSent = await sendWaText(env, target, waMsg);
             }
 
@@ -8490,7 +8490,7 @@ async function handleMessage(env, message) {
                 reply_markup: {
                   inline_keyboard: [
                     [{ text: "💳 Buka Halaman Bayar", url: dokuResult.paymentUrl }],
-                    [{ text: "💳 Menu Pembayaran DOKU", callback_data: "menu_payment" }]
+                    [{ text: "💳 Menu Pembayaran Multimediatama", callback_data: "menu_payment" }]
                   ]
                 }
               }
@@ -8553,7 +8553,7 @@ async function handleMessage(env, message) {
 
   }
 
-  // Perintah Tagihan DOKU (/tagih)
+  // Perintah Tagihan Multimediatama (/tagih)
   if (text.startsWith("/tagih")) {
     if (!admin) {
       await sendText(env, chatId, "Perintah ini khusus administrator.");
@@ -8601,7 +8601,7 @@ async function handleMessage(env, message) {
             `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
             `💳 *Silakan lakukan pembayaran melalui tautan berikut:*\n` +
             `👉 ${dokuResult.paymentUrl}\n\n` +
-            `_Didukung oleh DOKU (QRIS Semua Bank, Virtual Account, e-Wallet)._`;
+            `_Didukung oleh Multimediatama (QRIS Semua Bank, Virtual Account, e-Wallet)._`;
           waSent = await sendWaText(env, target, waMsg);
         }
 
@@ -13000,12 +13000,12 @@ export default {
         return json({ ok: false, error: e.message }, 500);
       }
     }
-    if (url.pathname === "/payment/doku/notify" && request.method === "POST") {
+    if ((url.pathname === "/payment/doku/notify" || url.pathname === "/payment/multimediatama/notify") && request.method === "POST") {
       try {
         const body = await request.json();
         const invoiceNumber = body.order?.invoice_number;
         const status = (body.transaction?.status || body.order?.status || "").toUpperCase();
-        const method = body.payment?.payment_method_type || "DOKU QRIS";
+        const method = body.payment?.payment_method_type || "Multimediatama QRIS";
 
         if (!invoiceNumber) {
           return json({ ok: false, error: "Missing invoice_number" }, 400);
@@ -13017,7 +13017,7 @@ export default {
 
         return json({ ok: true, status: "OK" });
       } catch (e) {
-        console.error("DOKU webhook error:", e);
+        console.error("Multimediatama webhook error:", e);
         return json({ ok: false, error: e.message }, 500);
       }
     }
@@ -13038,7 +13038,7 @@ export default {
         const body = await request.json();
         const inv = body.invoice_number;
         if (!inv) return json({ ok: false, error: "Invoice is required" }, 400);
-        const res = await fulfillTransaction(env, inv, "DOKU QRIS (Simulation)");
+        const res = await fulfillTransaction(env, inv, "Multimediatama QRIS (Simulation)");
         return json(res);
       } catch (e) {
         return json({ ok: false, error: e.message }, 500);
