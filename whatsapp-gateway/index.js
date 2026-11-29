@@ -238,7 +238,7 @@ class WhatsAppSession {
         defaultQueryTimeoutMs: 60000,
         retryRequestDelayMs: 250,
         generateHighQualityLinkPreview: false,
-        emitOwnEvents: false,
+        emitOwnEvents: true,
         getMessage: async (key) => {
           if (key?.id && messageCache.has(key.id)) {
             return messageCache.get(key.id);
