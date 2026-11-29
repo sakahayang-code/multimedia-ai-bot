@@ -1665,33 +1665,40 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "Multimedi
 
     // 1. PRIORITAS UTAMA: Transaksi Pembelian Kuota AI (QUOTA)
     if (trans.transaction_type === "QUOTA") {
-      let quotaToAdd = 50;
-      let packageLabel = "50 Kuota Pesan AI";
+      const packages = await getQuotaPackages(env);
+      const amt = Number(trans.amount || 0);
+      let quotaToAdd = 0;
+      let packageLabel = "";
 
       if (trans.items_json) {
         try {
           const itemObj = JSON.parse(trans.items_json);
-          if (itemObj.quota) {
-            quotaToAdd = Number(itemObj.quota);
-          } else if (itemObj.package) {
-            packageLabel = itemObj.package;
-            const match = itemObj.package.match(/(\d+)/);
-            if (match) quotaToAdd = parseInt(match[1], 10);
-          }
+          if (itemObj.quota) quotaToAdd = Number(itemObj.quota);
+          if (itemObj.package) packageLabel = String(itemObj.package);
         } catch {}
       }
 
-      const amt = Number(trans.amount || 0);
-      if (!quotaToAdd || quotaToAdd <= 50) {
-        if (amt >= 55000) {
-          quotaToAdd = 500;
-          packageLabel = "👑 Paket Sultan (500 Pesan AI)";
-        } else if (amt >= 20000) {
-          quotaToAdd = 150;
-          packageLabel = "🚀 Paket Populer (150 Pesan AI)";
-        } else {
-          quotaToAdd = 50;
-          packageLabel = "📦 Paket Hemat (50 Pesan AI)";
+      // Sinkronkan paket berdasarkan kuota atau nominal harga yang dibayarkan
+      let matchedPkg = null;
+      if (quotaToAdd > 0) {
+        matchedPkg = packages.find(p => Number(p.quota) === quotaToAdd);
+      }
+      if (!matchedPkg && amt > 0) {
+        matchedPkg = packages.find(p => Math.abs(Number(p.price) - amt) <= 1000);
+      }
+      if (!matchedPkg && packages.length > 0 && amt > 0) {
+        matchedPkg = [...packages].sort((a, b) => Math.abs(Number(a.price) - amt) - Math.abs(Number(b.price) - amt))[0];
+      }
+
+      if (matchedPkg) {
+        quotaToAdd = matchedPkg.quota;
+        packageLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan AI)`;
+      } else {
+        if (!quotaToAdd || quotaToAdd <= 0) {
+          quotaToAdd = Math.max(50, Math.floor(amt / 200));
+        }
+        if (!packageLabel) {
+          packageLabel = `${quotaToAdd} Kuota Pesan AI`;
         }
       }
 
@@ -2149,22 +2156,20 @@ async function handleIncomingPaymentReceipt(env, chatId, userId, user, admin, me
     } catch {}
 
     const packages = await getQuotaPackages(env);
-    let matchedPkg = null;
+    let matchedPkg = packages.find(p => Math.abs(Number(p.price) - amountTransferred) <= 1000);
+    if (!matchedPkg && packages.length > 0) {
+      matchedPkg = [...packages].sort((a, b) => Math.abs(Number(a.price) - amountTransferred) - Math.abs(Number(b.price) - amountTransferred))[0];
+    }
 
     if (pendingTrans && Math.abs(Number(pendingTrans.amount) - amountTransferred) <= 1000) {
       targetInvoice = pendingTrans.invoice_number;
-    } else {
-      matchedPkg = packages.find(p => Math.abs(Number(p.price) - amountTransferred) <= 1000);
-      if (!matchedPkg) {
-        matchedPkg = [...packages].sort((a, b) => Math.abs(Number(a.price) - amountTransferred) - Math.abs(Number(b.price) - amountTransferred))[0];
-      }
     }
 
     let quotaToAdd = 50;
     let packageLabel = "50 Kuota Pesan AI";
     if (matchedPkg) {
       quotaToAdd = matchedPkg.quota;
-      packageLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan)`;
+      packageLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan AI)`;
     } else if (pendingTrans && pendingTrans.items_json) {
       try {
         const itemObj = JSON.parse(pendingTrans.items_json);
@@ -2424,7 +2429,7 @@ function renderSuccessHtml(trans, matchedProduct = null) {
     }
     if (quotaLabel === "Kuota Pesan AI") {
       const amt = Number(trans?.amount || 0);
-      quotaLabel = amt >= 55000 ? "👑 Paket Sultan (500 Pesan AI)" : (amt >= 20000 ? "🚀 Paket Populer (150 Pesan AI)" : "📦 Paket Hemat (50 Pesan AI)");
+      quotaLabel = amt >= 25000 ? "👑 Paket Sultan (500 Pesan AI)" : (amt >= 10000 ? "🚀 Paket Populer (150 Pesan AI)" : "📦 Paket Hemat (50 Pesan AI)");
     }
   }
 
@@ -3392,7 +3397,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
           let packageLabel = "50 Kuota Pesan AI";
           if (matchedPkg) {
             quotaToAdd = matchedPkg.quota;
-            packageLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan)`;
+            packageLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan AI)`;
           } else {
             quotaToAdd = Math.max(50, Math.floor(amountTransferred / 200));
             packageLabel = `${quotaToAdd} Kuota Pesan AI`;
@@ -4982,9 +4987,9 @@ async function sendAdminDigitalProductsMenu(env, chatId) {
 }
 
 const DEFAULT_QUOTA_PACKAGES = [
-  { id: "50", name: "Paket Hemat", quota: 50, price: 10000, emoji: "📦" },
-  { id: "150", name: "Paket Populer", quota: 150, price: 25000, emoji: "🚀" },
-  { id: "500", name: "Paket Sultan", quota: 500, price: 60000, emoji: "👑" }
+  { id: "50", name: "Paket Hemat", quota: 50, price: 5000, emoji: "📦" },
+  { id: "150", name: "Paket Populer", quota: 150, price: 10000, emoji: "🚀" },
+  { id: "500", name: "Paket Sultan", quota: 500, price: 30000, emoji: "👑" }
 ];
 
 async function getQuotaPackages(env) {
@@ -7578,10 +7583,10 @@ async function handleCallbackQuery(env, query) {
     let matched = packages.find(p => String(p.id) === String(quotaStr) || String(p.quota) === String(quotaStr));
     if (!matched) {
       const quotaNum = Number(quotaStr) || 50;
-      let price = 10000;
-      if (quotaNum === 150) price = 25000;
-      else if (quotaNum === 500) price = 60000;
-      else price = quotaNum * 200;
+      let price = 5000;
+      if (quotaNum === 150) price = 10000;
+      else if (quotaNum === 500) price = 30000;
+      else price = quotaNum * 100;
       matched = { id: quotaStr, name: `Paket ${quotaNum} Kuota`, quota: quotaNum, price };
     }
 
