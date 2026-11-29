@@ -457,10 +457,16 @@ class WhatsAppSession {
               rawMsg.documentWithCaptionMessage?.message;
           }
 
-          // Deteksi Pesanan Katalog WhatsApp (Cart Order atau Product Message)
+          // Deteksi Pesanan Katalog WhatsApp (Cart Order atau Product Message, baik pesan langsung maupun balasan produk)
+          const quotedMsg =
+            rawMsg?.extendedTextMessage?.contextInfo?.quotedMessage ||
+            rawMsg?.contextInfo?.quotedMessage;
+          const quotedOrder = quotedMsg?.orderMessage;
+          const quotedProd = quotedMsg?.productMessage?.product;
+
           let orderData = null;
-          if (rawMsg?.orderMessage) {
-            const o = rawMsg.orderMessage;
+          if (rawMsg?.orderMessage || quotedOrder) {
+            const o = rawMsg?.orderMessage || quotedOrder;
             const rawTotal = Number(o.totalAmount1000 || 0);
             const amount = rawTotal > 0 ? Math.round(rawTotal / 1000) : 0;
             orderData = {
@@ -469,11 +475,11 @@ class WhatsAppSession {
               itemCount: o.itemCount || 1,
               amount: amount,
               currency: o.totalCurrencyCode || "IDR",
-              note: o.message || "",
+              note: o.message || rawMsg?.extendedTextMessage?.text || "",
               token: o.token || ""
             };
-          } else if (rawMsg?.productMessage) {
-            const p = rawMsg.productMessage.product || {};
+          } else if (rawMsg?.productMessage || quotedProd) {
+            const p = (rawMsg?.productMessage?.product || quotedProd) || {};
             const rawTotal = Number(p.priceAmount1000 || 0);
             const amount = rawTotal > 0 ? Math.round(rawTotal / 1000) : 0;
             orderData = {
@@ -482,7 +488,7 @@ class WhatsAppSession {
               itemCount: 1,
               amount: amount,
               currency: p.currencyCode || "IDR",
-              note: p.description || "",
+              note: rawMsg?.conversation || rawMsg?.extendedTextMessage?.text || p.description || "",
               token: ""
             };
           }
