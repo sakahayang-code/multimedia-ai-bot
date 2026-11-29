@@ -12345,7 +12345,7 @@ cat <<'DAEMON' > ~/wa-gateway/daemon.sh
 LAST_REG=""
 while true; do
   sleep 15
-  if ! pgrep -f "node index.js" > /dev/null; then
+  if ! curl -s --max-time 2 http://127.0.0.1:7860/ping > /dev/null && ! pgrep -f "node.*index.js" > /dev/null; then
     nohup node ~/wa-gateway/index.js >> ~/wa-gateway/gateway.log 2>&1 &
   fi
   if ! pgrep -f "cloudflared tunnel" > /dev/null; then

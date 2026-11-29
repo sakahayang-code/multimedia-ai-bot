@@ -656,10 +656,8 @@ class WhatsAppSession {
       for (const file of files) {
         if (file === "creds.json") continue;
         if (
-          file.startsWith("session-") ||
           file.startsWith("sender-key-") ||
-          file.startsWith("app-state-sync-key-") ||
-          file.startsWith("pre-key-")
+          file.startsWith("app-state-sync-key-")
         ) {
           try {
             fs.unlinkSync(path.join(this.dir, file));
@@ -1054,12 +1052,8 @@ app.post("/update", requireSecret, async (req, res) => {
     const newCode = await resp.text();
     if (newCode && newCode.includes("@whiskeysockets/baileys")) {
       fs.writeFileSync(__filename, newCode, "utf8");
-      // Bersihkan session keys korup agar fresh dan langsung bebas error enkripsi (creds.json tetap aman!)
-      for (const s of sessions.values()) {
-        s.cleanSessionKeys();
-      }
-      res.json({ ok: true, message: "Gateway berhasil diperbarui & sesi enkripsi disegarkan! Memulai ulang proses..." });
-      logger.info("Gateway index.js diperbarui dari worker & session keys disegarkan. Memulai ulang...");
+      res.json({ ok: true, message: "Gateway berhasil diperbarui! Memulai ulang proses..." });
+      logger.info("Gateway index.js diperbarui dari worker. Memulai ulang...");
       setTimeout(() => process.exit(0), 1000);
       return;
     }
