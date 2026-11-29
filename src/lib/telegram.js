@@ -53,8 +53,9 @@ export async function sendPhoto(env, chatId, photo, caption = "", extra = {}) {
       if (typeof v === "object") form.append(k, JSON.stringify(v));
       else form.append(k, String(v));
     }
-    const blob = photo instanceof Blob ? photo : (photo.blob || new Blob([photo.bytes || photo], { type: "image/png" }));
-    const filename = photo.filename || "qrcode.png";
+    const mime = photo.mimeType || (photo instanceof Blob ? photo.type : "image/jpeg") || "image/jpeg";
+    const blob = photo instanceof Blob ? photo : (photo.blob || new Blob([photo.bytes || photo], { type: mime }));
+    const filename = photo.filename || (photo instanceof File ? photo.name : "photo.jpg");
     form.append("photo", blob, filename);
 
     const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendPhoto`, {

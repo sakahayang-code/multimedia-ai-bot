@@ -431,3 +431,176 @@ export async function summarizeMemory(env, oldMemory, messages) {
     history: []
   });
 }
+
+export function base64ToUint8Array(base64) {
+  const binaryString = atob(base64);
+  const len = binaryString.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export function parseImagePromptAndOptions(rawInput) {
+  let prompt = String(rawInput || "").trim();
+  let aspectRatio = "1:1";
+
+  const directRegex = /--(1:1|16:9|9:16|4:3|3:4)\b/i;
+  const arRegex = /(?:--ar|--ratio|--rasio|-ar)\s*(1:1|16:9|9:16|4:3|3:4)\b/i;
+
+  const matchDirect = prompt.match(directRegex);
+  const matchAr = prompt.match(arRegex);
+
+  if (matchDirect) {
+    aspectRatio = matchDirect[1];
+    prompt = prompt.replace(directRegex, "").trim();
+  } else if (matchAr) {
+    aspectRatio = matchAr[1];
+    prompt = prompt.replace(arRegex, "").trim();
+  }
+
+  prompt = prompt.replace(/\s+/g, " ").trim();
+  return { prompt, aspectRatio };
+}
+
+export async function generateImageWithImagen3(env, options = {}) {
+  const {
+    prompt,
+    aspectRatio = "1:1",
+    sampleCount = 1,
+    apiKey = null,
+    optimizePrompt = true
+  } = options;
+
+  if (!prompt || !prompt.trim()) {
+    return {
+      ok: false,
+      error: "Deskripsi gambar (prompt) tidak boleh kosong."
+    };
+  }
+
+  const activeKey = apiKey || (await getActiveGeminiKey(env));
+  if (!activeKey) {
+    return {
+      ok: false,
+      error: "API Key Gemini belum dikonfigurasi. Atur melalui perintah /setkey atau di Cloudflare Secret."
+    };
+  }
+
+  const validAspectRatios = ["1:1", "3:4", "4:3", "9:16", "16:9"];
+  const finalAspectRatio = validAspectRatios.includes(aspectRatio) ? aspectRatio : "1:1";
+
+  let finalPrompt = prompt.trim();
+  let optimizedPrompt = null;
+
+  if (optimizePrompt) {
+    try {
+      const opt = await askGemini(env, {
+        prompt: `Translate and refine this image generation prompt into a rich, detailed, photorealistic English visual prompt suitable for Google Imagen 3. Describe the scene, subject, camera shot, lighting, atmosphere, and artistic style. Output ONLY the English prompt in 1-2 concise sentences without quotation marks or explanations:\n\n"${finalPrompt}"`,
+        history: [],
+        apiKey: activeKey
+      });
+      if (opt && opt.trim().length > 5 && !opt.toLowerCase().includes("error")) {
+        optimizedPrompt = opt.trim().replace(/^["']|["']$/g, "");
+        finalPrompt = optimizedPrompt;
+      }
+    } catch (e) {
+      console.warn("Gagal mengoptimalkan prompt via Gemini, memakai prompt asli:", e.message);
+    }
+  }
+
+  const models = ["imagen-3.0-generate-002", "imagen-3.0-generate-001"];
+  let lastError = null;
+
+  for (const model of models) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 45000);
+
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:predict`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": activeKey
+          },
+          body: JSON.stringify({
+            instances: [
+              {
+                prompt: finalPrompt
+              }
+            ],
+            parameters: {
+              sampleCount: Math.min(Math.max(1, sampleCount), 4),
+              aspectRatio: finalAspectRatio,
+              outputMimeType: "image/jpeg"
+            }
+          }),
+          signal: controller.signal
+        }
+      );
+
+      clearTimeout(timeoutId);
+
+      const rawText = await response.text();
+      let data = {};
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        throw new Error(`Respon server tidak valid (${response.status}): ${rawText.slice(0, 100)}`);
+      }
+
+      if (!response.ok) {
+        const errorMsg = data?.error?.message || `HTTP ${response.status}`;
+        const errorCode = data?.error?.code || response.status;
+        const err = new Error(errorMsg);
+        err.status = errorCode;
+        err.raw = data;
+        throw err;
+      }
+
+      const predictions = data.predictions || [];
+      if (predictions.length === 0 || !predictions[0].bytesBase64Encoded) {
+        throw new Error("Google Imagen tidak mengembalikan data gambar.");
+      }
+
+      return {
+        ok: true,
+        model,
+        originalPrompt: prompt,
+        optimizedPrompt: optimizedPrompt || finalPrompt,
+        aspectRatio: finalAspectRatio,
+        base64: predictions[0].bytesBase64Encoded,
+        mimeType: predictions[0].mimeType || "image/jpeg"
+      };
+    } catch (err) {
+      lastError = err;
+      console.warn(`Percobaan model ${model} gagal:`, err.message);
+      if (err.status === 403 || /billing|permission|denied|quota|unregistered/i.test(err.message || "")) {
+        break;
+      }
+    }
+  }
+
+  let userFriendlyMsg = lastError?.message || "Gagal membuat gambar dengan Imagen 3.";
+  if (lastError?.status === 403 || /billing|permission|not found|unregistered/i.test(userFriendlyMsg)) {
+    userFriendlyMsg =
+      "⚠️ *Akses Google Cloud Billing Diperlukan*\n\n" +
+      "Model Imagen 3 memerlukan akun Google AI Studio yang telah mengaktifkan penagihan (*Billing Enabled / Pay-As-You-Go*).\n\n" +
+      "💡 *Cara Mengaktifkan:*\n" +
+      "1. Kunjungi https://aistudio.google.com/\n" +
+      "2. Masuk ke menu **Get API key** dan hubungkan Google Cloud Project Anda dengan akun penagihan (*Billing Account*).\n\n" +
+      `_Keterangan Google: ${lastError.message}_`;
+  } else if (/safety|blocked|violate/i.test(userFriendlyMsg)) {
+    userFriendlyMsg = "⚠️ *Prompt Ditolak Filter Keamanan*\n\nDeskripsi gambar terdeteksi melanggar kebijakan konten Google AI. Coba gunakan deskripsi yang lebih umum dan aman.";
+  }
+
+  return {
+    ok: false,
+    error: userFriendlyMsg,
+    originalPrompt: prompt,
+    optimizedPrompt: optimizedPrompt || finalPrompt
+  };
+}
