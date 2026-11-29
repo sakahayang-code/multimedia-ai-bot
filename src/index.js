@@ -5245,56 +5245,221 @@ async function handleSaveApiKey(env, chatId, newKey) {
 }
 
 async function sendAdminPaymentMenu(env, chatId) {
-  const doku = await getDokuConfig(env);
-  const workerOrigin = "https://multimedia-ai-bot.info-sakahayang.workers.dev";
-  const webhookUrl = `${workerOrigin}/payment/doku/notify`;
+  const danaConfig = await getDanaConfig(env);
 
   let totalSuccess = 0;
   let totalAmount = 0;
+  let totalPending = 0;
+  let todayCount = 0;
+  let todayAmount = 0;
+
   try {
     const stats = await env.DB.prepare(`
-      SELECT COUNT(*) as count, SUM(amount) as sum
-      FROM transactions WHERE status = 'SUCCESS'
+      SELECT 
+        COUNT(CASE WHEN status = 'SUCCESS' THEN 1 END) as success_count,
+        SUM(CASE WHEN status = 'SUCCESS' THEN amount ELSE 0 END) as success_sum,
+        COUNT(CASE WHEN status = 'PENDING' THEN 1 END) as pending_count,
+        COUNT(CASE WHEN status = 'SUCCESS' AND date(datetime(created_at, '+7 hours')) = date('now', '+7 hours') THEN 1 END) as today_count,
+        SUM(CASE WHEN status = 'SUCCESS' AND date(datetime(created_at, '+7 hours')) = date('now', '+7 hours') THEN amount ELSE 0 END) as today_sum
+      FROM transactions
     `).first();
-    totalSuccess = stats?.count || 0;
-    totalAmount = stats?.sum || 0;
-  } catch {}
 
-  const isConfigured = !!(doku.clientId && doku.secretKey);
-  const statusBadge = isConfigured
-    ? (doku.mode === "production" ? "🟢 *Live / Production*" : "🟡 *Testing / Sandbox*")
-    : "🔴 *Belum Dikonfigurasi*";
+    if (stats) {
+      totalSuccess = stats.success_count || 0;
+      totalAmount = stats.success_sum || 0;
+      totalPending = stats.pending_count || 0;
+      todayCount = stats.today_count || 0;
+      todayAmount = stats.today_sum || 0;
+    }
+  } catch (e) {
+    console.error("Gagal load payment stats:", e);
+  }
 
   const text =
-    `💳 *Integrasi Pembayaran Multimediatama (QRIS & Payment Gateway)*\n\n` +
-    `• *Status Gateway:* ${statusBadge}\n` +
-    `• *Client ID:* \`${doku.clientId || "Belum diisi"}\`\n` +
-    `• *Secret Key:* \`${doku.secretKey ? "••••••••" + doku.secretKey.slice(-4) : "Belum diisi"}\`\n` +
-    `• *Mode Saat Ini:* \`${doku.mode.toUpperCase()}\`\n\n` +
-    `📊 *Ringkasan Transaksi Lunas:*\n` +
-    `• Berhasil: \`${totalSuccess}\` transaksi\n` +
-    `• Omset Masuk: *Rp ${Number(totalAmount).toLocaleString("id-ID")}*\n\n` +
-    `🔗 *URL Webhook Notifikasi Multimediatama:*\n` +
-    `\`${webhookUrl}\`\n\n` +
-    `_Daftarkan URL Webhook di atas pada Dashboard Merchant Anda._`;
+    `💳 *Manajemen Transaksi & Pembayaran Multimediatama*\n\n` +
+    `📱 *Metode Pembayaran Resmi:*\n` +
+    `• *Jenis Pembayaran:* Transfer DANA (Verifikasi AI Vision)\n` +
+    `• *Nomor DANA:* \`${danaConfig.number}\`\n` +
+    `• *Atas Nama:* *${danaConfig.name}*\n` +
+    `• *Status Verifikasi AI:* ${danaConfig.enabled ? "🟢 Aktif Otomatis" : "🔴 Dinonaktifkan"}\n\n` +
+    `📊 *Statistik Seluruh Transaksi Database:*\n` +
+    `• Total Transaksi Lunas: \`${totalSuccess}\` transaksi\n` +
+    `• Total Omset Masuk: *Rp ${Number(totalAmount).toLocaleString("id-ID")}*\n` +
+    `• Menunggu Bayar (Pending): \`${totalPending}\` transaksi\n` +
+    `• Omset Lunas Hari Ini: *Rp ${Number(todayAmount).toLocaleString("id-ID")}* (\`${todayCount}\` transaksi)\n\n` +
+    `_Seluruh riwayat pembayaran tersimpan rapi dan dapat difilter berdasarkan rentang tanggal._`;
 
   const buttons = [
     [
-      { text: "🔑 Atur Client ID", callback_data: "doku_set_client_id" },
-      { text: "🔐 Atur Secret Key", callback_data: "doku_set_secret_key" }
+      { text: "📋 Semua Transaksi", callback_data: "doku_list_trans" },
+      { text: "🔍 Filter Rentang Tanggal", callback_data: "trans_filter_menu" }
     ],
     [
-      { text: `🔄 Ganti Mode (${doku.mode === "production" ? "Ke Sandbox" : "Ke Production"})`, callback_data: "doku_toggle_mode" }
-    ],
-    [
-      { text: "📋 Riwayat Transaksi", callback_data: "doku_list_trans" },
-      { text: "🧾 Buat Tagihan Bebas", callback_data: "doku_create_invoice_prompt" }
+      { text: "🧾 Buat Tagihan Bebas", callback_data: "doku_create_invoice_prompt" },
+      { text: "📱 Pengaturan DANA", callback_data: "menu_admin_dana" }
     ],
     [
       { text: "👑 Panel Admin", callback_data: "menu_admin" },
       { text: "🔙 Menu Utama", callback_data: "menu_home" }
     ]
   ];
+
+  await sendText(env, chatId, text, {
+    parse_mode: "Markdown",
+    reply_markup: { inline_keyboard: buttons }
+  });
+}
+
+function parseDateRangeInput(inputText) {
+  if (!inputText) return null;
+  const clean = inputText.trim();
+
+  // Match YYYY-MM-DD or DD-MM-YYYY or DD/MM/YYYY or YYYY/MM/DD
+  const dateRegex = /\b(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})\b/g;
+  const matches = clean.match(dateRegex);
+  if (!matches || matches.length === 0) return null;
+
+  function toIsoDate(dStr) {
+    const parts = dStr.replace(/\//g, "-").split("-");
+    if (parts[0].length === 4) {
+      // YYYY-MM-DD
+      const y = parts[0];
+      const m = parts[1].padStart(2, "0");
+      const d = parts[2].padStart(2, "0");
+      return `${y}-${m}-${d}`;
+    } else if (parts[2].length === 4) {
+      // DD-MM-YYYY
+      const d = parts[0].padStart(2, "0");
+      const m = parts[1].padStart(2, "0");
+      const y = parts[2];
+      return `${y}-${m}-${d}`;
+    }
+    return null;
+  }
+
+  const d1 = toIsoDate(matches[0]);
+  if (!d1) return null;
+  const d2 = matches.length >= 2 ? (toIsoDate(matches[1]) || d1) : d1;
+
+  const startDate = d1 <= d2 ? d1 : d2;
+  const endDate = d1 <= d2 ? d2 : d1;
+  return { startDate, endDate };
+}
+
+async function sendAdminTransactionFilterMenu(env, chatId) {
+  const text =
+    `🔍 *Filter Riwayat Transaksi Berdasarkan Tanggal* 📅\n\n` +
+    `Pilih rentang tanggal cepat di bawah ini untuk melihat transaksi, atau gunakan opsi input kustom untuk menentukan tanggal spesifik:`;
+
+  const buttons = [
+    [
+      { text: "📅 Hari Ini", callback_data: "trans_filter_today" },
+      { text: "📅 Kemarin", callback_data: "trans_filter_yesterday" }
+    ],
+    [
+      { text: "📅 7 Hari Terakhir", callback_data: "trans_filter_7days" },
+      { text: "📅 30 Hari Terakhir", callback_data: "trans_filter_30days" }
+    ],
+    [
+      { text: "📅 Bulan Ini", callback_data: "trans_filter_this_month" },
+      { text: "📅 Bulan Lalu", callback_data: "trans_filter_last_month" }
+    ],
+    [
+      { text: "🗓️ Input Rentang Tanggal Kustom", callback_data: "trans_filter_custom_prompt" }
+    ],
+    [
+      { text: "🔙 Kembali ke Manajemen Transaksi", callback_data: "menu_payment" }
+    ]
+  ];
+
+  await sendText(env, chatId, text, {
+    parse_mode: "Markdown",
+    reply_markup: { inline_keyboard: buttons }
+  });
+}
+
+async function sendFilteredTransactionsList(env, chatId, startDate, endDate, rangeLabel, page = 1) {
+  const pageSize = 8;
+  const offset = (page - 1) * pageSize;
+
+  let summary = { total_count: 0, success_count: 0, success_sum: 0, pending_count: 0 };
+  let transactions = [];
+
+  try {
+    const statRow = await env.DB.prepare(`
+      SELECT 
+        COUNT(*) as total_count,
+        COUNT(CASE WHEN status = 'SUCCESS' THEN 1 END) as success_count,
+        SUM(CASE WHEN status = 'SUCCESS' THEN amount ELSE 0 END) as success_sum,
+        COUNT(CASE WHEN status = 'PENDING' THEN 1 END) as pending_count
+      FROM transactions
+      WHERE date(datetime(created_at, '+7 hours')) >= ? AND date(datetime(created_at, '+7 hours')) <= ?
+    `).bind(startDate, endDate).first();
+
+    if (statRow) {
+      summary = {
+        total_count: statRow.total_count || 0,
+        success_count: statRow.success_count || 0,
+        success_sum: statRow.success_sum || 0,
+        pending_count: statRow.pending_count || 0
+      };
+    }
+
+    const rows = await env.DB.prepare(`
+      SELECT * FROM transactions
+      WHERE date(datetime(created_at, '+7 hours')) >= ? AND date(datetime(created_at, '+7 hours')) <= ?
+      ORDER BY created_at DESC
+      LIMIT ? OFFSET ?
+    `).bind(startDate, endDate, pageSize, offset).all();
+
+    transactions = rows?.results || [];
+  } catch (err) {
+    console.error("Gagal load filtered transactions:", err);
+  }
+
+  const totalPages = Math.max(1, Math.ceil(summary.total_count / pageSize));
+
+  let text =
+    `📅 *Riwayat Transaksi: ${rangeLabel}*\n` +
+    `• Periode: \`${startDate}\` s/d \`${endDate}\` (WIB)\n\n` +
+    `📊 *Ringkasan Periode:*\n` +
+    `• Total Transaksi: \`${summary.total_count}\` transaksi\n` +
+    `• Lunas (Sukses): \`${summary.success_count}\` (*Rp ${Number(summary.success_sum).toLocaleString("id-ID")}*)\n` +
+    `• Menunggu Bayar (Pending): \`${summary.pending_count}\` transaksi\n\n`;
+
+  if (transactions.length === 0) {
+    text += `_Tidak ada transaksi yang tercatat pada rentang tanggal ini._`;
+  } else {
+    text += `📋 *Daftar Transaksi (Halaman ${page}/${totalPages}):*\n\n`;
+    text += transactions.map((t, idx) => {
+      const itemNum = offset + idx + 1;
+      const date = t.created_at ? t.created_at.slice(0, 16) : "-";
+      const icon = t.status === "SUCCESS" ? "🟢 LUNAS" : (t.status === "FAILED" || t.status === "CANCELLED" ? "🔴 " + t.status : "🟡 PENDING");
+      const client = t.customer_name ? `${t.customer_name} (${t.customer_phone || t.user_id})` : (t.customer_phone || t.user_id);
+      return `${itemNum}. *[${icon}]* \`${t.invoice_number}\`\n   • Nominal: *Rp ${Number(t.amount).toLocaleString("id-ID")}*\n   • Tipe: \`${t.transaction_type}\` (${t.platform})\n   • Pelanggan: *${client}*\n   • Waktu: ${date}`;
+    }).join("\n\n");
+  }
+
+  const buttons = [];
+  const navRow = [];
+  if (page > 1) {
+    navRow.push({ text: "⬅️ Sebelumnya", callback_data: `trans_pg:${startDate}:${endDate}:${page - 1}` });
+  }
+  if (totalPages > 1) {
+    navRow.push({ text: `📄 ${page}/${totalPages}`, callback_data: `trans_pg:${startDate}:${endDate}:${page}` });
+  }
+  if (page < totalPages) {
+    navRow.push({ text: "Berikutnya ➡️", callback_data: `trans_pg:${startDate}:${endDate}:${page + 1}` });
+  }
+  if (navRow.length > 0) buttons.push(navRow);
+
+  buttons.push([
+    { text: "🔍 Ganti Rentang Tanggal", callback_data: "trans_filter_menu" },
+    { text: "🔄 Refresh", callback_data: `trans_pg:${startDate}:${endDate}:${page}` }
+  ]);
+  buttons.push([
+    { text: "🔙 Manajemen Transaksi", callback_data: "menu_payment" }
+  ]);
 
   await sendText(env, chatId, text, {
     parse_mode: "Markdown",
@@ -7727,48 +7892,102 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
-  if (data === "doku_set_client_id") {
+  if (data === "trans_filter_menu") {
     if (!admin) {
       await answerCallback(env, query.id, "Khusus administrator!", true);
       return;
     }
     await answerCallback(env, query.id);
-    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_doku_client_id') ON CONFLICT(key) DO UPDATE SET value='awaiting_doku_client_id'").bind(`admin_state_${userId}`).run();
-    await sendText(env, chatId,
-      "🔑 *Pengaturan Client ID Multimediatama*\n\n" +
-      "Silakan kirimkan Client ID merchant Multimediatama Anda sekarang.\n\n" +
-      "💡 Dapatkan Client ID di https://dashboard.doku.com/\n" +
-      "Ketik /cancel untuk membatalkan."
-    );
+    await sendAdminTransactionFilterMenu(env, chatId);
     return;
   }
 
-  if (data === "doku_set_secret_key") {
-    if (!admin) {
-      await answerCallback(env, query.id, "Khusus administrator!", true);
-      return;
-    }
+  if (data === "trans_filter_today") {
+    if (!admin) return;
     await answerCallback(env, query.id);
-    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_doku_secret_key') ON CONFLICT(key) DO UPDATE SET value='awaiting_doku_secret_key'").bind(`admin_state_${userId}`).run();
+    const nowWib = new Date(Date.now() + 7 * 3600 * 1000);
+    const todayStr = nowWib.toISOString().slice(0, 10);
+    await sendFilteredTransactionsList(env, chatId, todayStr, todayStr, "Hari Ini", 1);
+    return;
+  }
+
+  if (data === "trans_filter_yesterday") {
+    if (!admin) return;
+    await answerCallback(env, query.id);
+    const yestWib = new Date(Date.now() + 7 * 3600 * 1000 - 86400000);
+    const yestStr = yestWib.toISOString().slice(0, 10);
+    await sendFilteredTransactionsList(env, chatId, yestStr, yestStr, "Kemarin", 1);
+    return;
+  }
+
+  if (data === "trans_filter_7days") {
+    if (!admin) return;
+    await answerCallback(env, query.id);
+    const nowWib = new Date(Date.now() + 7 * 3600 * 1000);
+    const todayStr = nowWib.toISOString().slice(0, 10);
+    const startWib = new Date(Date.now() + 7 * 3600 * 1000 - 6 * 86400000);
+    const startStr = startWib.toISOString().slice(0, 10);
+    await sendFilteredTransactionsList(env, chatId, startStr, todayStr, "7 Hari Terakhir", 1);
+    return;
+  }
+
+  if (data === "trans_filter_30days") {
+    if (!admin) return;
+    await answerCallback(env, query.id);
+    const nowWib = new Date(Date.now() + 7 * 3600 * 1000);
+    const todayStr = nowWib.toISOString().slice(0, 10);
+    const startWib = new Date(Date.now() + 7 * 3600 * 1000 - 29 * 86400000);
+    const startStr = startWib.toISOString().slice(0, 10);
+    await sendFilteredTransactionsList(env, chatId, startStr, todayStr, "30 Hari Terakhir", 1);
+    return;
+  }
+
+  if (data === "trans_filter_this_month") {
+    if (!admin) return;
+    await answerCallback(env, query.id);
+    const nowWib = new Date(Date.now() + 7 * 3600 * 1000);
+    const todayStr = nowWib.toISOString().slice(0, 10);
+    const startMonth = todayStr.slice(0, 7) + "-01";
+    await sendFilteredTransactionsList(env, chatId, startMonth, todayStr, "Bulan Ini", 1);
+    return;
+  }
+
+  if (data === "trans_filter_last_month") {
+    if (!admin) return;
+    await answerCallback(env, query.id);
+    const nowWib = new Date(Date.now() + 7 * 3600 * 1000);
+    const y = nowWib.getUTCFullYear();
+    const m = nowWib.getUTCMonth();
+    const prevStart = new Date(Date.UTC(y, m - 1, 1)).toISOString().slice(0, 10);
+    const prevEnd = new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);
+    await sendFilteredTransactionsList(env, chatId, prevStart, prevEnd, "Bulan Lalu", 1);
+    return;
+  }
+
+  if (data === "trans_filter_custom_prompt") {
+    if (!admin) return;
+    await answerCallback(env, query.id);
+    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_trans_custom_date') ON CONFLICT(key) DO UPDATE SET value='awaiting_trans_custom_date'").bind(`admin_state_${userId}`).run();
     await sendText(env, chatId,
-      "🔐 *Pengaturan Secret Key Multimediatama*\n\n" +
-      "Silakan kirimkan Secret Key merchant Multimediatama Anda sekarang.\n\n" +
-      "💡 Dapatkan Secret Key di https://dashboard.doku.com/\n" +
-      "Ketik /cancel untuk membatalkan."
+      `🗓️ *Input Rentang Tanggal Kustom*\n\n` +
+      `Silakan ketik rentang tanggal transaksi yang ingin Anda cari.\n\n` +
+      `*Pilihan Format:*\n` +
+      `• \`YYYY-MM-DD s/d YYYY-MM-DD\` (contoh: \`2026-11-01 s/d 2026-11-29\`)\n` +
+      `• \`DD-MM-YYYY s/d DD-MM-YYYY\` (contoh: \`01-11-2026 s/d 29-11-2026\`)\n` +
+      `• Atau satu tanggal tertentu: \`2026-11-29\`\n\n` +
+      `Ketik /cancel untuk membatalkan.`
     );
     return;
   }
 
-  if (data === "doku_toggle_mode") {
-    if (!admin) {
-      await answerCallback(env, query.id, "Khusus administrator!", true);
-      return;
-    }
-    const current = await getDokuConfig(env);
-    const newMode = current.mode === "production" ? "sandbox" : "production";
-    await setDokuConfig(env, { mode: newMode });
-    await answerCallback(env, query.id, `Mode berhasil diubah ke ${newMode.toUpperCase()}`);
-    await sendAdminPaymentMenu(env, chatId);
+  if (data.startsWith("trans_pg:")) {
+    if (!admin) return;
+    await answerCallback(env, query.id);
+    const parts = data.split(":");
+    const startDate = parts[1];
+    const endDate = parts[2];
+    const page = parseInt(parts[3] || "1", 10);
+    await sendFilteredTransactionsList(env, chatId, startDate, endDate, `${startDate} s/d ${endDate}`, page);
     return;
   }
 
@@ -7780,14 +7999,14 @@ async function handleCallbackQuery(env, query) {
     await answerCallback(env, query.id);
     let transList = [];
     try {
-      const rows = await env.DB.prepare("SELECT * FROM transactions ORDER BY created_at DESC LIMIT 5").all();
+      const rows = await env.DB.prepare("SELECT * FROM transactions ORDER BY created_at DESC LIMIT 10").all();
       transList = rows?.results || [];
     } catch {}
 
     if (transList.length === 0) {
-      await sendText(env, chatId, "📋 Belum ada riwayat transaksi yang tercatat di sistem.", {
+      await sendText(env, chatId, "📋 Belum ada riwayat transaksi yang tercatat di database.", {
         reply_markup: {
-          inline_keyboard: [[{ text: "🔙 Kembali ke Menu Pembayaran", callback_data: "menu_payment" }]]
+          inline_keyboard: [[{ text: "🔙 Kembali ke Manajemen Transaksi", callback_data: "menu_payment" }]]
         }
       });
       return;
@@ -7795,18 +8014,22 @@ async function handleCallbackQuery(env, query) {
 
     const itemsText = transList.map((t, idx) => {
       const date = t.created_at ? t.created_at.slice(0, 16) : "-";
-      const icon = t.status === "SUCCESS" ? "🟢" : (t.status === "FAILED" ? "🔴" : "🟡");
-      return `${idx + 1}. ${icon} *\`${t.invoice_number}\`*\n   • Nominal: *Rp ${Number(t.amount).toLocaleString("id-ID")}*\n   • User: \`${t.user_id}\` (${t.platform})\n   • Tipe: \`${t.transaction_type}\` | Status: *${t.status}*\n   • Waktu: ${date}`;
+      const icon = t.status === "SUCCESS" ? "🟢 LUNAS" : (t.status === "FAILED" || t.status === "CANCELLED" ? "🔴 " + t.status : "🟡 PENDING");
+      const client = t.customer_name ? `${t.customer_name} (${t.customer_phone || t.user_id})` : (t.customer_phone || t.user_id);
+      return `${idx + 1}. *[${icon}]* \`${t.invoice_number}\`\n   • Nominal: *Rp ${Number(t.amount).toLocaleString("id-ID")}*\n   • Tipe: \`${t.transaction_type}\` (${t.platform})\n   • Pelanggan: *${client}*\n   • Waktu: ${date}`;
     }).join("\n\n");
 
     await sendText(env, chatId,
-      `📋 *5 Transaksi Terakhir di Sistem:*\n\n${itemsText}`,
+      `📋 *10 Transaksi Terakhir di Database:*\n\n${itemsText}`,
       {
         parse_mode: "Markdown",
         reply_markup: {
           inline_keyboard: [
-            [{ text: "🔄 Refresh Riwayat", callback_data: "doku_list_trans" }],
-            [{ text: "🔙 Kembali ke Menu Pembayaran", callback_data: "menu_payment" }]
+            [
+              { text: "🔍 Filter Rentang Tanggal", callback_data: "trans_filter_menu" },
+              { text: "🔄 Refresh Riwayat", callback_data: "doku_list_trans" }
+            ],
+            [{ text: "🔙 Kembali ke Manajemen Transaksi", callback_data: "menu_payment" }]
           ]
         }
       }
@@ -8947,24 +9170,35 @@ async function handleMessage(env, message) {
       }
     }
 
-    if (adminState === "awaiting_doku_client_id") {
+    if (adminState === "awaiting_trans_custom_date") {
       await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
-      if (!text.startsWith("/cancel")) {
-        await setDokuConfig(env, { clientId: text.trim() });
-        await sendText(env, chatId, `✅ *Client ID Multimediatama Berhasil Disimpan!*\n\nClient ID: \`${text.trim()}\``);
-        await sendAdminPaymentMenu(env, chatId);
+      if (text.startsWith("/cancel")) {
+        await sendText(env, chatId, "Pencarian transaksi dibatalkan.");
+        await sendAdminTransactionFilterMenu(env, chatId);
         return;
       }
-    }
-
-    if (adminState === "awaiting_doku_secret_key") {
-      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
-      if (!text.startsWith("/cancel")) {
-        await setDokuConfig(env, { secretKey: text.trim() });
-        await sendText(env, chatId, `✅ *Secret Key Multimediatama Berhasil Disimpan!*\n\nSecret Key telah tersimpan aman.`);
-        await sendAdminPaymentMenu(env, chatId);
+      const range = parseDateRangeInput(text);
+      if (!range) {
+        await sendText(env, chatId,
+          "❌ *Format Tanggal Tidak Dikenali*\n\n" +
+          "Harap masukkan format tanggal yang valid:\n" +
+          "• `YYYY-MM-DD s/d YYYY-MM-DD` (contoh: `2026-11-01 s/d 2026-11-29`)\n" +
+          "• `DD-MM-YYYY s/d DD-MM-YYYY` (contoh: `01-11-2026 s/d 29-11-2026`)\n" +
+          "• Atau satu tanggal tertentu: `2026-11-29`",
+          {
+            parse_mode: "Markdown",
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "🔄 Coba Input Lagi", callback_data: "trans_filter_custom_prompt" }],
+                [{ text: "🔍 Menu Filter Tanggal", callback_data: "trans_filter_menu" }]
+              ]
+            }
+          }
+        );
         return;
       }
+      await sendFilteredTransactionsList(env, chatId, range.startDate, range.endDate, `${range.startDate} s/d ${range.endDate}`, 1);
+      return;
     }
 
     if (adminState === "awaiting_doku_invoice") {
@@ -9182,6 +9416,24 @@ async function handleMessage(env, message) {
     return;
   }
 
+  // Perintah Filter / Cari Transaksi Berdasarkan Tanggal (/filtertransaksi atau /caritransaksi)
+  if (text.startsWith("/filtertransaksi") || text.startsWith("/caritransaksi")) {
+    if (!admin) {
+      await sendText(env, chatId, "Perintah ini khusus administrator.");
+      return;
+    }
+    const queryStr = text.replace(/^\/(filtertransaksi|caritransaksi)\s*/i, "").trim();
+    if (queryStr) {
+      const range = parseDateRangeInput(queryStr);
+      if (range) {
+        await sendFilteredTransactionsList(env, chatId, range.startDate, range.endDate, `${range.startDate} s/d ${range.endDate}`, 1);
+        return;
+      }
+    }
+    await sendAdminTransactionFilterMenu(env, chatId);
+    return;
+  }
+
   // Perintah Lihat Seluruh Transaksi Database (/transaksi atau /listtransaksi)
   if (text.startsWith("/transaksi") || text.startsWith("/listtransaksi") || lowerText === "transaksi" || lowerText === "daftar transaksi") {
     if (!admin) {
@@ -9197,7 +9449,14 @@ async function handleMessage(env, message) {
     }
 
     if (transList.length === 0) {
-      await sendText(env, chatId, "📋 Belum ada riwayat transaksi yang tercatat di database.");
+      await sendText(env, chatId, "📋 Belum ada riwayat transaksi yang tercatat di database.", {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🔍 Filter Rentang Tanggal", callback_data: "trans_filter_menu" }],
+            [{ text: "🔙 Kembali ke Manajemen Transaksi", callback_data: "menu_payment" }]
+          ]
+        }
+      });
       return;
     }
 
@@ -9210,7 +9469,18 @@ async function handleMessage(env, message) {
 
     await sendText(env, chatId,
       `📊 *10 TRANSAKSI TERAKHIR DI DATABASE:*\n\n${itemsText}\n\n_Seluruh pembelian dan pembayaran tercatat otomatis di database D1 Cloudflare._`,
-      { parse_mode: "Markdown" }
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: "🔍 Filter Rentang Tanggal", callback_data: "trans_filter_menu" },
+              { text: "🔄 Refresh", callback_data: "doku_list_trans" }
+            ],
+            [{ text: "🔙 Manajemen Transaksi", callback_data: "menu_payment" }]
+          ]
+        }
+      }
     );
     return;
   }
