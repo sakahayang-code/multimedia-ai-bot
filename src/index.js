@@ -1781,6 +1781,12 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "Multimedi
       let fileSent = false;
       const targetPhone = trans.customer_phone || trans.user_id;
 
+      const fileCaption =
+        `📦 *${matchedProduct.product_name}*\n` +
+        `Invoice: \`${trans.invoice_number}\`\n\n` +
+        (matchedProduct.message_template ? `📝 *Petunjuk Akses / Lisensi:*\n${matchedProduct.message_template}\n\n` : "") +
+        `Berkas pesanan resmi Anda.\nTerima kasih banyak telah berbelanja! 🙏`;
+
       // Kirim berkas fisik langsung ke WhatsApp pelanggan
       if (matchedProduct.direct_send && (trans.platform === "whatsapp" || targetPhone)) {
         try {
@@ -1788,7 +1794,7 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "Multimedi
             url: internalFileUrl,
             fileName: fileName,
             mimeType: mimeType,
-            caption: `📦 *${matchedProduct.product_name}*\nBerkas pesanan resmi untuk Invoice: \`${trans.invoice_number}\``
+            caption: fileCaption
           });
         } catch (fErr) {
           console.warn("Gagal sendWaFile saat fulfill:", fErr);
@@ -1804,9 +1810,8 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "Multimedi
         `• *Metode:* ${paymentMethod}\n\n` +
         `Halo Kak *${trans.customer_name || "Pelanggan"}*! Pembayaran Anda telah kami verifikasi secara otomatis.\n\n` +
         (fileSent
-          ? `✅ *Berkas fisik produk pesanan Anda telah berhasil dikirimkan langsung ke chat ini!* Silakan langsung unduh dan simpan dokumen di atas.\n\n`
-          : `✅ *Berkas fisik produk pesanan Anda sedang dikirimkan oleh sistem ke chat ini.*\n\n`) +
-        (matchedProduct.message_template ? `📝 *Petunjuk / Catatan Produk:*\n${matchedProduct.message_template}\n\n` : "") +
+          ? `✅ *Berkas fisik produk pesanan Anda telah berhasil dikirimkan langsung ke chat ini!* Silakan langsung buka dan gunakan dokumen di atas.\n\n`
+          : `✅ *Berkas fisik produk pesanan Anda sedang disiapkan dan akan segera dikirimkan ke chat ini.*\n\n`) +
         `_Terima kasih banyak telah berbelanja di *${appName}*! Silakan hubungi kami jika membutuhkan bantuan teknis seputar produk._ 🙏`;
 
       if (!options?.skipNotification) {
@@ -7911,7 +7916,7 @@ async function handleCallbackQuery(env, query) {
       `\`/kirimproduk <NOMOR_WA> <KODE_PRODUK>\`\n\n` +
       `*Contoh:*\n` +
       `\`/kirimproduk 08123456789 PROSNAP\`\n\n` +
-      `Bot akan langsung mencoba mengirimkan dokumen fisik dan pesan teks ke nomor WhatsApp tersebut untuk memastikan gateway berjalan lancar.`
+      `Bot akan langsung mengirimkan berkas dokumen fisik produk langsung ke nomor WhatsApp tersebut tanpa tautan/link download.`
     );
     return;
   }
@@ -9752,43 +9757,51 @@ async function handleMessage(env, message) {
         return;
       }
 
-      await sendText(env, chatId, `⏳ Sedang mengirimkan berkas dan akses produk *${product.product_name}* ke WhatsApp \`+${targetPhone}\`...`);
+      await sendText(env, chatId, `⏳ Sedang mengirimkan berkas fisik produk *${product.product_name}* langsung ke WhatsApp \`+${targetPhone}\`...`);
       
       const dlUrl = product.file_url ? normalizeDownloadUrl(product.file_url) : "";
       const fileName = product.file_name || `${product.product_name.replace(/[^a-zA-Z0-9._-]/g, "_")}.zip`;
       const mimeType = product.mime_type || "application/octet-stream";
 
       let fileSent = false;
-      if (product.direct_send && dlUrl) {
+      const fileCaption =
+        `📦 *${product.product_name}*\n` +
+        `Kode: \`${product.product_code}\`\n\n` +
+        (product.message_template ? `📝 *Petunjuk Akses / Lisensi:*\n${product.message_template}\n\n` : "") +
+        `Berkas pesanan resmi Anda.\nTerima kasih banyak telah berbelanja! 🙏`;
+
+      if (dlUrl) {
         fileSent = await sendWaFile(env, targetPhone, {
           url: dlUrl,
           fileName,
           mimeType,
-          caption: `📦 *${product.product_name}*\nBerkas pesanan resmi Anda.`
+          caption: fileCaption
         });
       }
 
-      const deliveryMsg =
-        `🎉 *PENGIRIMAN PRODUK DIGITAL* 📦\n\n` +
-        `• *Produk:* *${product.product_name}*\n` +
-        `• *Kode:* \`${product.product_code}\`\n\n` +
-        `Halo Kak! Berikut adalah berkas dan akses resmi produk Anda:\n\n` +
-        (product.file_url ? `📥 *Link Unduh / Download:*\n👉 ${product.file_url}\n\n` : "") +
-        (product.message_template ? `📝 *Petunjuk Akses / Lisensi:*\n${product.message_template}\n\n` : "") +
-        (fileSent
-          ? `✅ *Berkas fisik telah kami kirimkan langsung ke chat ini!* Silakan unduh dokumen di atas.`
-          : (dlUrl ? `💡 Silakan klik tautan di atas untuk mengunduh produk Anda.` : "")) +
-        `\n\n_Terima kasih banyak telah berbelanja!_ 🙏`;
+      if (fileSent) {
+        await sendText(env, chatId,
+          `✅ *Berkas Fisik Berhasil Dikirim ke WhatsApp!*\n\n` +
+          `• Nomor Tujuan: \`+${targetPhone}\`\n` +
+          `• Produk: *${product.product_name}* (\`${product.product_code}\`)\n` +
+          `• Dokumen Fisik: ✅ Terkirim Langsung (Tanpa Link)\n` +
+          `• Keterangan: Pelanggan telah menerima berkas fisik dokumen langsung di chat WhatsApp beserta petunjuknya.`
+        );
+      } else {
+        const fallbackMsg =
+          `📦 *${product.product_name}*\n\n` +
+          `Halo Kak! Berkas fisik pesanan Anda sedang disiapkan dan akan segera dikirimkan langsung ke chat ini.\n\n` +
+          (product.message_template ? `📝 *Petunjuk Akses / Lisensi:*\n${product.message_template}\n\n` : "") +
+          `Terima kasih atas kesabaran Anda! 🙏`;
+        await sendWaText(env, targetPhone, fallbackMsg);
 
-      const textSent = await sendWaText(env, targetPhone, deliveryMsg);
-
-      await sendText(env, chatId,
-        `✅ *Hasil Pengiriman ke WhatsApp:*\n\n` +
-        `• Nomor Tujuan: \`+${targetPhone}\`\n` +
-        `• Produk: *${product.product_name}*\n` +
-        `• Berkas Fisik Dokumen: ${fileSent ? "✅ Terkirim Langsung" : "⚠️ Tidak terkirim fisik (cek URL)"}\n` +
-        `• Pesan Teks & Link: ${textSent ? "✅ Berhasil Terkirim" : "❌ Gagal kirim teks (cek gateway)"}`
-      );
+        await sendText(env, chatId,
+          `⚠️ *Pengiriman Berkas Fisik Gagal:*\n\n` +
+          `• Nomor Tujuan: \`+${targetPhone}\`\n` +
+          `• Produk: *${product.product_name}*\n` +
+          `• Keterangan: Berkas gagal dikirim via WhatsApp Gateway (pastikan gateway WA aktif dan berkas tersedia). Pesan teks notifikasi telah dikirim.`
+        );
+      }
       return;
     }
 
