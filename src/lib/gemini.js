@@ -188,7 +188,14 @@ export async function validateGeminiKey(apiKey) {
 
 async function requestGemini(env, model, contents, apiKey) {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 25000);
+  const timeoutId = setTimeout(() => controller.abort(), 35000);
+
+  const isGemini3or4 = String(model).includes("3.") || String(model).includes("4.");
+  const generationConfig = {
+    temperature: 0.7,
+    maxOutputTokens: 1800,
+    ...(isGemini3or4 ? { thinkingConfig: { thinkingLevel: "low" } } : {})
+  };
 
   try {
     const response = await fetch(
@@ -201,10 +208,7 @@ async function requestGemini(env, model, contents, apiKey) {
         },
         body: JSON.stringify({
           contents,
-          generationConfig: {
-            temperature: 0.7,
-            maxOutputTokens: 1800
-          }
+          generationConfig
         }),
         signal: controller.signal
       }

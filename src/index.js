@@ -2946,10 +2946,13 @@ async function handleWhatsAppMessage(env, payload, origin) {
     let promptText = text;
     if (matchedKeyword && (matchedKeyword.reply || "").trim().toUpperCase() === "[AI]") {
       const kw = (matchedKeyword.keyword || "").trim().toLowerCase();
-      const regex = new RegExp(`^${kw}\\s*`, "i");
-      const cleaned = text.replace(regex, "").trim();
+      const escapedKw = kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const regex = new RegExp(`^${escapedKw}[\\s,.:;!?-]*`, "i");
+      const cleaned = text.replace(regex, "").replace(/^[,.:;!?-]+\s*/, "").trim();
       if (cleaned) {
         promptText = cleaned;
+      } else {
+        promptText = "Halo, perkenalkan dirimu secara singkat dan sampaikan bahwa kamu siap membantu pengguna.";
       }
     }
 
@@ -2991,7 +2994,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
     return finalAnswer;
   } catch (err) {
     console.error("Error handling WhatsApp message:", err);
-    return null;
+    return `⚠️ Maaf ${pushName}, asisten AI sedang mengalami kendala teknis: ${err.message || "Gagal memproses pesan"}. Silakan coba lagi beberapa saat.`;
   }
 }
 

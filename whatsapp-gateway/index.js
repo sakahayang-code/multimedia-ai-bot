@@ -79,7 +79,7 @@ async function notifyWorker(eventData) {
         "x-gateway-secret": GATEWAY_SECRET
       },
       body: JSON.stringify(eventData),
-      signal: AbortSignal.timeout(15000)
+      signal: AbortSignal.timeout(90000)
     });
     if (res.ok) {
       return await res.json().catch(() => ({}));
