@@ -1788,10 +1788,12 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "Multimedi
         (matchedProduct.message_template ? `📝 *Petunjuk / Catatan Produk:*\n${matchedProduct.message_template}\n\n` : "") +
         `_Terima kasih banyak telah berbelanja di *${appName}*! Silakan hubungi kami jika membutuhkan bantuan teknis seputar produk._ 🙏`;
 
-      if (trans.platform === "whatsapp") {
-        await sendWaText(env, trans.user_id, deliveryMsg);
-      } else {
-        await sendText(env, trans.user_id, deliveryMsg);
+      if (!options?.skipNotification) {
+        if (trans.platform === "whatsapp") {
+          await sendWaText(env, trans.user_id, deliveryMsg);
+        } else {
+          await sendText(env, trans.user_id, deliveryMsg);
+        }
       }
 
       await broadcastToAdmins(env,
@@ -1815,7 +1817,9 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "Multimedi
         `Halo Kak *${trans.customer_name || "Pelanggan"}*! Pembayaran pesanan Anda telah kami verifikasi secara otomatis. ` +
         `Pesanan katalog Anda sedang kami siapkan dan akan segera diproses oleh tim kami. Terima kasih banyak telah berbelanja! 🙏`;
 
-      await sendWaText(env, trans.user_id, buyerMsg);
+      if (!options?.skipNotification) {
+        await sendWaText(env, trans.user_id, buyerMsg);
+      }
 
       await broadcastToAdmins(env,
         `💰 *PESANAN KATALOG WHATSAPP LUNAS!* 🛍️\n\n` +
@@ -1837,10 +1841,12 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "Multimedi
         `• *Status:* ✅ *LUNAS*\n\n` +
         `Terima kasih! Pembayaran Anda telah kami terima dengan baik.`;
 
-      if (trans.platform === "whatsapp") {
-        await sendWaText(env, trans.user_id, invMsg);
-      } else {
-        await sendText(env, trans.user_id, invMsg);
+      if (!options?.skipNotification) {
+        if (trans.platform === "whatsapp") {
+          await sendWaText(env, trans.user_id, invMsg);
+        } else {
+          await sendText(env, trans.user_id, invMsg);
+        }
       }
 
       await broadcastToAdmins(env,
@@ -1852,7 +1858,13 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "Multimedi
       );
     }
 
-    return { ok: true, fulfilled: true };
+    return {
+      ok: true,
+      fulfilled: true,
+      type: trans.transaction_type,
+      matchedProduct: matchedProduct || null,
+      fileSent: !!fileSent
+    };
   } catch (err) {
     console.error("Error saat fulfillTransaction:", err);
     return { ok: false, error: err.message };
@@ -2016,16 +2028,20 @@ async function verifyPaymentReceiptWithAI(env, fileBytes, mimeType, danaConfig, 
   const expectedAmountInfo = expectedOptions.expectedAmount
     ? `- Nominal Tagihan Invoice: Rp ${Number(expectedOptions.expectedAmount).toLocaleString("id-ID")}`
     : (expectedOptions.allowedAmounts && expectedOptions.allowedAmounts.length > 0
-        ? `- Pilihan Nominal Paket Resmi: ${expectedOptions.allowedAmounts.map(a => "Rp " + Number(a).toLocaleString("id-ID")).join(", ")}`
-        : "- Nominal harus sesuai paket resmi");
+        ? `- Pilihan Nominal Paket/Pesanan Resmi: ${expectedOptions.allowedAmounts.map(a => "Rp " + Number(a).toLocaleString("id-ID")).join(", ")}`
+        : "- Nominal harus sesuai invoice atau paket resmi");
+
+  const orderDescInfo = expectedOptions.packageLabel
+    ? `\n- Rincian Pesanan / Tagihan: "${expectedOptions.packageLabel}"`
+    : "";
 
   const systemPrompt =
-    `Anda adalah sistem verifikasi bukti transfer e-wallet (DANA / Bank ke DANA) yang SANGAT KETAT, KRITIS, DAN ANTI-FRAUD untuk bot kuota pesan AI.\n\n` +
+    `Anda adalah sistem verifikasi bukti transfer e-wallet (DANA / Bank ke DANA) yang SANGAT KETAT, KRITIS, DAN ANTI-FRAUD untuk Multimediatama (bot kuota AI & pesanan produk katalog WhatsApp).\n\n` +
     `DATA RESMI BOT MULTIMEDIATAMA:\n` +
     `- Nomor HP DANA Resmi: "${danaConfig.number}"\n` +
     `- Nama Penerima Resmi: "${danaConfig.name}" (di aplikasi DANA sering disensor "Muhdir A***")\n` +
     `- Tanggal Hari Ini (WIB): "${todayStr}"\n` +
-    `${expectedAmountInfo}\n\n` +
+    `${expectedAmountInfo}${orderDescInfo}\n\n` +
     `Tugas Anda adalah membaca gambar bukti transfer secara akurat dan mengembalikan analisis HANYA dalam format JSON valid:\n` +
     `{\n` +
     `  "is_payment_receipt": boolean,\n` +
@@ -3334,18 +3350,27 @@ async function handleWhatsAppMessage(env, payload, origin) {
       const orderAmount = Number(order.amount || 0);
       const orderTitle = order.orderTitle || "Pesanan Katalog";
       const invoiceNumber = `INV-WA-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+      const waUserId = "wa:" + (fromPhone || incomingLid || effectivePhone);
 
       if (orderAmount > 0) {
         // Kasus 1: Pesanan katalog dengan harga > 0
-        const dokuResult = await createDokuPaymentInvoice(env, {
-          invoiceNumber,
-          amount: orderAmount,
-          customerName: pushName,
-          customerPhone: fromPhone || effectivePhone,
-          customerEmail: `${fromPhone || "customer"}@wa.multimedia.id`,
-          description: `Pesanan: ${orderTitle}`,
-          callbackUrl: `${workerOrigin}/payment/success?inv=${encodeURIComponent(invoiceNumber)}`
-        }, workerOrigin);
+        const danaConfig = await getDanaConfig(env);
+
+        let paymentUrl = "";
+        try {
+          const dokuResult = await createDokuPaymentInvoice(env, {
+            invoiceNumber,
+            amount: orderAmount,
+            customerName: pushName,
+            customerPhone: fromPhone || effectivePhone,
+            customerEmail: `${fromPhone || "customer"}@wa.multimedia.id`,
+            description: `Pesanan: ${orderTitle}`,
+            callbackUrl: `${workerOrigin}/payment/success?inv=${encodeURIComponent(invoiceNumber)}`
+          }, workerOrigin);
+          paymentUrl = dokuResult?.paymentUrl || "";
+        } catch (dErr) {
+          console.warn("Gagal createDokuPaymentInvoice untuk katalog:", dErr);
+        }
 
         await env.DB.prepare(`
           INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json, payment_url)
@@ -3353,12 +3378,12 @@ async function handleWhatsAppMessage(env, payload, origin) {
         `).bind(
           crypto.randomUUID(),
           invoiceNumber,
-          fromPhone || effectivePhone,
+          waUserId,
           pushName,
           fromPhone || effectivePhone,
           orderAmount,
           JSON.stringify(order),
-          dokuResult.paymentUrl
+          paymentUrl
         ).run();
 
         await broadcastToAdmins(env,
@@ -3367,9 +3392,8 @@ async function handleWhatsAppMessage(env, payload, origin) {
           `• *Pelanggan:* *${pushName}* (\`+${fromPhone || effectivePhone}\`)\n` +
           `• *Pesanan:* ${orderTitle} (${order.itemCount} item)\n` +
           `• *Total Tagihan:* *Rp ${orderAmount.toLocaleString("id-ID")}*\n` +
-          `• *Status:* ⏳ Menunggu Pembayaran\n` +
-          `• *Link Pembayaran:* ${dokuResult.paymentUrl}\n\n` +
-          `Sistem telah mengirimkan rincian invoice dan link bayar Multimediatama kepada pelanggan secara otomatis.`
+          `• *Status:* ⏳ Menunggu Pembayaran Transfer DANA\n\n` +
+          `Pelanggan telah menerima instruksi transfer DANA a.n. ${danaConfig.name} (\`${danaConfig.number}\`) untuk diverifikasi secara otomatis oleh AI.`
         );
 
         return (
@@ -3379,10 +3403,14 @@ async function handleWhatsAppMessage(env, payload, origin) {
           `• *Jumlah:* ${order.itemCount} item\n` +
           `• *Total Tagihan:* *Rp ${orderAmount.toLocaleString("id-ID")}*\n` +
           `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
-          `💳 *Silakan selesaikan pembayaran melalui tautan resmi berikut:*\n` +
-          `👉 ${dokuResult.paymentUrl}\n\n` +
-          `_Metode yang didukung: QRIS (BCA, GoPay, OVO, Dana, ShopeePay), Virtual Account Bank, dan Gerai Retail._\n\n` +
-          `✅ Setelah pembayaran berhasil, pesanan Anda akan otomatis diproses!`
+          `━━━━━━━━━━━━━━━━━━\n` +
+          `📱 *TRANSFER DANA (VERIFIKASI AI INSTAN)*\n` +
+          `Kirim langsung ke akun DANA:\n` +
+          `• *Nomor DANA:* \`${danaConfig.number}\`\n` +
+          `• *Atas Nama:* *${danaConfig.name}*\n` +
+          `• *Nominal:* *Rp ${orderAmount.toLocaleString("id-ID")}*\n\n` +
+          `📸 Kirim bukti transfer ke chat ini untuk verifikasi\n\n` +
+          `_Setelah bukti transfer diverifikasi oleh AI, pesanan Anda akan otomatis diproses!_`
         );
       } else {
         // Kasus 2: Pesanan katalog dengan estimasi harga Rp 0 (belum ada harga di katalog)
@@ -3393,7 +3421,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
           `• *Catatan:* ${order.note || "-"}\n` +
           `• *Estimasi Total:* *Rp 0* (Harga belum dicantumkan di katalog)\n\n` +
           `💡 *Kirimkan Tagihan ke Pelanggan:*\n` +
-          `Gunakan perintah di bawah ini untuk membuat dan mengirim link bayar Multimediatama langsung ke WhatsApp pelanggan:\n` +
+          `Gunakan perintah di bawah ini untuk membuat dan mengirim link tagihan ke WhatsApp pelanggan:\n` +
           `\`/tagih ${fromPhone || effectivePhone} <nominal> ${orderTitle}\``
         );
 
@@ -3404,7 +3432,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
           `• *Jumlah:* ${order.itemCount} item\n` +
           (order.note ? `• *Catatan:* ${order.note}\n` : "") +
           `• *Estimasi Total:* Menunggu konfirmasi toko\n\n` +
-          `Tim kami sedang memeriksa ketersediaan produk dan akan segera mengirimkan total tagihan serta link pembayaran resmi ke chat ini. Mohon ditunggu ya! 🙏`
+          `Tim kami sedang memeriksa ketersediaan produk dan akan segera mengirimkan total tagihan serta instruksi pembayaran resmi ke chat ini. Mohon ditunggu ya! 🙏`
         );
       }
     }
@@ -3424,17 +3452,27 @@ async function handleWhatsAppMessage(env, payload, origin) {
         const waUserId = "wa:" + (fromPhone || incomingLid || effectivePhone);
 
         // 1. Cari transaksi pending terakhir dari pengguna ini di WhatsApp
-        const pendingTrans = await env.DB.prepare(`
+        const pendingRows = await env.DB.prepare(`
           SELECT * FROM transactions
           WHERE (user_id = ? OR customer_phone = ? OR customer_phone = ? OR user_id = ?)
             AND platform = 'whatsapp'
             AND status = 'PENDING'
-            AND transaction_type = 'QUOTA'
-          ORDER BY created_at DESC LIMIT 1
-        `).bind(waUserId, fromPhone, effectivePhone, fromPhone).first();
+            AND transaction_type IN ('QUOTA', 'CATALOG_ORDER', 'INVOICE')
+          ORDER BY created_at DESC LIMIT 5
+        `).bind(waUserId, fromPhone, effectivePhone, fromPhone).all();
+
+        const pendingList = pendingRows.results || [];
 
         const packages = await getQuotaPackages(env);
-        const allowedAmounts = packages.map(p => Number(p.price));
+        const quotaAmounts = packages.map(p => Number(p.price));
+        const allAllowedAmounts = [...quotaAmounts];
+        for (const pt of pendingList) {
+          const ptAmt = Number(pt.amount || 0);
+          if (ptAmt > 0 && !allAllowedAmounts.includes(ptAmt)) {
+            allAllowedAmounts.push(ptAmt);
+          }
+        }
+
         const todayDateStr = new Intl.DateTimeFormat("id-ID", {
           timeZone: "Asia/Jakarta",
           day: "numeric",
@@ -3442,10 +3480,23 @@ async function handleWhatsAppMessage(env, payload, origin) {
           year: "numeric"
         }).format(new Date());
 
+        let primaryPending = pendingList[0] || null;
+        let expectedAmount = primaryPending ? Number(primaryPending.amount) : null;
+        let packageLabel = null;
+        if (primaryPending) {
+          try {
+            const parsed = JSON.parse(primaryPending.items_json);
+            packageLabel = parsed.orderTitle || parsed.package || parsed.description || null;
+          } catch {}
+          if (!packageLabel && primaryPending.description) {
+            packageLabel = primaryPending.description;
+          }
+        }
+
         const expectedOptions = {
-          expectedAmount: pendingTrans ? Number(pendingTrans.amount) : null,
-          packageLabel: pendingTrans?.items_json ? (JSON.parse(pendingTrans.items_json).package || null) : null,
-          allowedAmounts,
+          expectedAmount: pendingList.length === 1 ? expectedAmount : null,
+          packageLabel,
+          allowedAmounts: allAllowedAmounts,
           todayDate: todayDateStr
         };
 
@@ -3534,34 +3585,65 @@ async function handleWhatsAppMessage(env, payload, origin) {
             );
           }
 
-          let targetInvoice = null;
-          let quotaToAdd = 0;
-          let packageLabel = "";
-
-          if (pendingTrans) {
-            const expectedAmt = Number(pendingTrans.amount || 0);
-            if (Math.abs(amountTransferred - expectedAmt) > 500) {
-              let pendingPkgName = "Paket Kuota";
+          let pendingTrans = null;
+          if (pendingList.length > 0) {
+            // Cek apakah ada invoice pending yang nominalnya cocok (toleransi Rp 500)
+            pendingTrans = pendingList.find(t => Math.abs(Number(t.amount) - amountTransferred) <= 500);
+            if (!pendingTrans) {
+              const refPending = pendingList[0];
+              const expectedAmt = Number(refPending.amount || 0);
+              let pendingName = "Pesanan";
               try {
-                const pObj = JSON.parse(pendingTrans.items_json);
-                if (pObj.package) pendingPkgName = pObj.package;
+                const pObj = JSON.parse(refPending.items_json);
+                if (pObj.orderTitle) pendingName = pObj.orderTitle;
+                else if (pObj.package) pendingName = pObj.package;
+                else if (pObj.description) pendingName = pObj.description;
               } catch {}
+
               return (
                 `❌ *Nominal Bukti Transfer Tidak Sesuai Tagihan*\n\n` +
-                `• *No. Invoice:* \`${pendingTrans.invoice_number}\`\n` +
-                `• *Paket Dipesan:* *${pendingPkgName}*\n` +
+                `• *No. Invoice:* \`${refPending.invoice_number}\`\n` +
+                `• *Pesanan:* *${pendingName}*\n` +
                 `• *Tagihan Invoice:* *Rp ${expectedAmt.toLocaleString("id-ID")}*\n` +
                 `• *Terdeteksi di Struk:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n\n` +
                 `Nominal yang Anda transfer berbeda dengan jumlah tagihan invoice di atas. Sistem menolak bukti transfer ini demi keamanan data transaksi.\n\n` +
-                `💡 Ketik *topup* jika Anda ingin membuat pesanan paket baru yang sesuai.`
+                (refPending.transaction_type === "QUOTA"
+                  ? `💡 Ketik *topup* jika Anda ingin membuat pesanan paket baru yang sesuai.`
+                  : `💡 Silakan transfer persis sejumlah *Rp ${expectedAmt.toLocaleString("id-ID")}* sesuai tagihan pesanan Anda.`)
               );
             }
+          }
+
+          let targetInvoice = null;
+          let quotaToAdd = 0;
+          let orderTitleLabel = "";
+          const isCatalogOrder = pendingTrans?.transaction_type === "CATALOG_ORDER";
+          const isInvoice = pendingTrans?.transaction_type === "INVOICE";
+          const isQuota = !pendingTrans || pendingTrans?.transaction_type === "QUOTA";
+
+          if (pendingTrans) {
             targetInvoice = pendingTrans.invoice_number;
-            try {
-              const itemObj = JSON.parse(pendingTrans.items_json);
-              quotaToAdd = Number(itemObj.quota || 0);
-              packageLabel = itemObj.package || `${quotaToAdd} Kuota Pesan AI`;
-            } catch {}
+            if (isQuota) {
+              try {
+                const itemObj = JSON.parse(pendingTrans.items_json);
+                quotaToAdd = Number(itemObj.quota || 0);
+                orderTitleLabel = itemObj.package || `${quotaToAdd} Kuota Pesan AI`;
+              } catch {}
+            } else if (isCatalogOrder) {
+              try {
+                const itemObj = JSON.parse(pendingTrans.items_json);
+                orderTitleLabel = itemObj.orderTitle || "Pesanan Produk Katalog";
+              } catch {
+                orderTitleLabel = "Pesanan Produk Katalog";
+              }
+            } else {
+              try {
+                const itemObj = JSON.parse(pendingTrans.items_json);
+                orderTitleLabel = itemObj.description || "Tagihan Layanan";
+              } catch {
+                orderTitleLabel = "Tagihan Layanan";
+              }
+            }
           } else {
             // Jika tidak ada invoice pending, cek apakah nominal cocok persis dengan salah satu paket resmi
             const matchedPkg = packages.find(p => Math.abs(Number(p.price) - amountTransferred) <= 100);
@@ -3576,7 +3658,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
             }
             targetInvoice = `INV-Q-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
             quotaToAdd = matchedPkg.quota;
-            packageLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan AI)`;
+            orderTitleLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan AI)`;
 
             await env.DB.prepare(`
               INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json)
@@ -3588,12 +3670,12 @@ async function handleWhatsAppMessage(env, payload, origin) {
               pushName,
               fromPhone || effectivePhone,
               amountTransferred,
-              JSON.stringify({ package: packageLabel, amount: amountTransferred, quota: quotaToAdd, method: "DANA" })
+              JSON.stringify({ package: orderTitleLabel, amount: amountTransferred, quota: quotaToAdd, method: "DANA" })
             ).run();
           }
 
           // 7. Fulfill Transaksi (dengan skipNotification agar tidak ada balasan ganda)
-          await fulfillTransaction(env, targetInvoice, `DANA Transfer AI (${cleanRef})`, { skipNotification: true });
+          const fulfillResult = await fulfillTransaction(env, targetInvoice, `DANA Transfer AI (${cleanRef})`, { skipNotification: true });
 
           // 8. Catat nomor referensi ke tabel anti-fraud
           const recordRef = cleanRef;
@@ -3610,6 +3692,55 @@ async function handleWhatsAppMessage(env, payload, origin) {
             JSON.stringify(analysis)
           ).run().catch(() => {});
 
+          if (isCatalogOrder) {
+            const prod = fulfillResult?.matchedProduct;
+            const fileSent = fulfillResult?.fileSent;
+
+            let deliveryText = "";
+            if (prod && fileSent) {
+              deliveryText =
+                `📦 *Produk:* *${prod.product_name}*\n` +
+                `• *Pengiriman Berkas:* ✅ *Berkas digital pesanan telah dikirimkan ke chat ini!*\n\n` +
+                (prod.message_template ? `📝 *Petunjuk / Catatan:*\n${prod.message_template}\n\n` : "") +
+                `Silakan langsung unduh berkas di atas. Terima kasih telah berbelanja di *${appName}*! 🙏`;
+            } else if (prod && !fileSent) {
+              deliveryText =
+                `📦 *Produk:* *${prod.product_name}*\n` +
+                `• *Pengiriman Berkas:* ⏳ Berkas digital pesanan Anda sedang disiapkan dan akan segera dikirimkan ke chat ini.\n\n` +
+                `Terima kasih telah berbelanja di *${appName}*! 🙏`;
+            } else {
+              deliveryText =
+                `📦 *Pesanan:* *${orderTitleLabel}*\n\n` +
+                `Halo Kak *${pushName || "Pelanggan"}*! Pembayaran pesanan Anda telah berhasil diverifikasi.\n` +
+                `Pesanan katalog Anda sedang kami siapkan dan segera diproses oleh tim kami. Terima kasih banyak telah berbelanja di *${appName}*! 🙏`;
+            }
+
+            return (
+              `🎉 *BUKTI PEMBAYARAN PESANAN TERVERIFIKASI!* 🛍️\n\n` +
+              `AI telah memverifikasi bukti transfer pembayaran Anda dengan sukses:\n\n` +
+              `• *No. Invoice:* \`${targetInvoice}\`\n` +
+              `• *No. Referensi / Trx:* \`${recordRef}\`\n` +
+              `• *Penerima:* *${danaConfig.name}* (\`${danaConfig.number}\`)\n` +
+              `• *Nominal Transfer:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n` +
+              `• *Status:* ✅ *LUNAS*\n\n` +
+              deliveryText
+            );
+          }
+
+          if (isInvoice) {
+            return (
+              `🎉 *BUKTI PEMBAYARAN TAGIHAN TERVERIFIKASI!* 🧾\n\n` +
+              `AI telah memverifikasi bukti transfer pembayaran Anda dengan sukses:\n\n` +
+              `• *No. Invoice:* \`${targetInvoice}\`\n` +
+              `• *No. Referensi / Trx:* \`${recordRef}\`\n` +
+              `• *Penerima:* *${danaConfig.name}* (\`${danaConfig.number}\`)\n` +
+              `• *Nominal Transfer:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n` +
+              `• *Keterangan:* ${orderTitleLabel}\n` +
+              `• *Status:* ✅ *LUNAS*\n\n` +
+              `Terima kasih Kak *${pushName || "Pelanggan"}*! Tagihan Anda telah berhasil lunas dan diverifikasi oleh sistem. 🙏`
+            );
+          }
+
           const effective = await getEffectiveUserLimit(env, waUserId);
           const totalQuotaDisplay = (effective.isUnlimited || effective.limit === -1)
             ? "Unlimited / Tanpa Batas (Admin)"
@@ -3622,7 +3753,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
             `• *No. Referensi / Trx:* \`${recordRef}\`\n` +
             `• *Penerima:* *${danaConfig.name}* (\`${danaConfig.number}\`)\n` +
             `• *Nominal Transfer:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n` +
-            `• *Paket:* ${packageLabel}\n` +
+            `• *Paket:* ${orderTitleLabel}\n` +
             `• *Bonus Kuota:* *+${quotaToAdd} Pesan AI*\n` +
             `• *Total Kuota Tersedia:* *${totalQuotaDisplay}*\n` +
             `• *Status:* ✅ *LUNAS & AKTIF*\n\n` +
@@ -8807,15 +8938,21 @@ async function handleMessage(env, message) {
 
             let waSent = false;
             if (/^\+?[0-9]{9,15}$/.test(target.replace(/\D/g, ""))) {
+              const danaConfig = await getDanaConfig(env);
               const waMsg =
                 `🧾 *TAGIHAN PEMBAYARAN RESMI* 🧾\n\n` +
                 `Halo Kak! Anda menerima tagihan pembayaran:\n` +
                 `• *Keterangan:* ${desc}\n` +
                 `• *Total Tagihan:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
                 `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
-                `💳 *Silakan lakukan pembayaran melalui tautan berikut:*\n` +
-                `👉 ${dokuResult.paymentUrl}\n\n` +
-                `_Didukung oleh Multimediatama (QRIS Semua Bank, Virtual Account, e-Wallet)._`;
+                `━━━━━━━━━━━━━━━━━━\n` +
+                `📱 *TRANSFER DANA (VERIFIKASI AI INSTAN)*\n` +
+                `Kirim langsung ke akun DANA:\n` +
+                `• *Nomor DANA:* \`${danaConfig.number}\`\n` +
+                `• *Atas Nama:* *${danaConfig.name}*\n` +
+                `• *Nominal:* *Rp ${amount.toLocaleString("id-ID")}*\n\n` +
+                `📸 Kirim bukti transfer ke chat ini untuk verifikasi\n\n` +
+                `_Setelah bukti transfer diverifikasi oleh AI, status tagihan Anda akan langsung diperbarui._`;
               waSent = await sendWaText(env, target, waMsg);
             }
 
@@ -8934,15 +9071,21 @@ async function handleMessage(env, message) {
 
         let waSent = false;
         if (/^\+?[0-9]{9,15}$/.test(target.replace(/\D/g, ""))) {
+          const danaConfig = await getDanaConfig(env);
           const waMsg =
             `🧾 *TAGIHAN PEMBAYARAN RESMI* 🧾\n\n` +
             `Halo Kak! Anda menerima tagihan pembayaran:\n` +
             `• *Keterangan:* ${desc}\n` +
             `• *Total Tagihan:* *Rp ${amount.toLocaleString("id-ID")}*\n` +
             `• *No. Invoice:* \`${invoiceNumber}\`\n\n` +
-            `💳 *Silakan lakukan pembayaran melalui tautan berikut:*\n` +
-            `👉 ${dokuResult.paymentUrl}\n\n` +
-            `_Didukung oleh Multimediatama (QRIS Semua Bank, Virtual Account, e-Wallet)._`;
+            `━━━━━━━━━━━━━━━━━━\n` +
+            `📱 *TRANSFER DANA (VERIFIKASI AI INSTAN)*\n` +
+            `Kirim langsung ke akun DANA:\n` +
+            `• *Nomor DANA:* \`${danaConfig.number}\`\n` +
+            `• *Atas Nama:* *${danaConfig.name}*\n` +
+            `• *Nominal:* *Rp ${amount.toLocaleString("id-ID")}*\n\n` +
+            `📸 Kirim bukti transfer ke chat ini untuk verifikasi\n\n` +
+            `_Setelah bukti transfer diverifikasi oleh AI, status tagihan Anda akan langsung diperbarui._`;
           waSent = await sendWaText(env, target, waMsg);
         }
 
