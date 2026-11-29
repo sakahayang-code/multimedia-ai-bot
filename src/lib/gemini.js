@@ -263,9 +263,9 @@ export async function askGemini(
   options = {}
 ) {
   const { prompt, history = [], memory = "", media = null, apiKey = null, role = "general", timezone = "Asia/Jakarta", systemPrompt = null } = options;
-  const primaryModel = env.GEMINI_MODEL || "gemini-3.8-flash";
+  const primaryModel = env.GEMINI_MODEL || "gemini-3.5-flash-lite";
   const fallbackModel =
-    env.GEMINI_FALLBACK_MODEL || "gemini-3.5-flash-lite";
+    env.GEMINI_FALLBACK_MODEL || "gemini-3.8-flash";
 
   const activeKey = apiKey || (await getActiveGeminiKey(env));
   if (!activeKey) {
