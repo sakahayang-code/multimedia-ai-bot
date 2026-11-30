@@ -3477,12 +3477,23 @@ async function handleWhatsAppMessage(env, payload, origin) {
     }
 
     // 0.1 Penanganan Verifikasi Bukti Transfer DANA via WhatsApp
+    const captionText = (payload.text || "").toLowerCase();
+    const hasReceiptKeywords = /bukti|transfer|dana|struk|bayar|lunas|topup|kuota|bjb|bca|bni|bri|mandiri/i.test(captionText) || text.includes("[BUKTI_PEMBAYARAN_GAMBAR]");
+
     if (payload.image && payload.image.failed) {
-      return (
-        `⚠️ *Gambar bukti transfer terdeteksi, namun sistem gagal mengunduh berkas dari WhatsApp.*\n\n` +
-        `Keterangan: ${payload.image.error || "Gagal memproses media"}\n\n` +
-        `Mohon coba kirimkan ulang bukti bayar Anda sebagai foto biasa (bukan dokumen) dengan koneksi internet stabil.`
-      );
+      if (hasReceiptKeywords) {
+        return (
+          `⚠️ *Gambar bukti transfer terdeteksi, namun sistem gagal mengunduh berkas dari WhatsApp.*\n\n` +
+          `Keterangan: ${payload.image.error || "Gagal memproses media"}\n\n` +
+          `Mohon coba kirimkan ulang bukti bayar Anda sebagai foto biasa (bukan dokumen) dengan koneksi internet stabil.`
+        );
+      } else {
+        return (
+          `⚠️ *Gagal mengunduh gambar dari WhatsApp.*\n\n` +
+          `Keterangan: ${payload.image.error || "Gagal memproses media"}\n\n` +
+          `Silakan coba kirimkan ulang foto Anda dengan koneksi internet yang stabil.`
+        );
+      }
     }
 
     if (payload.image && payload.image.base64) {
@@ -3490,74 +3501,77 @@ async function handleWhatsAppMessage(env, payload, origin) {
         const danaConfig = await getDanaConfig(env);
         const waUserId = "wa:" + (fromPhone || incomingLid || effectivePhone);
 
-        // 1. Cari transaksi pending terakhir dari pengguna ini di WhatsApp
+        // 1. Cari transaksi pending terakhir dari pengguna ini di WhatsApp (dalam 3 hari terakhir)
         const pendingRows = await env.DB.prepare(`
           SELECT * FROM transactions
           WHERE (user_id = ? OR customer_phone = ? OR customer_phone = ? OR user_id = ?)
             AND platform = 'whatsapp'
             AND status = 'PENDING'
             AND transaction_type IN ('QUOTA', 'CATALOG_ORDER', 'INVOICE')
+            AND created_at >= datetime('now', '-3 days')
           ORDER BY created_at DESC LIMIT 5
         `).bind(waUserId, fromPhone, effectivePhone, fromPhone).all();
 
         const pendingList = pendingRows.results || [];
+        const hasPendingOrder = pendingList.length > 0;
 
-        const packages = await getQuotaPackages(env);
-        const quotaAmounts = packages.map(p => Number(p.price));
-        const allAllowedAmounts = [...quotaAmounts];
-        for (const pt of pendingList) {
-          const ptAmt = Number(pt.amount || 0);
-          if (ptAmt > 0 && !allAllowedAmounts.includes(ptAmt)) {
-            allAllowedAmounts.push(ptAmt);
+        // PENTING: Hanya lakukan deteksi bukti transfer jika pengguna sedang order ATAU memuat kata kunci bukti pembayaran
+        if (hasPendingOrder || hasReceiptKeywords) {
+          const packages = await getQuotaPackages(env);
+          const quotaAmounts = packages.map(p => Number(p.price));
+          const allAllowedAmounts = [...quotaAmounts];
+          for (const pt of pendingList) {
+            const ptAmt = Number(pt.amount || 0);
+            if (ptAmt > 0 && !allAllowedAmounts.includes(ptAmt)) {
+              allAllowedAmounts.push(ptAmt);
+            }
           }
-        }
 
-        const todayDateStr = new Intl.DateTimeFormat("id-ID", {
-          timeZone: "Asia/Jakarta",
-          day: "numeric",
-          month: "long",
-          year: "numeric"
-        }).format(new Date());
+          const todayDateStr = new Intl.DateTimeFormat("id-ID", {
+            timeZone: "Asia/Jakarta",
+            day: "numeric",
+            month: "long",
+            year: "numeric"
+          }).format(new Date());
 
-        let primaryPending = pendingList[0] || null;
-        let expectedAmount = primaryPending ? Number(primaryPending.amount) : null;
-        let packageLabel = null;
-        if (primaryPending) {
-          try {
-            const parsed = JSON.parse(primaryPending.items_json);
-            packageLabel = parsed.orderTitle || parsed.package || parsed.description || null;
-          } catch {}
-          if (!packageLabel && primaryPending.description) {
-            packageLabel = primaryPending.description;
+          let primaryPending = pendingList[0] || null;
+          let expectedAmount = primaryPending ? Number(primaryPending.amount) : null;
+          let packageLabel = null;
+          if (primaryPending) {
+            try {
+              const parsed = JSON.parse(primaryPending.items_json);
+              packageLabel = parsed.orderTitle || parsed.package || parsed.description || null;
+            } catch {}
+            if (!packageLabel && primaryPending.description) {
+              packageLabel = primaryPending.description;
+            }
           }
-        }
 
-        const expectedOptions = {
-          expectedAmount: pendingList.length === 1 ? expectedAmount : null,
-          packageLabel,
-          allowedAmounts: allAllowedAmounts,
-          todayDate: todayDateStr
-        };
+          const expectedOptions = {
+            expectedAmount: pendingList.length === 1 ? expectedAmount : null,
+            packageLabel,
+            allowedAmounts: allAllowedAmounts,
+            todayDate: todayDateStr
+          };
 
-        const fileBytes = base64ToUint8Array(payload.image.base64);
-        const mimeType = payload.image.mimeType || "image/jpeg";
-        const analysis = await verifyPaymentReceiptWithAI(env, fileBytes, mimeType, danaConfig, expectedOptions);
+          const fileBytes = base64ToUint8Array(payload.image.base64);
+          const mimeType = payload.image.mimeType || "image/jpeg";
+          const analysis = await verifyPaymentReceiptWithAI(env, fileBytes, mimeType, danaConfig, expectedOptions);
 
-        const captionText = (payload.text || "").toLowerCase();
-        const hasReceiptKeywords = /bukti|transfer|dana|struk|bayar|lunas|topup|kuota|bjb|bca|bni|bri|mandiri/i.test(captionText);
-
-        if (!analysis || !analysis.is_payment_receipt) {
-          if (hasReceiptKeywords || !text || text.includes("[BUKTI_PEMBAYARAN_GAMBAR]")) {
-            return (
-              `⚠️ *Gambar tidak terdeteksi sebagai bukti transfer pembayaran DANA.*\n\n` +
-              `AI tidak menemukan rincian transaksi pembayaran yang sah pada gambar ini.\n\n` +
-              `💡 *Panduan:*\n` +
-              `• Pastikan gambar adalah screenshot struk bukti transfer atau m-banking yang jelas.\n` +
-              `• Pastikan nama penerima (*${danaConfig.name}*), status berhasil, dan nominal transfer terlihat jelas.\n` +
-              `• Kirimkan foto asli/screenshot tanpa terpotong.`
-            );
-          }
-        } else {
+          if (!analysis || !analysis.is_payment_receipt) {
+            // HANYA berikan penolakan jika pengguna secara eksplisit menyebut bukti transfer
+            if (hasReceiptKeywords || text.includes("[BUKTI_PEMBAYARAN_GAMBAR]")) {
+              return (
+                `⚠️ *Gambar tidak terdeteksi sebagai bukti transfer pembayaran DANA.*\n\n` +
+                `AI tidak menemukan rincian transaksi pembayaran yang sah pada gambar ini.\n\n` +
+                `💡 *Panduan:*\n` +
+                `• Pastikan gambar adalah screenshot struk bukti transfer atau m-banking yang jelas.\n` +
+                `• Pastikan nama penerima (*${danaConfig.name}*), status berhasil, dan nominal transfer terlihat jelas.\n` +
+                `• Kirimkan foto asli/screenshot tanpa terpotong.`
+              );
+            }
+            // Jika bukan struk dan tidak ada kata kunci bukti bayar, biarkan lewat ke penanganan normal
+          } else {
           await ensureReceiptVerificationsTable(env);
 
           // 2. Validasi Nomor Referensi / ID Transaksi
@@ -3824,13 +3838,16 @@ async function handleWhatsAppMessage(env, payload, origin) {
             `🚀 Kuota pesan AI Anda telah berhasil ditambahkan dan siap digunakan di WhatsApp ini. Terima kasih! 🙏`
           );
         }
+        }
       } catch (receiptErr) {
         console.error("Gagal verifikasi struk di WhatsApp:", receiptErr);
-        return (
-          `⚠️ *Terjadi kendala saat memverifikasi bukti pembayaran.*\n\n` +
-          `Sistem AI mengalami kendala teknis saat membaca gambar: ${receiptErr.message || "Batas waktu atau server AI sibuk"}.\n\n` +
-          `Silakan kirim ulang bukti bayar Anda beberapa saat lagi atau hubungi admin jika kendala berlanjut.`
-        );
+        if (hasReceiptKeywords) {
+          return (
+            `⚠️ *Terjadi kendala saat memverifikasi bukti pembayaran.*\n\n` +
+            `Sistem AI mengalami kendala teknis saat membaca gambar: ${receiptErr.message || "Batas waktu atau server AI sibuk"}.\n\n` +
+            `Silakan kirim ulang bukti bayar Anda beberapa saat lagi atau hubungi admin jika kendala berlanjut.`
+          );
+        }
       }
     }
 
@@ -4210,7 +4227,8 @@ async function handleWhatsAppMessage(env, payload, origin) {
     }
 
     // 4. Jika mode "Hanya Kata Kunci" (keyword_only) DAN tidak ada kata kunci yang cocok:
-    if (replyMode === "keyword_only" && !matchedKeyword) {
+    const isSenderAdmin = await isWaAdmin(env, fromPhone, incomingLid);
+    if (replyMode === "keyword_only" && !matchedKeyword && !isSenderAdmin) {
       // Cek apakah pesan tepat sama dengan nama file arsip (misal: "laporan.pdf")
       const directDoc = await findArchiveDocument(env, text);
       if (directDoc && (matchCandidateScore(directDoc.file_name, text) >= 90 || matchCandidateScore(directDoc.name, text) >= 90)) {
@@ -4232,7 +4250,6 @@ async function handleWhatsAppMessage(env, payload, origin) {
           username: fromPhone || incomingLid || effectiveId,
           first_name: pushName
         });
-        const isSenderAdmin = await isWaAdmin(env, fromPhone, incomingLid);
         return await getWhatsAppQuotaReply(env, userId, fromPhone, pushName, isSenderAdmin);
       }
       const customReply = matchedKeyword.reply.replace(/{nama}/gi, pushName);
@@ -4258,6 +4275,10 @@ async function handleWhatsAppMessage(env, payload, origin) {
       }
     }
 
+    if (!promptText && payload.image) {
+      promptText = "Jelaskan atau tanggapi gambar yang dikirimkan ini secara informatif, sopan, dan berikan bantuan atau analisis yang relevan.";
+    }
+
     const userId = waUserId;
     const user = await ensureUser(env, {
       id: userId,
@@ -4265,7 +4286,6 @@ async function handleWhatsAppMessage(env, payload, origin) {
       first_name: pushName
     });
 
-    const isSenderAdmin = await isWaAdmin(env, fromPhone, incomingLid);
     const isUserAllowed = await allowed(env, userId, isSenderAdmin, "Asia/Jakarta");
     if (!isUserAllowed) {
       const effective = await getEffectiveUserLimit(env, userId);
@@ -4275,16 +4295,22 @@ async function handleWhatsAppMessage(env, payload, origin) {
     const history = await getHistory(env, userId);
     const userRole = await getUserRole(env, userId);
 
+    const imageMedia = (payload.image && payload.image.base64) ? {
+      bytes: base64ToUint8Array(payload.image.base64),
+      mimeType: payload.image.mimeType || "image/jpeg"
+    } : null;
+
     const answer = await askGemini(env, {
       prompt: promptText,
       history,
       memory: user?.long_memory || "",
+      media: imageMedia,
       role: userRole,
       timezone: "Asia/Jakarta"
     });
 
     await incrementUsage(env, userId, "Asia/Jakarta");
-    await saveMessage(env, userId, "user", text);
+    await saveMessage(env, userId, "user", text || "[Mengirim Gambar]");
     await saveMessage(env, userId, "model", answer);
 
     // Sisipkan catatan kaki otomatis AI jika aktif
