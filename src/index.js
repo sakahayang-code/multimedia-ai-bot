@@ -3611,8 +3611,6 @@ async function handleWhatsAppMessage(env, payload, origin) {
         );
       }
 
-      let qrisText = paymentUrl ? `\n🔗 *Atau Bayar via QRIS / E-Wallet / Virtual Account:*\n${paymentUrl}\n` : "";
-
       return (
         `👋 *Halo Kak ${customerName}!* Terima kasih telah mengajukan pesanan di website *MultiApps Solutions* (apps.multimediatama.com).\n\n` +
         `📋 *Rincian Pesanan:* \n` +
@@ -3626,8 +3624,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
         `Kirim pembayaran Anda ke akun DANA resmi:\n` +
         `• *Nomor DANA:* \`${danaConfig.number}\`\n` +
         `• *Atas Nama:* *${danaConfig.name}*\n` +
-        `• *Nominal Transfer:* *${formattedAmount}*\n` +
-        qrisText +
+        `• *Nominal Transfer:* *${formattedAmount}*\n\n` +
         `━━━━━━━━━━━━━━━━━━\n` +
         `📸 *VERIFIKASI OTOMATIS & PENGIRIMAN SOURCE CODE:*\n` +
         `Setelah berhasil transfer, cukup *kirimkan foto/screenshot bukti transfer* Anda ke chat ini.\n\n` +
@@ -14253,7 +14250,6 @@ export default {
 
           let waSent = false;
           if (body.send_whatsapp !== false) {
-            let qrisText = paymentUrl ? `\n🔗 *Atau Bayar via QRIS / E-Wallet:*\n${paymentUrl}\n` : "";
             const waMsg =
               `👋 *Halo Kak ${customerName}!* Terima kasih telah mengajukan pesanan di website *MultiApps Solutions* (apps.multimediatama.com).\n\n` +
               `📋 *Rincian Pesanan:* \n` +
@@ -14267,8 +14263,7 @@ export default {
               `Kirim pembayaran Anda ke akun DANA resmi:\n` +
               `• *Nomor DANA:* \`${danaConfig.number}\`\n` +
               `• *Atas Nama:* *${danaConfig.name}*\n` +
-              `• *Nominal Transfer:* *${formattedAmount}*\n` +
-              qrisText +
+              `• *Nominal Transfer:* *${formattedAmount}*\n\n` +
               `━━━━━━━━━━━━━━━━━━\n` +
               `📸 *VERIFIKASI OTOMATIS & PENGIRIMAN SOURCE CODE:*\n` +
               `Setelah transfer, cukup *balas chat ini dengan foto/screenshot bukti transfer* Anda.\n\n` +
