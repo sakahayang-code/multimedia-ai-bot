@@ -2143,7 +2143,7 @@ async function handleIncomingPaymentReceipt(env, chatId, userId, user, admin, me
       pendingTrans = await env.DB.prepare(`
         SELECT * FROM transactions
         WHERE user_id = ? AND platform = 'telegram' AND status = 'PENDING' AND transaction_type = 'QUOTA'
-          AND created_at >= datetime('now', '-1 day')
+          AND created_at >= datetime('now', '-1 hour')
         ORDER BY created_at DESC LIMIT 1
       `).bind(userId).first();
     } catch {}
@@ -3502,21 +3502,21 @@ async function handleWhatsAppMessage(env, payload, origin) {
         const danaConfig = await getDanaConfig(env);
         const waUserId = "wa:" + (fromPhone || incomingLid || effectivePhone);
 
-        // 1. Cari transaksi pending terakhir dari pengguna ini di WhatsApp (dalam 1 hari terakhir saja)
+        // 1. Cari transaksi pending terakhir dari pengguna ini di WhatsApp (dalam 1 jam terakhir saja)
         const pendingRows = await env.DB.prepare(`
           SELECT * FROM transactions
           WHERE (user_id = ? OR customer_phone = ? OR customer_phone = ? OR user_id = ?)
             AND platform = 'whatsapp'
             AND status = 'PENDING'
             AND transaction_type IN ('QUOTA', 'CATALOG_ORDER', 'INVOICE')
-            AND created_at >= datetime('now', '-1 day')
+            AND created_at >= datetime('now', '-1 hour')
           ORDER BY created_at DESC LIMIT 5
         `).bind(waUserId, fromPhone, effectivePhone, fromPhone).all();
 
         const pendingList = pendingRows.results || [];
         const hasPendingOrder = pendingList.length > 0;
 
-        // PENTING: Hanya lakukan deteksi bukti transfer jika pengguna BENAR-BENAR SEDANG ORDER (ada transaksi PENDING aktif dalam 1 hari terakhir)
+        // PENTING: Verifikasi bukti transfer DIKUNCI KHUSUS untuk pengguna yang benar-benar memiliki transaksi PENDING aktif dalam 1 jam terakhir saja!
         if (hasPendingOrder) {
           const packages = await getQuotaPackages(env);
           const quotaAmounts = packages.map(p => Number(p.price));
