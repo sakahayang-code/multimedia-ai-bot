@@ -1469,6 +1469,39 @@ async function ensureDigitalProductsTable(env) {
       try { await env.DB.prepare("ALTER TABLE digital_products ADD COLUMN file_id TEXT").run(); } catch {}
       try { await env.DB.prepare("ALTER TABLE digital_products ADD COLUMN file_size INTEGER DEFAULT 0").run(); } catch {}
       try { await env.DB.prepare("ALTER TABLE digital_products ADD COLUMN file_data BLOB").run(); } catch {}
+
+      // Seed produk digital bawaan dari apps.multimediatama.com jika belum ada
+      const defaultProducts = [
+        {
+          code: "SI-PERSURATAN",
+          name: "SI-PERSURATAN — Source Code E-Office Pro & Arsip Digital Berbasis Web",
+          fileName: "SI-PERSURATAN_E-Office_Pro_SourceCode.zip",
+          price: 350000,
+          template: "Selamat atas pembelian source code SI-PERSURATAN (E-Office Pro)! Silakan ekstrak file ZIP dan ikuti panduan konfigurasi database di file README.md."
+        },
+        {
+          code: "AC-SERVICE-PRO",
+          name: "AC Service Pro — Sistem Servis & Manajemen Teknisi Lapangan",
+          fileName: "AC_Service_Pro_SourceCode.zip",
+          price: 350000,
+          template: "Selamat atas pembelian source code AC Service Pro! Silakan ekstrak file ZIP dan ikuti panduan instalasi di file README.md."
+        },
+        {
+          code: "SIMLAUNDRY",
+          name: "SimLaundry — Sistem Kasir POS & Manajemen Laundry Multi-Cabang Enterprise",
+          fileName: "SimLaundry_Enterprise_SourceCode.zip",
+          price: 350000,
+          template: "Selamat atas pembelian source code SimLaundry Enterprise! Silakan ekstrak file ZIP dan ikuti panduan konfigurasi di file README.md."
+        }
+      ];
+
+      for (const dp of defaultProducts) {
+        await env.DB.prepare(`
+          INSERT INTO digital_products (id, product_code, product_name, file_name, mime_type, direct_send, message_template, price, updated_at)
+          VALUES (?, ?, ?, ?, 'application/zip', 1, ?, ?, datetime('now'))
+          ON CONFLICT(product_code) DO NOTHING
+        `).bind(crypto.randomUUID(), dp.code, dp.name, dp.fileName, dp.template, dp.price).run().catch(() => {});
+      }
     }
   } catch (e) {
     console.warn("ensureDigitalProductsTable error:", e);
@@ -1500,6 +1533,21 @@ async function findMatchingDigitalProduct(env, searchTitle) {
       LIMIT 1
     `).bind(q, q, q).first();
     if (p) return p;
+
+    // 3. Fallback kata kunci aplikasi MultiApps
+    const lq = q.toLowerCase();
+    if (lq.includes("persuratan") || lq.includes("e-office")) {
+      p = await env.DB.prepare("SELECT * FROM digital_products WHERE LOWER(product_code) = 'si-persuratan' LIMIT 1").first();
+      if (p) return p;
+    }
+    if (lq.includes("service") || lq.includes("ac service")) {
+      p = await env.DB.prepare("SELECT * FROM digital_products WHERE LOWER(product_code) = 'ac-service-pro' LIMIT 1").first();
+      if (p) return p;
+    }
+    if (lq.includes("laundry") || lq.includes("simlaundry")) {
+      p = await env.DB.prepare("SELECT * FROM digital_products WHERE LOWER(product_code) = 'simlaundry' LIMIT 1").first();
+      if (p) return p;
+    }
   } catch (err) {
     console.warn("findMatchingDigitalProduct error:", err);
   }
@@ -1757,6 +1805,7 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "Multimedi
     }
 
     await ensureDigitalProductsTable(env);
+    let fileSent = false;
 
     // Cek apakah transaksi ini merupakan pesanan produk digital yang cocok
     let orderSearchTitle = "";
@@ -1778,7 +1827,6 @@ async function fulfillTransaction(env, invoiceNumber, paymentMethod = "Multimedi
       const fileName = matchedProduct.file_name || `${matchedProduct.product_name.replace(/[^a-zA-Z0-9._-]/g, "_")}.zip`;
       const mimeType = matchedProduct.mime_type || "application/octet-stream";
 
-      let fileSent = false;
       const targetPhone = trans.customer_phone || trans.user_id;
 
       const fileCaption =
@@ -3477,6 +3525,116 @@ async function handleWhatsAppMessage(env, payload, origin) {
       }
     }
 
+    // 0.05 Penanganan Pesanan / Tiket Masuk dari Website (apps.multimediatama.com)
+    const isWebOrderTicket =
+      /INQ-\d+-[A-Za-z0-9]+/i.test(text) ||
+      (text.includes("MultiApps Solutions") && (text.includes("website") || text.includes("pesanan"))) ||
+      (text.includes("pesanan/konsultasi") && /Tiket/i.test(text));
+
+    if (isWebOrderTicket) {
+      const ticketMatch = text.match(/(INQ-[\w-]+)/i);
+      const ticketCode = ticketMatch ? ticketMatch[1].toUpperCase() : (`INQ-${Date.now().toString().slice(-6)}`);
+
+      const appMatch = text.match(/(?:Aplikasi|Produk)\s*:\*?\s*([^\n\r]+)/i);
+      const appNameRaw = appMatch ? appMatch[1].replace(/\*/g, "").trim() : "Software MultiApps";
+
+      const nameMatch = text.match(/(?:Nama|Nama Lengkap)\s*:\*?\s*([^\n\r]+)/i);
+      const customerName = nameMatch ? nameMatch[1].replace(/\*/g, "").trim() : pushName;
+
+      const compMatch = text.match(/(?:Perusahaan|Bisnis)\s*:\*?\s*([^\n\r]+)/i);
+      const company = compMatch ? compMatch[1].replace(/\*/g, "").trim() : "";
+
+      await ensureDigitalProductsTable(env);
+      const matchedProd = await findMatchingDigitalProduct(env, appNameRaw);
+      const appTitle = matchedProd ? matchedProd.product_name : appNameRaw;
+      const orderAmount = (matchedProd && Number(matchedProd.price) > 0) ? Number(matchedProd.price) : 350000;
+      const formattedAmount = `Rp ${Number(orderAmount).toLocaleString("id-ID")}`;
+
+      const danaConfig = await getDanaConfig(env);
+      const invoiceNumber = ticketCode;
+
+      // Cek apakah invoice sudah ada di database
+      let existingTrans = await env.DB.prepare("SELECT * FROM transactions WHERE invoice_number = ?").bind(invoiceNumber).first();
+      let paymentUrl = existingTrans?.payment_url || "";
+
+      if (!existingTrans) {
+        try {
+          const dokuResult = await createDokuPaymentInvoice(env, {
+            invoiceNumber,
+            amount: orderAmount,
+            customerName,
+            customerPhone: fromPhone || effectivePhone,
+            description: `Pesanan Website: ${appTitle}`,
+            callbackUrl: `${workerOrigin}/payment/success?inv=${encodeURIComponent(invoiceNumber)}`
+          }, workerOrigin);
+          paymentUrl = dokuResult?.paymentUrl || "";
+        } catch (dErr) {
+          console.warn("Gagal createDokuPaymentInvoice untuk web order:", dErr);
+        }
+
+        await env.DB.prepare(`
+          INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json, payment_url)
+          VALUES (?, ?, ?, 'whatsapp', ?, ?, ?, 'PENDING', 'PRODUCT', ?, ?)
+        `).bind(
+          crypto.randomUUID(),
+          invoiceNumber,
+          waUserId,
+          customerName,
+          fromPhone || effectivePhone,
+          orderAmount,
+          JSON.stringify({
+            ticketCode,
+            appName: appTitle,
+            productCode: matchedProd?.product_code || appNameRaw,
+            company,
+            orderTitle: appTitle,
+            amount: orderAmount,
+            source: "website_apps_multimediatama"
+          }),
+          paymentUrl
+        ).run();
+
+        await broadcastToAdmins(env,
+          `🌐 *PESANAN WEBSITE BARU (APPS.MULTIMEDIATAMA.COM)!* 🛍️\n\n` +
+          `• *No. Tiket:* \`${ticketCode}\`\n` +
+          `• *Pelanggan:* *${customerName}* (\`+${fromPhone || effectivePhone}\`)\n` +
+          (company ? `• *Perusahaan:* ${company}\n` : "") +
+          `• *Aplikasi:* *${appTitle}*\n` +
+          `• *Total Tagihan:* *${formattedAmount}*\n` +
+          `• *Status:* ⏳ Menunggu Pembayaran Transfer\n\n` +
+          `Pelanggan telah menerima rincian tagihan & rekening pembayaran resmi di WhatsApp.`
+        );
+      } else if (existingTrans.status === "SUCCESS") {
+        return (
+          `✅ *Halo Kak ${customerName}, pesanan dengan No. Tiket ${ticketCode} sudah LUNAS!* 🎉\n\n` +
+          `Produk *${appTitle}* telah berhasil diproses sebelumnya. Jika Anda membutuhkan berkasnya dikirimkan ulang, silakan hubungi admin kami. Terima kasih! 🙏`
+        );
+      }
+
+      let qrisText = paymentUrl ? `\n🔗 *Atau Bayar via QRIS / E-Wallet / Virtual Account:*\n${paymentUrl}\n` : "";
+
+      return (
+        `👋 *Halo Kak ${customerName}!* Terima kasih telah mengajukan pesanan di website *MultiApps Solutions* (apps.multimediatama.com).\n\n` +
+        `📋 *Rincian Pesanan:* \n` +
+        `• *No. Tiket / Invoice:* \`${ticketCode}\`\n` +
+        `• *Aplikasi:* *${appTitle}*\n` +
+        (company ? `• *Perusahaan / Instansi:* ${company}\n` : "") +
+        `• *Total Tagihan:* *${formattedAmount}*\n` +
+        `• *Status:* ⏳ *MENUNGGU PEMBAYARAN*\n\n` +
+        `━━━━━━━━━━━━━━━━━━\n` +
+        `💳 *METODE PEMBAYARAN TRANSFER DANA (VERIFIKASI AI INSTAN)*\n` +
+        `Kirim pembayaran Anda ke akun DANA resmi:\n` +
+        `• *Nomor DANA:* \`${danaConfig.number}\`\n` +
+        `• *Atas Nama:* *${danaConfig.name}*\n` +
+        `• *Nominal Transfer:* *${formattedAmount}*\n` +
+        qrisText +
+        `━━━━━━━━━━━━━━━━━━\n` +
+        `📸 *VERIFIKASI OTOMATIS & PENGIRIMAN SOURCE CODE:*\n` +
+        `Setelah berhasil transfer, cukup *kirimkan foto/screenshot bukti transfer* Anda ke chat ini.\n\n` +
+        `⚡ *Sistem AI akan otomatis memverifikasi pembayaran Anda dan langsung mengirimkan berkas fisik source code lengkap (.ZIP) ke chat WhatsApp ini!* 🙏`
+      );
+    }
+
     // 0.1 Penanganan Verifikasi Bukti Transfer DANA via WhatsApp
     const captionText = (payload.text || "").toLowerCase();
     const hasReceiptKeywords = /\b(bukti\s*(transfer|bayar|pembayaran)?|struk|transfer|pembayaran|sudah\s*bayar|sudah\s*transfer)\b/i.test(captionText);
@@ -3508,7 +3666,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
           WHERE (user_id = ? OR customer_phone = ? OR customer_phone = ? OR user_id = ?)
             AND platform = 'whatsapp'
             AND status = 'PENDING'
-            AND transaction_type IN ('QUOTA', 'CATALOG_ORDER', 'INVOICE')
+            AND transaction_type IN ('QUOTA', 'CATALOG_ORDER', 'INVOICE', 'PRODUCT', 'WEB_ORDER')
             AND created_at >= datetime('now', '-1 hour')
           ORDER BY created_at DESC LIMIT 5
         `).bind(waUserId, fromPhone, effectivePhone, fromPhone).all();
@@ -3697,6 +3855,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
           let quotaToAdd = 0;
           let orderTitleLabel = "";
           const isCatalogOrder = pendingTrans?.transaction_type === "CATALOG_ORDER";
+          const isProductOrder = pendingTrans?.transaction_type === "PRODUCT" || pendingTrans?.transaction_type === "WEB_ORDER";
           const isInvoice = pendingTrans?.transaction_type === "INVOICE";
           const isQuota = !pendingTrans || pendingTrans?.transaction_type === "QUOTA";
 
@@ -3708,12 +3867,12 @@ async function handleWhatsAppMessage(env, payload, origin) {
                 quotaToAdd = Number(itemObj.quota || 0);
                 orderTitleLabel = itemObj.package || `${quotaToAdd} Kuota Pesan AI`;
               } catch {}
-            } else if (isCatalogOrder) {
+            } else if (isCatalogOrder || isProductOrder) {
               try {
                 const itemObj = JSON.parse(pendingTrans.items_json);
-                orderTitleLabel = itemObj.orderTitle || "Pesanan Produk Katalog";
+                orderTitleLabel = itemObj.appName || itemObj.orderTitle || itemObj.productName || "Pesanan Produk";
               } catch {
-                orderTitleLabel = "Pesanan Produk Katalog";
+                orderTitleLabel = "Pesanan Produk";
               }
             } else {
               try {
@@ -3743,7 +3902,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
             JSON.stringify(analysis)
           ).run().catch(() => {});
 
-          if (isCatalogOrder) {
+          if (isCatalogOrder || isProductOrder) {
             const prod = fulfillResult?.matchedProduct;
             const fileSent = fulfillResult?.fileSent;
 
@@ -14001,6 +14160,150 @@ export default {
         console.error("WhatsApp webhook error:", e);
         return json({ ok: false, error: e.message }, 500);
       }
+    }
+    if (url.pathname === "/api/web-order" || url.pathname === "/api/order/create") {
+      if (request.method === "OPTIONS") {
+        return new Response(null, {
+          headers: {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, x-api-key"
+          }
+        });
+      }
+      if (request.method === "POST") {
+        try {
+          const body = await request.json();
+          const ticketCode = (body.ticket_code || body.invoice_number || `INQ-${Date.now().toString().slice(-6)}`).trim();
+          const customerName = (body.customer_name || body.name || "Pelanggan").trim();
+          const rawPhone = (body.customer_phone || body.phone || "").trim();
+          const fromPhone = normalizePhoneNumber(rawPhone);
+          const email = (body.customer_email || body.email || "").trim();
+          const company = (body.company || "").trim();
+          const appName = (body.app_name || body.product_name || "Software").trim();
+
+          if (!fromPhone) {
+            return new Response(JSON.stringify({ ok: false, error: "Nomor WhatsApp pelanggan (phone) wajib diisi." }), {
+              status: 400,
+              headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
+            });
+          }
+
+          await ensureDigitalProductsTable(env);
+          const matchedProd = await findMatchingDigitalProduct(env, appName);
+          const appTitle = matchedProd ? matchedProd.product_name : appName;
+          const orderAmount = Number(body.amount) > 0 ? Number(body.amount) : ((matchedProd && Number(matchedProd.price) > 0) ? Number(matchedProd.price) : 350000);
+          const formattedAmount = `Rp ${Number(orderAmount).toLocaleString("id-ID")}`;
+          const waUserId = "wa:" + fromPhone;
+          const danaConfig = await getDanaConfig(env);
+
+          let existing = await env.DB.prepare("SELECT * FROM transactions WHERE invoice_number = ?").bind(ticketCode).first();
+          let paymentUrl = existing?.payment_url || "";
+
+          if (!existing) {
+            try {
+              const dokuResult = await createDokuPaymentInvoice(env, {
+                invoiceNumber: ticketCode,
+                amount: orderAmount,
+                customerName,
+                customerPhone: fromPhone,
+                customerEmail: email,
+                description: `Pesanan Website: ${appTitle}`,
+                callbackUrl: `${url.origin}/payment/success?inv=${encodeURIComponent(ticketCode)}`
+              }, url.origin);
+              paymentUrl = dokuResult?.paymentUrl || "";
+            } catch (dErr) {
+              console.warn("Gagal createDokuPaymentInvoice untuk API web order:", dErr);
+            }
+
+            await env.DB.prepare(`
+              INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json, payment_url)
+              VALUES (?, ?, ?, 'whatsapp', ?, ?, ?, 'PENDING', 'PRODUCT', ?, ?)
+            `).bind(
+              crypto.randomUUID(),
+              ticketCode,
+              waUserId,
+              customerName,
+              fromPhone,
+              orderAmount,
+              JSON.stringify({
+                ticketCode,
+                appName: appTitle,
+                productCode: matchedProd?.product_code || appName,
+                company,
+                email,
+                orderTitle: appTitle,
+                amount: orderAmount,
+                source: "api_web_order"
+              }),
+              paymentUrl
+            ).run();
+
+            await broadcastToAdmins(env,
+              `🌐 *PESANAN BARU VIA WEB API (APPS.MULTIMEDIATAMA.COM)!* 🛍️\n\n` +
+              `• *No. Tiket / Invoice:* \`${ticketCode}\`\n` +
+              `• *Pelanggan:* *${customerName}* (\`+${fromPhone}\`)\n` +
+              (company ? `• *Perusahaan:* ${company}\n` : "") +
+              `• *Aplikasi:* *${appTitle}*\n` +
+              `• *Total Tagihan:* *${formattedAmount}*\n` +
+              `• *Status:* ⏳ Menunggu Pembayaran Transfer\n\n` +
+              `Data transaksi telah disimpan dan menunggu verifikasi bukti transfer.`
+            );
+          }
+
+          let waSent = false;
+          if (body.send_whatsapp !== false) {
+            let qrisText = paymentUrl ? `\n🔗 *Atau Bayar via QRIS / E-Wallet:*\n${paymentUrl}\n` : "";
+            const waMsg =
+              `👋 *Halo Kak ${customerName}!* Terima kasih telah mengajukan pesanan di website *MultiApps Solutions* (apps.multimediatama.com).\n\n` +
+              `📋 *Rincian Pesanan:* \n` +
+              `• *No. Tiket / Invoice:* \`${ticketCode}\`\n` +
+              `• *Aplikasi:* *${appTitle}*\n` +
+              (company ? `• *Perusahaan / Instansi:* ${company}\n` : "") +
+              `• *Total Tagihan:* *${formattedAmount}*\n` +
+              `• *Status:* ⏳ *MENUNGGU PEMBAYARAN*\n\n` +
+              `━━━━━━━━━━━━━━━━━━\n` +
+              `💳 *METODE PEMBAYARAN TRANSFER DANA (VERIFIKASI AI INSTAN)*\n` +
+              `Kirim pembayaran Anda ke akun DANA resmi:\n` +
+              `• *Nomor DANA:* \`${danaConfig.number}\`\n` +
+              `• *Atas Nama:* *${danaConfig.name}*\n` +
+              `• *Nominal Transfer:* *${formattedAmount}*\n` +
+              qrisText +
+              `━━━━━━━━━━━━━━━━━━\n` +
+              `📸 *VERIFIKASI OTOMATIS & PENGIRIMAN SOURCE CODE:*\n` +
+              `Setelah transfer, cukup *balas chat ini dengan foto/screenshot bukti transfer* Anda.\n\n` +
+              `⚡ *Sistem AI kami akan langsung memverifikasi pembayaran Anda dan secara otomatis mengirimkan berkas fisik source code lengkap (.ZIP) ke chat WhatsApp ini!* 🙏`;
+
+            waSent = await sendWaText(env, fromPhone, waMsg);
+          }
+
+          return new Response(JSON.stringify({
+            ok: true,
+            invoice_number: ticketCode,
+            status: existing ? existing.status : "PENDING",
+            amount: orderAmount,
+            product_name: appTitle,
+            payment_url: paymentUrl,
+            whatsapp_notified: waSent,
+            dana: {
+              number: danaConfig.number,
+              name: danaConfig.name
+            }
+          }), {
+            headers: {
+              "Content-Type": "application/json",
+              "Access-Control-Allow-Origin": "*"
+            }
+          });
+        } catch (err) {
+          console.error("api/web-order error:", err);
+          return new Response(JSON.stringify({ ok: false, error: err.message }), {
+            status: 500,
+            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
+          });
+        }
+      }
+      return json({ ok: false, error: "Method not allowed" }, 405);
     }
     if ((url.pathname === "/payment/doku/notify" || url.pathname === "/payment/multimediatama/notify") && request.method === "POST") {
       try {
