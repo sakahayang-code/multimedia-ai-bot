@@ -2143,6 +2143,7 @@ async function handleIncomingPaymentReceipt(env, chatId, userId, user, admin, me
       pendingTrans = await env.DB.prepare(`
         SELECT * FROM transactions
         WHERE user_id = ? AND platform = 'telegram' AND status = 'PENDING' AND transaction_type = 'QUOTA'
+          AND created_at >= datetime('now', '-1 day')
         ORDER BY created_at DESC LIMIT 1
       `).bind(userId).first();
     } catch {}
@@ -3501,14 +3502,14 @@ async function handleWhatsAppMessage(env, payload, origin) {
         const danaConfig = await getDanaConfig(env);
         const waUserId = "wa:" + (fromPhone || incomingLid || effectivePhone);
 
-        // 1. Cari transaksi pending terakhir dari pengguna ini di WhatsApp (dalam 3 hari terakhir)
+        // 1. Cari transaksi pending terakhir dari pengguna ini di WhatsApp (dalam 1 hari terakhir saja)
         const pendingRows = await env.DB.prepare(`
           SELECT * FROM transactions
           WHERE (user_id = ? OR customer_phone = ? OR customer_phone = ? OR user_id = ?)
             AND platform = 'whatsapp'
             AND status = 'PENDING'
             AND transaction_type IN ('QUOTA', 'CATALOG_ORDER', 'INVOICE')
-            AND created_at >= datetime('now', '-3 days')
+            AND created_at >= datetime('now', '-1 day')
           ORDER BY created_at DESC LIMIT 5
         `).bind(waUserId, fromPhone, effectivePhone, fromPhone).all();
 
