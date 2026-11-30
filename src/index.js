@@ -3479,7 +3479,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
 
     // 0.1 Penanganan Verifikasi Bukti Transfer DANA via WhatsApp
     const captionText = (payload.text || "").toLowerCase();
-    const hasReceiptKeywords = /bukti|transfer|dana|struk|bayar|lunas|topup|kuota|bjb|bca|bni|bri|mandiri/i.test(captionText) || text.includes("[BUKTI_PEMBAYARAN_GAMBAR]");
+    const hasReceiptKeywords = /\b(bukti\s*(transfer|bayar|pembayaran)?|struk|transfer|pembayaran|sudah\s*bayar|sudah\s*transfer)\b/i.test(captionText);
 
     if (payload.image && payload.image.failed) {
       if (hasReceiptKeywords) {
@@ -3516,8 +3516,8 @@ async function handleWhatsAppMessage(env, payload, origin) {
         const pendingList = pendingRows.results || [];
         const hasPendingOrder = pendingList.length > 0;
 
-        // PENTING: Hanya lakukan deteksi bukti transfer jika pengguna sedang order ATAU memuat kata kunci bukti pembayaran
-        if (hasPendingOrder || hasReceiptKeywords) {
+        // PENTING: Hanya lakukan deteksi bukti transfer jika pengguna BENAR-BENAR SEDANG ORDER (ada transaksi PENDING aktif dalam 1 hari terakhir)
+        if (hasPendingOrder) {
           const packages = await getQuotaPackages(env);
           const quotaAmounts = packages.map(p => Number(p.price));
           const allAllowedAmounts = [...quotaAmounts];
@@ -3561,7 +3561,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
 
           if (!analysis || !analysis.is_payment_receipt) {
             // HANYA berikan penolakan jika pengguna secara eksplisit menyebut bukti transfer
-            if (hasReceiptKeywords || text.includes("[BUKTI_PEMBAYARAN_GAMBAR]")) {
+            if (hasReceiptKeywords) {
               return (
                 `⚠️ *Gambar tidak terdeteksi sebagai bukti transfer pembayaran DANA.*\n\n` +
                 `AI tidak menemukan rincian transaksi pembayaran yang sah pada gambar ini.\n\n` +
@@ -3723,34 +3723,6 @@ async function handleWhatsAppMessage(env, payload, origin) {
                 orderTitleLabel = "Tagihan Layanan";
               }
             }
-          } else {
-            // Jika tidak ada invoice pending, cek apakah nominal cocok persis dengan salah satu paket resmi
-            const matchedPkg = packages.find(p => Math.abs(Number(p.price) - amountTransferred) <= 100);
-            if (!matchedPkg) {
-              return (
-                `❌ *Nominal Tidak Sesuai Pilihan Paket Resmi*\n\n` +
-                `• *Terdeteksi di Struk:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n\n` +
-                `Nominal transfer Anda tidak sesuai dengan paket resmi kuota AI Multimediatama:\n` +
-                packages.map(p => `• *${p.name}:* Rp ${Number(p.price).toLocaleString("id-ID")} (${p.quota} Kuota)`).join("\n") + `\n\n` +
-                `Silakan buat pesanan terlebih dahulu dengan mengetik *topup* di chat ini.`
-              );
-            }
-            targetInvoice = `INV-Q-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
-            quotaToAdd = matchedPkg.quota;
-            orderTitleLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan AI)`;
-
-            await env.DB.prepare(`
-              INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json)
-              VALUES (?, ?, ?, 'whatsapp', ?, ?, ?, 'PENDING', 'QUOTA', ?)
-            `).bind(
-              crypto.randomUUID(),
-              targetInvoice,
-              waUserId,
-              pushName,
-              fromPhone || effectivePhone,
-              amountTransferred,
-              JSON.stringify({ package: orderTitleLabel, amount: amountTransferred, quota: quotaToAdd, method: "DANA" })
-            ).run();
           }
 
           // 7. Fulfill Transaksi (dengan skipNotification agar tidak ada balasan ganda)
@@ -3850,14 +3822,6 @@ async function handleWhatsAppMessage(env, payload, origin) {
           );
         }
       }
-    }
-
-    if (text.includes("[BUKTI_PEMBAYARAN_GAMBAR]")) {
-      return (
-        `⚠️ *Bukti transfer tidak dapat diproses.*\n\n` +
-        `Gambar bukti pembayaran tidak terlampir atau format gambar tidak terbaca oleh sistem.\n\n` +
-        `Mohon kirimkan ulang tangkapan layar (screenshot) bukti pembayaran Anda dengan jelas.`
-      );
     }
 
     const lowerText = text.toLowerCase();

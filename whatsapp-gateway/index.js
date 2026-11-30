@@ -572,10 +572,6 @@ class WhatsAppSession {
             (orderData ? `[PESANAN_KATALOG] ${orderData.orderTitle} (${orderData.itemCount} item)`.trim() : "") ||
             "";
 
-          if (!messageText.trim() && (isImageMsg || isDocImage)) {
-            messageText = "[BUKTI_PEMBAYARAN_GAMBAR]";
-          }
-
           if (!messageText.trim() && !orderData && !imagePayload) continue;
 
           // Resolusi nomor telepon asli vs LID
