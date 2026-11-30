@@ -1476,21 +1476,21 @@ async function ensureDigitalProductsTable(env) {
           code: "SI-PERSURATAN",
           name: "SI-PERSURATAN — Source Code E-Office Pro & Arsip Digital Berbasis Web",
           fileName: "SI-PERSURATAN_E-Office_Pro_SourceCode.zip",
-          price: 350000,
+          price: 400000,
           template: "Selamat atas pembelian source code SI-PERSURATAN (E-Office Pro)! Silakan ekstrak file ZIP dan ikuti panduan konfigurasi database di file README.md."
         },
         {
           code: "AC-SERVICE-PRO",
           name: "AC Service Pro — Sistem Servis & Manajemen Teknisi Lapangan",
           fileName: "AC_Service_Pro_SourceCode.zip",
-          price: 350000,
+          price: 0,
           template: "Selamat atas pembelian source code AC Service Pro! Silakan ekstrak file ZIP dan ikuti panduan instalasi di file README.md."
         },
         {
           code: "SIMLAUNDRY",
           name: "SimLaundry — Sistem Kasir POS & Manajemen Laundry Multi-Cabang Enterprise",
           fileName: "SimLaundry_Enterprise_SourceCode.zip",
-          price: 350000,
+          price: 0,
           template: "Selamat atas pembelian source code SimLaundry Enterprise! Silakan ekstrak file ZIP dan ikuti panduan konfigurasi di file README.md."
         }
       ];
@@ -1499,13 +1499,62 @@ async function ensureDigitalProductsTable(env) {
         await env.DB.prepare(`
           INSERT INTO digital_products (id, product_code, product_name, file_name, mime_type, direct_send, message_template, price, updated_at)
           VALUES (?, ?, ?, ?, 'application/zip', 1, ?, ?, datetime('now'))
-          ON CONFLICT(product_code) DO NOTHING
+          ON CONFLICT(product_code) DO UPDATE SET
+            price = CASE WHEN excluded.price > 0 THEN excluded.price ELSE digital_products.price END,
+            product_name = excluded.product_name,
+            updated_at = datetime('now')
         `).bind(crypto.randomUUID(), dp.code, dp.name, dp.fileName, dp.template, dp.price).run().catch(() => {});
       }
+
+      // Pastikan harga SI-PERSURATAN sinkron dengan harga pada website katalog (Rp 400.000)
+      await env.DB.prepare("UPDATE digital_products SET price = 400000 WHERE UPPER(product_code) = 'SI-PERSURATAN' AND price != 400000").run().catch(() => {});
     }
   } catch (e) {
     console.warn("ensureDigitalProductsTable error:", e);
   }
+}
+
+// Fungsi sinkronisasi harga produk otomatis langsung dari website katalog apps.multimediatama.com
+async function syncWebsiteCatalogPrices(env) {
+  if (!env.DB) return [];
+  try {
+    const resp = await fetch("https://apps.multimediatama.com/", {
+      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MultimediaAiBot/1.0" },
+      signal: AbortSignal.timeout(4000)
+    });
+    if (!resp.ok) return [];
+    const html = await resp.text();
+    const match = html.match(/const RAW_APPS\s*=\s*(\[.*?\]);/s);
+    if (!match) return [];
+    const rawApps = JSON.parse(match[1]);
+
+    for (const app of rawApps) {
+      const appPrice = Number(app.price) || 0;
+      const appTitle = app.title || "";
+      const lowerTitle = appTitle.toLowerCase();
+      
+      let targetCode = null;
+      if (lowerTitle.includes("persuratan") || lowerTitle.includes("e-office")) {
+        targetCode = "SI-PERSURATAN";
+      } else if (lowerTitle.includes("service") || lowerTitle.includes("ac service")) {
+        targetCode = "AC-SERVICE-PRO";
+      } else if (lowerTitle.includes("laundry") || lowerTitle.includes("simlaundry")) {
+        targetCode = "SIMLAUNDRY";
+      }
+
+      if (targetCode && appPrice > 0) {
+        await env.DB.prepare(`
+          UPDATE digital_products
+          SET price = ?, updated_at = datetime('now')
+          WHERE UPPER(product_code) = UPPER(?)
+        `).bind(appPrice, targetCode).run().catch(() => {});
+      }
+    }
+    return rawApps;
+  } catch (err) {
+    console.warn("syncWebsiteCatalogPrices error:", err);
+  }
+  return [];
 }
 
 // Helper pencocokan produk digital otomatis berdasarkan judul pesanan/katalog
@@ -3545,9 +3594,70 @@ async function handleWhatsAppMessage(env, payload, origin) {
       const company = compMatch ? compMatch[1].replace(/\*/g, "").trim() : "";
 
       await ensureDigitalProductsTable(env);
+      // Sinkronkan harga live dari website katalog apps.multimediatama.com
+      const liveApps = await syncWebsiteCatalogPrices(env).catch(() => []);
       const matchedProd = await findMatchingDigitalProduct(env, appNameRaw);
       const appTitle = matchedProd ? matchedProd.product_name : appNameRaw;
-      const orderAmount = (matchedProd && Number(matchedProd.price) > 0) ? Number(matchedProd.price) : 350000;
+
+      // Cari harga produk yang sesuai:
+      // 1. Dari liveApps hasil sinkronisasi website katalog
+      // 2. Dari teks pesan WhatsApp jika ada (misal: "Harga: Rp 400.000")
+      // 3. Dari database digital_products (matchedProd.price)
+      let orderAmount = 0;
+
+      if (liveApps.length > 0) {
+        const q = appNameRaw.toLowerCase();
+        const foundLive = liveApps.find(a => {
+          const t = (a.title || "").toLowerCase();
+          const s = (a.slug || "").toLowerCase();
+          return t.includes(q) || q.includes(t) ||
+            (q.includes("persuratan") && (t.includes("persuratan") || s.includes("persuratan"))) ||
+            (q.includes("service") && (t.includes("service") || s.includes("service"))) ||
+            (q.includes("laundry") && (t.includes("laundry") || s.includes("laundry")));
+        });
+        if (foundLive && Number(foundLive.price) > 0) {
+          orderAmount = Number(foundLive.price);
+        }
+      }
+
+      if (!orderAmount) {
+        const priceMatch = text.match(/(?:Harga|Nominal|Total)\s*:\*?\s*Rp?\s*([\d.,]+)/i);
+        if (priceMatch) {
+          const pParsed = parseInt(priceMatch[1].replace(/\D/g, ""), 10);
+          if (pParsed > 0) orderAmount = pParsed;
+        }
+      }
+
+      if (!orderAmount && matchedProd && Number(matchedProd.price) > 0) {
+        orderAmount = Number(matchedProd.price);
+      }
+
+      // Jika produk belum memiliki harga (status "Hubungi Kami"), berikan info penawaran resmi
+      if (orderAmount <= 0) {
+        await broadcastToAdmins(env,
+          `🌐 *PERMINTAAN KONSULTASI / PENAWARAN APLIKASI WEBSITE!* 📋\n\n` +
+          `• *No. Tiket:* \`${ticketCode}\`\n` +
+          `• *Pelanggan:* *${customerName}* (\`+${fromPhone || effectivePhone}\`)\n` +
+          (company ? `• *Perusahaan:* ${company}\n` : "") +
+          `• *Aplikasi:* *${appTitle}*\n` +
+          `• *Status:* ⏳ Menunggu Penawaran Toko (Hubungi Kami)\n\n` +
+          `Aplikasi ini berstatus "Hubungi Kami" di website katalog.\n` +
+          `Gunakan \`/tagih ${fromPhone || effectivePhone} <nominal> ${appTitle}\` untuk membuat tagihan resmi.`
+        );
+
+        return (
+          `👋 *Halo Kak ${customerName}!* Terima kasih telah mengajukan pemesanan/konsultasi di website *MultiApps Solutions* (apps.multimediatama.com).\n\n` +
+          `📋 *Rincian Permintaan:* \n` +
+          `• *No. Tiket:* \`${ticketCode}\`\n` +
+          `• *Aplikasi:* *${appTitle}*\n` +
+          (company ? `• *Perusahaan / Instansi:* ${company}\n` : "") +
+          `• *Status Harga:* *Hubungi Kami (Menunggu Penawaran)*\n\n` +
+          `━━━━━━━━━━━━━━━━━━\n` +
+          `ℹ️ Harga untuk aplikasi ini belum dicantumkan secara langsung di katalog website (status: *Hubungi Kami*).\n\n` +
+          `Tim kami sedang meninjau kebutuhan sistem Anda dan akan segera menghubungi Anda melalui chat ini untuk memberikan penawaran harga terbaik. Mohon ditunggu ya! 🙏`
+        );
+      }
+
       const formattedAmount = `Rp ${Number(orderAmount).toLocaleString("id-ID")}`;
 
       const danaConfig = await getDanaConfig(env);
@@ -3558,20 +3668,6 @@ async function handleWhatsAppMessage(env, payload, origin) {
       let paymentUrl = existingTrans?.payment_url || "";
 
       if (!existingTrans) {
-        try {
-          const dokuResult = await createDokuPaymentInvoice(env, {
-            invoiceNumber,
-            amount: orderAmount,
-            customerName,
-            customerPhone: fromPhone || effectivePhone,
-            description: `Pesanan Website: ${appTitle}`,
-            callbackUrl: `${workerOrigin}/payment/success?inv=${encodeURIComponent(invoiceNumber)}`
-          }, workerOrigin);
-          paymentUrl = dokuResult?.paymentUrl || "";
-        } catch (dErr) {
-          console.warn("Gagal createDokuPaymentInvoice untuk web order:", dErr);
-        }
-
         await env.DB.prepare(`
           INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json, payment_url)
           VALUES (?, ?, ?, 'whatsapp', ?, ?, ?, 'PENDING', 'PRODUCT', ?, ?)
@@ -14187,9 +14283,29 @@ export default {
           }
 
           await ensureDigitalProductsTable(env);
+          const liveApps = await syncWebsiteCatalogPrices(env).catch(() => []);
           const matchedProd = await findMatchingDigitalProduct(env, appName);
           const appTitle = matchedProd ? matchedProd.product_name : appName;
-          const orderAmount = Number(body.amount) > 0 ? Number(body.amount) : ((matchedProd && Number(matchedProd.price) > 0) ? Number(matchedProd.price) : 350000);
+
+          let orderAmount = Number(body.amount) > 0 ? Number(body.amount) : 0;
+          if (!orderAmount && liveApps.length > 0) {
+            const q = appName.toLowerCase();
+            const foundLive = liveApps.find(a => {
+              const t = (a.title || "").toLowerCase();
+              const s = (a.slug || "").toLowerCase();
+              return t.includes(q) || q.includes(t) ||
+                (q.includes("persuratan") && (t.includes("persuratan") || s.includes("persuratan"))) ||
+                (q.includes("service") && (t.includes("service") || s.includes("service"))) ||
+                (q.includes("laundry") && (t.includes("laundry") || s.includes("laundry")));
+            });
+            if (foundLive && Number(foundLive.price) > 0) {
+              orderAmount = Number(foundLive.price);
+            }
+          }
+          if (!orderAmount && matchedProd && Number(matchedProd.price) > 0) {
+            orderAmount = Number(matchedProd.price);
+          }
+          if (!orderAmount) orderAmount = 400000;
           const formattedAmount = `Rp ${Number(orderAmount).toLocaleString("id-ID")}`;
           const waUserId = "wa:" + fromPhone;
           const danaConfig = await getDanaConfig(env);
