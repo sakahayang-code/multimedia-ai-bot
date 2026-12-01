@@ -25,10 +25,10 @@ function isAuthError(error) {
   return false;
 }
 
-function isThinkingConfigError(error) {
+function isUnsupportedParamError(error) {
   const status = Number(error?.status || 0);
   const msg = String(error?.message || "");
-  return status === 400 && /thinking|thinkingConfig|thinkingLevel|unknown name/i.test(msg);
+  return status === 400 && /thinking|thinkingConfig|thinkingLevel|temperature|top_p|top_k|unknown name/i.test(msg);
 }
 
 function isTemporaryError(error) {
@@ -75,13 +75,15 @@ async function discoverGeminiModels(apiKey) {
       if (!methods.includes("generateContent")) continue;
       const name = String(m.name || "").replace(/^models\//, "").trim();
       if (!name || !name.startsWith("gemini-")) continue;
-      if (/(embedding|imagen|veo|tts|audio|live|robotics|computer-use|aqa|bison|gecko|learnlm|image-generation)/i.test(name)) {
+      if (/(embedding|imagen|veo|tts|audio|live|robotics|computer-use|aqa|bison|gecko|learnlm|image-generation|gemini-2\.0)/i.test(name)) {
         continue;
       }
 
       let score = 0;
-      if (name.includes("flash-lite")) score += 40;
-      else if (name.includes("flash")) score += 50;
+      if (name.includes("hydrogen")) score += 75;
+      else if (name.includes("flash-lite")) score += 45;
+      else if (name.includes("flash")) score += 55;
+      else if (/(carbon|argon|neon)/i.test(name)) score += 15;
       else if (name.includes("pro")) score += 20;
 
       const verMatch = name.match(/gemini-(\d+)(?:\.(\d+))?/i);
@@ -273,16 +275,23 @@ export async function validateGeminiKey(apiKey) {
 }
 
 async function requestGemini(env, model, contents, apiKey, opts = {}) {
-  const timeoutMs = Number(opts.timeoutMs || 16000);
+  const timeoutMs = Number(opts.timeoutMs || 18000);
   const disableThinking = Boolean(opts.disableThinking);
+  const omitTemperature = Boolean(opts.omitTemperature);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
-  const isGemini3or4 = String(model).includes("3.") || String(model).includes("4.");
+  const modelStr = String(model || "");
+  const isGemini4 = /(?:^|\/)gemini-4(?:[-.]|$)/i.test(modelStr);
+  const isGemini3 = /(?:^|\/)gemini-3(?:[-.]|$)/i.test(modelStr);
+
+  // Aturan resmi Gemini 4 (Hydrogen): hapus parameter sampling (temperature/top_p/top_k),
+  // gunakan thinkingLevel: "LOW" agar chat cepat, dan sediakan maxOutputTokens besar karena
+  // token thinking & jawaban akhir berbagi batas output yang sama.
   const generationConfig = {
-    temperature: 0.7,
-    maxOutputTokens: Number(opts.maxOutputTokens || 1800),
-    ...(isGemini3or4 && !disableThinking ? { thinkingConfig: { thinkingLevel: "low" } } : {})
+    maxOutputTokens: Number(opts.maxOutputTokens || (isGemini4 ? 8192 : (isGemini3 ? 4096 : 2048))),
+    ...(!isGemini4 && !omitTemperature ? { temperature: 0.7 } : {}),
+    ...((isGemini4 || isGemini3) && !disableThinking ? { thinkingConfig: { thinkingLevel: "LOW" } } : {})
   };
 
   try {
@@ -321,11 +330,13 @@ async function requestGemini(env, model, contents, apiKey, opts = {}) {
         data?.error?.message || `Gemini API error ${response.status}`
       );
       error.status = response.status;
-      if (isThinkingConfigError(error) && !disableThinking) {
+      if (isUnsupportedParamError(error) && !opts._paramRetried) {
         clearTimeout(timeoutId);
         return await requestGemini(env, model, contents, apiKey, {
           ...opts,
           disableThinking: true,
+          omitTemperature: true,
+          _paramRetried: true,
           timeoutMs: Math.min(timeoutMs, 14000)
         });
       }
@@ -372,7 +383,7 @@ export async function askGemini(
   options = {}
 ) {
   const { prompt, history = [], memory = "", media = null, apiKey = null, role = "general", timezone = "Asia/Jakarta", systemPrompt = null } = options;
-  const primaryModel = String(env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
+  const primaryModel = String(env.GEMINI_MODEL || "gemini-4-hydrogen").trim();
   const fallbackModel = String(env.GEMINI_FALLBACK_MODEL || "gemini-3.8-flash").trim();
 
   const activeKey = apiKey || (await getActiveGeminiKey(env));
@@ -483,9 +494,10 @@ export async function askGemini(
   }
   pushModel(primaryModel);
   pushModel(fallbackModel);
+  pushModel("gemini-3.8-flash");
+  pushModel("gemini-3.5-flash-lite");
+  pushModel("gemini-3.6-flash");
   pushModel("gemini-2.5-flash");
-  pushModel("gemini-2.5-flash-lite");
-  pushModel("gemini-2.0-flash");
 
   const startedAt = Date.now();
   const MAX_TOTAL_BUDGET_MS = 32000;

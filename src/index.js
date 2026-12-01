@@ -8242,7 +8242,7 @@ async function handleCallbackQuery(env, query) {
     await sendText(env, chatId,
       "ℹ️ *Informasi Sistem & Bot*\n\n" +
       "• 🤖 **Nama Bot:** Multimediatama Ai Bot\n" +
-      `• ⚡ **Mesin AI:** Google Gemini (${env.GEMINI_MODEL || "gemini-3.8-flash"})\n` +
+      `• ⚡ **Mesin AI:** Google Gemini (${env.GEMINI_MODEL || "gemini-4-hydrogen"})\n` +
       `• 💼 **Karyawan AI Aktif:** ${current.badge}\n` +
       "• 🌐 **Infrastruktur:** Cloudflare Workers Edge Network + D1 Database\n" +
       "• 🟢 **Status Sistem:** Berjalan Normal (24/7 Online)\n" +
@@ -13701,7 +13701,7 @@ async function handleMessage(env, message) {
       `🔑 *Status API Key Gemini*\n\n` +
       `• Key aktif: \`${maskKey(currentKey)}\`\n` +
       `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret)"}\n` +
-      `• Model: ${env.GEMINI_MODEL || "gemini-3.8-flash"}\n` +
+      `• Model: ${env.GEMINI_MODEL || "gemini-4-hydrogen"}\n` +
       `• Portal: https://aistudio.google.com/\n\n` +
       `Gunakan /setkey untuk mengganti atau /resetkey untuk kembali ke default.`,
       {
@@ -17904,7 +17904,7 @@ async function adminApi(request, env, pathname, url) {
   if (pathname === "/admin/api/key" && request.method === "GET") {
     const currentKey = await getActiveGeminiKey(env);
     const isCustom = await hasCustomGeminiKey(env);
-    return json({ key: maskKey(currentKey), isCustom, model: env.GEMINI_MODEL || "gemini-3.8-flash" });
+    return json({ key: maskKey(currentKey), isCustom, model: env.GEMINI_MODEL || "gemini-4-hydrogen" });
   }
   if (pathname === "/admin/api/key" && request.method === "POST") {
     const body = await request.json();
