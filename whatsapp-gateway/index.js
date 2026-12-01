@@ -64,6 +64,9 @@ const msgRetryCounterCache = {
   },
   del(key) {
     retryCounterMap.delete(key);
+  },
+  flushAll() {
+    retryCounterMap.clear();
   }
 };
 
@@ -703,16 +706,33 @@ class WhatsAppSession {
               continue;
             }
           }
-          if (m.key?.id && !markMessageProcessed(m.key.id)) {
-            recordUpsert({ session: this.id, step: "skipped_duplicate", id: m.key?.id });
-            continue;
-          }
-          if (m.key?.id && m.message) saveMessageToCache(m.key.id, m.message);
           const jid = m.key?.remoteJid;
-          if (!jid || jid.endsWith("@g.us") || jid.endsWith("@broadcast")) {
-            recordUpsert({ session: this.id, step: "skipped_group_or_broadcast", jid });
+          if (!jid || jid.endsWith("@g.us") || jid.endsWith("@broadcast") || jid.endsWith("@newsletter")) {
+            recordUpsert({ session: this.id, step: "skipped_group_or_channel", jid });
             continue;
           }
+
+          // PENTING: Jangan tandai processedMessageIds jika pesan masih terenkripsi (stub2/CIPHERTEXT),
+          // karena Baileys akan mengirim ulang pesan yang sudah terdekripsi 1 detik kemudian dengan m.key.id yang SAMA!
+          if (!m.message) {
+            if (m.messageStubType === 2) {
+              this.stub2Count = (this.stub2Count || 0) + 1;
+              recordUpsert({ session: this.id, step: "ciphertext_stub_waiting_retry", id: m.key?.id, fromMe: Boolean(m.key?.fromMe), stub2Count: this.stub2Count });
+              const now = Date.now();
+              if (this.stub2Count >= 6 && (!this.lastAutoRepairAt || (now - this.lastAutoRepairAt) > 600000)) {
+                this.lastAutoRepairAt = now;
+                this.stub2Count = 0;
+                logger.warn({ session: this.id }, `[${this.name}] Terdeteksi 6x gagal dekripsi (stub2) berturut-turut, menjalankan auto-repair sesi Signal...`);
+                this.cleanSessionKeys();
+                setTimeout(() => this.restart(), 1500);
+              }
+            }
+            continue;
+          }
+
+          // Reset counter stub2 begitu ada pesan yang berhasil terdekripsi
+          this.stub2Count = 0;
+          if (m.key?.id && m.message) saveMessageToCache(m.key.id, m.message);
 
           // Buka pembungkus pesan (ephemeralMessage / viewOnce / documentWithCaption)
           let rawMsg = m.message;
@@ -847,6 +867,12 @@ class WhatsAppSession {
             "";
 
           if (!messageText.trim() && !orderData && !imagePayload) continue;
+
+          // Deduplikasi hanya dilakukan SETELAH pesan benar-benar terdekripsi dan punya isi
+          if (m.key?.id && !markMessageProcessed(m.key.id)) {
+            recordUpsert({ session: this.id, step: "skipped_duplicate", id: m.key?.id });
+            continue;
+          }
 
           // Resolusi nomor telepon asli vs LID
           let realPhone = "";
