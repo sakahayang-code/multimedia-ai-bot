@@ -154,6 +154,49 @@ export async function sendDocument(env, chatId, document, caption = "", extra = 
   }
 }
 
+export async function sendVideo(env, chatId, video, caption = "", extra = {}) {
+  const safeCaption = String(caption ?? "");
+  const videoCaption = safeCaption.length > 1000 ? `${safeCaption.slice(0, 995)}...` : safeCaption;
+  try {
+    if (typeof video === "string") {
+      return await telegram(env, "sendVideo", {
+        chat_id: chatId,
+        video,
+        caption: videoCaption,
+        supports_streaming: true,
+        ...extra
+      });
+    }
+
+    const form = new FormData();
+    form.append("chat_id", String(chatId));
+    form.append("supports_streaming", "true");
+    if (videoCaption) form.append("caption", videoCaption);
+    for (const [k, v] of Object.entries(extra)) {
+      if (typeof v === "object") form.append(k, JSON.stringify(v));
+      else form.append(k, String(v));
+    }
+    const mimeType = video.mimeType || video.type || "video/mp4";
+    const blob = video instanceof Blob ? video : (video.blob || new Blob([video.bytes || video], { type: mimeType }));
+    const filename = video.filename || "cctv_clip.mp4";
+    form.append("video", blob, filename);
+
+    const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendVideo`, {
+      method: "POST",
+      body: form,
+      signal: AbortSignal.timeout(35000)
+    });
+    const rawText = await response.text();
+    let data = {};
+    try { data = JSON.parse(rawText); } catch {}
+    if (!response.ok || !data.ok) throw new Error(data.description || `Gagal mengirim video (HTTP ${response.status})`);
+    return data.result;
+  } catch (e) {
+    console.error("sendVideo error:", e);
+    throw e;
+  }
+}
+
 export async function answerCallback(env, callbackQueryId, text = "", showAlert = false) {
   if (!callbackQueryId) return;
   try {

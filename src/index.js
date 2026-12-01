@@ -1,4 +1,4 @@
-import { telegram, sendText, sendPhoto, answerCallback, getTelegramFile, sendDocument } from "./lib/telegram.js";
+import { telegram, sendText, sendPhoto, sendVideo, answerCallback, getTelegramFile, sendDocument } from "./lib/telegram.js";
 import { WA_INDEX_BASE64, WA_PACKAGE_BASE64 } from "./wa-gateway-source.js";
 import {
   getActiveGitHubToken,
@@ -5609,6 +5609,8 @@ async function handleWhatsAppWebhook(env, payload, origin, ctx = null) {
     const newUrl = String(payload.url || "").trim();
     if (newUrl) {
       await setWaGatewayConfig(env, newUrl, undefined);
+      const patrolSyncTask = syncCctvPatrolToGateway(env).catch(() => {});
+      if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(patrolSyncTask);
       const currentPhone = await getWaConnectedPhone(env, "default");
       if (currentPhone) {
         await broadcastToAdmins(env,
@@ -5766,6 +5768,17 @@ async function handleWhatsAppWebhook(env, payload, origin, ctx = null) {
       { parse_mode: "Markdown" }
     );
     return json({ ok: true });
+  }
+
+  // Event deteksi gerak CCTV lokal dari jembatan Termux -> verifikasi Gemini Vision -> Alarm Telegram
+  if (payload.event === "cctv_motion") {
+    const motionPromise = processCctvMotionEvent(env, payload);
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(motionPromise);
+    } else {
+      await motionPromise;
+    }
+    return json({ ok: true, cctvMotion: true });
   }
 
   // Event khusus AI Radar dari Grup WA (@g.us) & Saluran (@newsletter) — HANYA PANTAU, TANPA BALAS!
@@ -7249,22 +7262,25 @@ async function sendAdminMenu(env, chatId) {
           ],
           [
             { text: "📡 Modem Wi-Fi", callback_data: "menu_admin_modem" },
-            { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" }
+            { text: "📹 Pantau CCTV", callback_data: "menu_admin_cctv" }
           ],
           [
-            { text: "💎 Kelola Harga Kuota", callback_data: "menu_manage_quota_prices" },
-            { text: "📦 Produk Digital & File", callback_data: "menu_digital_products" }
+            { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" },
+            { text: "💎 Kelola Harga Kuota", callback_data: "menu_manage_quota_prices" }
           ],
           [
-            { text: "🔑 Ganti API Key Gemini", callback_data: "edit_key" },
-            { text: "🔐 Sandi Dashboard", callback_data: "info_password" }
+            { text: "📦 Produk Digital & File", callback_data: "menu_digital_products" },
+            { text: "🔑 Ganti API Key Gemini", callback_data: "edit_key" }
           ],
           [
-            { text: "🤖 Pabrik Bot AI (Multi-Bot)", callback_data: "menu_bot_factory" },
-            { text: "📱 Rekening DANA (AI)", callback_data: "menu_admin_dana" }
+            { text: "🔐 Sandi Dashboard", callback_data: "info_password" },
+            { text: "🤖 Pabrik Bot AI (Multi-Bot)", callback_data: "menu_bot_factory" }
           ],
           [
-            { text: "💳 Pembayaran Multimediatama", callback_data: "menu_payment" },
+            { text: "📱 Rekening DANA (AI)", callback_data: "menu_admin_dana" },
+            { text: "💳 Pembayaran Multimediatama", callback_data: "menu_payment" }
+          ],
+          [
             { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
           ]
         ]
@@ -7586,6 +7602,237 @@ async function sendAdminWaRadarSettingsMenu(env, chatId) {
   });
 }
 
+const CCTV_BRAND_LABELS = {
+  auto: "Auto-Deteksi (Semua Merek)",
+  tapo: "TP-Link Tapo",
+  hikvision: "Hikvision / HiLook",
+  dahua: "Dahua / Imou",
+  ezviz: "EZVIZ",
+  reolink: "Reolink",
+  v380: "V380 / Bardi / Tuya ONVIF",
+  xiaomi: "Xiaomi / Yi / Wyze",
+  ipwebcam: "IP Webcam HP / ESP32-CAM",
+  generic: "Universal / NVR / DVR"
+};
+
+async function sendAdminCctvMenu(env, chatId) {
+  const cfg = await getCctvConfig(env);
+  const waCfg = await getWaGatewayConfig(env);
+  const urls = await getAdminDashboardUrls(env);
+  const info = waCfg.url ? await callGatewayCctv(env, "/cctv/info", null, 5500, "GET").catch(() => null) : null;
+
+  const isMuted = cfg.mutedUntil && Date.now() < cfg.mutedUntil;
+  const patrolBadge = !cfg.patrolEnabled
+    ? "⚪ Nonaktif"
+    : (isMuted ? "🔕 Dijeda Sementara" : `🟢 AKTIF (tiap ${cfg.patrolIntervalSec}d • ${cfg.sensitivity})`);
+  const wifiBadge = !waCfg.url
+    ? "🔴 Gateway Termux belum diatur"
+    : (!info?.ok
+      ? "🟡 Gateway belum merespons"
+      : (info.localNet?.onWifi
+        ? `🟢 Wi-Fi Lokal (${info.localNet.wifiIp})`
+        : "🟠 HP Termux sedang di luar Wi-Fi (data seluler)"));
+  const ffmpegBadge = info?.ok
+    ? (info.ffmpegAvailable ? "✅ Siap (RTSP & Klip Video)" : "⚠️ Belum terpasang (klik Install FFmpeg untuk RTSP/Video)")
+    : "—";
+
+  let text =
+    `📹 *Pusat Pantau CCTV & AI Security Guard*\n` +
+    `_Universal semua merek (Tapo, Hikvision, Dahua, Imou, EZVIZ, Reolink, V380/ONVIF, IP Webcam, DVR/NVR)_\n\n` +
+    `• 📶 *Jaringan Termux:* ${wifiBadge}\n` +
+    `• 🎞️ *Mesin FFmpeg:* ${ffmpegBadge}\n` +
+    `• 🚨 *Patroli Gerak AI:* ${patrolBadge}\n` +
+    `• 🧠 *Verifikasi AI Vision:* ${cfg.aiVerify ? "✅ Aktif (Gemini 4 Hydrogen)" : "⚪ Langsung Kirim"}\n` +
+    `• 📷 *Kamera Terdaftar:* *${cfg.cameras.length} Kamera*\n`;
+
+  const keyboard = [];
+
+  if (cfg.cameras.length === 0) {
+    text += `\n_Belum ada kamera CCTV terdaftar. Klik *🔍 Auto-Scan CCTV di Wi-Fi* untuk mendeteksi kamera secara otomatis atau *➕ Tambah Kamera Manual*._\n`;
+  } else {
+    text += `\n*Daftar Kamera Aktif:*\n`;
+    for (let i = 0; i < cfg.cameras.length; i++) {
+      const c = cfg.cameras[i];
+      const bLabel = CCTV_BRAND_LABELS[c.brand] || c.brand || "Auto";
+      text += `${i + 1}. *${escapeRadarMd(c.name)}* — \`${escapeRadarMd(c.host || "URL Kustom")}\` (${escapeRadarMd(bLabel)})\n`;
+      const shortName = String(c.name || `Cam ${i + 1}`).slice(0, 14);
+      keyboard.push([
+        { text: `📸 Foto ${shortName}`, callback_data: `cctv_snap_${c.id}` },
+        { text: `🧠 AI ${shortName}`, callback_data: `cctv_ai_${c.id}` }
+      ]);
+      keyboard.push([
+        { text: `🎬 Klip 8d ${shortName}`, callback_data: `cctv_clip_${c.id}` },
+        { text: `🎮 PTZ ${shortName}`, callback_data: `cctv_ptz_menu_${c.id}` }
+      ]);
+    }
+  }
+
+  keyboard.push([
+    { text: "🔍 Auto-Scan CCTV di Wi-Fi", callback_data: "cctv_scan" },
+    { text: "➕ Tambah Kamera", callback_data: "cctv_add_prompt" }
+  ]);
+  keyboard.push([
+    { text: cfg.patrolEnabled ? "🔴 Matikan Patroli AI" : "🟢 Aktifkan Patroli AI", callback_data: "cctv_patrol_toggle" },
+    { text: "⚙️ Pengaturan Patroli", callback_data: "cctv_settings" }
+  ]);
+  keyboard.push([
+    { text: "📜 Riwayat Deteksi", callback_data: "cctv_history" },
+    ...(cfg.cameras.length > 0 ? [{ text: "🗑️ Hapus Kamera", callback_data: "cctv_del_menu" }] : []),
+    ...(!info?.ffmpegAvailable ? [{ text: "🎞️ Install FFmpeg", callback_data: "cctv_install_ffmpeg" }] : [])
+  ]);
+  if (isMuted) {
+    keyboard.push([{ text: "🔔 Aktifkan Kembali Alarm Sekarang", callback_data: "cctv_unmute" }]);
+  }
+  keyboard.push([{ text: "🖥️ Buka Panel CCTV di Web Dashboard", url: `${urls.baseUrl}#cctvPanel` }]);
+  keyboard.push([
+    { text: "📡 Modem Wi-Fi", callback_data: "menu_admin_modem" },
+    { text: "👑 Panel Admin", callback_data: "menu_admin" }
+  ]);
+
+  await sendText(env, chatId, text, {
+    parse_mode: "Markdown",
+    reply_markup: { inline_keyboard: keyboard }
+  });
+}
+
+async function sendAdminCctvSettingsMenu(env, chatId) {
+  const cfg = await getCctvConfig(env);
+  const sensLabel = cfg.sensitivity === "high" ? "Tinggi (Peka)" : (cfg.sensitivity === "low" ? "Rendah (Gerak Besar)" : "Sedang (Seimbang)");
+  const notifLabel = cfg.notifyMode === "alarm" ? "🚨 Alarm Kuat (2x Ping + Pin)" : (cfg.notifyMode === "normal" ? "🔔 Bunyi Standar" : "🔔 Bunyi + Pin Kritis");
+  const isMuted = cfg.mutedUntil && Date.now() < cfg.mutedUntil;
+
+  const text =
+    `⚙️ *Pengaturan Patroli Gerak & Alarm AI CCTV*\n\n` +
+    `• 🚨 *Status Patroli:* ${cfg.patrolEnabled ? "🟢 AKTIF" : "⚪ Nonaktif"}\n` +
+    `• ⏱️ *Interval Cek:* Setiap *${cfg.patrolIntervalSec} detik*\n` +
+    `• 🎚️ *Sensitivitas Gerak:* *${sensLabel}*\n` +
+    `• ⏳ *Jeda Anti-Spam:* *${cfg.cooldownSec} detik* per kamera\n` +
+    `• 🧠 *Verifikasi Gemini Vision:* ${cfg.aiVerify ? "✅ Aktif (saring angin/bayangan/false alarm)" : "⚪ Nonaktif (langsung kirim setiap gerak)"}\n` +
+    `• 🔔 *Mode Notifikasi:* ${notifLabel}\n` +
+    `• 🔕 *Status Jeda:* ${isMuted ? `Dijeda hingga ${new Date(cfg.mutedUntil).toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta" })} WIB` : "Tidak dijeda"}\n\n` +
+    `Pilih pengaturan di bawah ini:`;
+
+  await sendText(env, chatId, text, {
+    parse_mode: "Markdown",
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: cfg.patrolEnabled ? "🔴 Matikan Patroli" : "🟢 Aktifkan Patroli", callback_data: "cctv_patrol_toggle" },
+          { text: `🧠 AI Verifikasi: ${cfg.aiVerify ? "ON" : "OFF"}`, callback_data: "cctv_aiverify_toggle" }
+        ],
+        [
+          { text: `Peka ${cfg.sensitivity === "high" ? "✅" : ""}`, callback_data: "cctv_sens_high" },
+          { text: `Sedang ${cfg.sensitivity === "medium" ? "✅" : ""}`, callback_data: "cctv_sens_medium" },
+          { text: `Rendah ${cfg.sensitivity === "low" ? "✅" : ""}`, callback_data: "cctv_sens_low" }
+        ],
+        [
+          { text: `30d ${cfg.patrolIntervalSec === 30 ? "✅" : ""}`, callback_data: "cctv_interval_30" },
+          { text: `45d ${cfg.patrolIntervalSec === 45 ? "✅" : ""}`, callback_data: "cctv_interval_45" },
+          { text: `60d ${cfg.patrolIntervalSec === 60 ? "✅" : ""}`, callback_data: "cctv_interval_60" },
+          { text: `120d ${cfg.patrolIntervalSec === 120 ? "✅" : ""}`, callback_data: "cctv_interval_120" }
+        ],
+        [
+          { text: "🔔 Standar", callback_data: "cctv_notif_normal" },
+          { text: "🔔+Pin", callback_data: "cctv_notif_loud" },
+          { text: "🚨 Alarm", callback_data: "cctv_notif_alarm" }
+        ],
+        [
+          isMuted
+            ? { text: "🔔 Hapus Jeda Sekarang", callback_data: "cctv_unmute" }
+            : { text: "🔕 Jeda Alarm 30 Menit", callback_data: "cctv_mute_30" },
+          { text: "🎞️ Install FFmpeg Termux", callback_data: "cctv_install_ffmpeg" }
+        ],
+        [
+          { text: "🔙 Kembali ke Menu CCTV", callback_data: "menu_admin_cctv" },
+          { text: "👑 Panel Admin", callback_data: "menu_admin" }
+        ]
+      ]
+    }
+  });
+}
+
+function getCctvPtzKeyboard(camId) {
+  return {
+    inline_keyboard: [
+      [{ text: "⬆️ Atas", callback_data: `cctv_ptz_up_${camId}` }],
+      [
+        { text: "⬅️ Kiri", callback_data: `cctv_ptz_left_${camId}` },
+        { text: "📸 Foto", callback_data: `cctv_snap_${camId}` },
+        { text: "Kanan ➡️", callback_data: `cctv_ptz_right_${camId}` }
+      ],
+      [{ text: "⬇️ Bawah", callback_data: `cctv_ptz_down_${camId}` }],
+      [
+        { text: "🔍+ Zoom In", callback_data: `cctv_ptz_zoom_in_${camId}` },
+        { text: "🏠 Home", callback_data: `cctv_ptz_home_${camId}` },
+        { text: "🔍- Zoom Out", callback_data: `cctv_ptz_zoom_out_${camId}` }
+      ],
+      [
+        { text: "🧠 Analisis AI", callback_data: `cctv_ai_${camId}` },
+        { text: "🎬 Klip 8d", callback_data: `cctv_clip_${camId}` }
+      ],
+      [{ text: "📹 Kembali ke Menu CCTV", callback_data: "menu_admin_cctv" }]
+    ]
+  };
+}
+
+async function sendCctvPtzMenu(env, chatId, camId) {
+  const cfg = await getCctvConfig(env);
+  const cam = cfg.cameras.find(c => c.id === camId);
+  if (!cam) {
+    await sendText(env, chatId, "⚠️ Kamera tidak ditemukan.");
+    return;
+  }
+  await sendText(env, chatId,
+    `🎮 *Kontrol PTZ Kamera: ${escapeRadarMd(cam.name)}*\n` +
+    `Alamat: \`${escapeRadarMd(cam.host || "URL Kustom")}\`\n\n` +
+    `Tekan tombol arah di bawah ini — setelah bergerak, bot akan otomatis memotret tampilan terbaru kamera!`,
+    { parse_mode: "Markdown", reply_markup: getCctvPtzKeyboard(cam.id) }
+  );
+}
+
+async function sendCctvHistoryMenu(env, chatId) {
+  const events = await getRecentCctvEvents(env, 10);
+  if (events.length === 0) {
+    await sendText(env, chatId,
+      `📜 *Riwayat Deteksi Keamanan CCTV*\n\n_Belum ada aktivitas/deteksi yang tercatat._`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: [[{ text: "📹 Kembali ke Menu CCTV", callback_data: "menu_admin_cctv" }]] }
+      }
+    );
+    return;
+  }
+  const lines = events.map((ev, i) => {
+    const icon = ev.severity === "critical" ? "🔴" : (ev.severity === "warning" ? "🟠" : "🔵");
+    const t = ev.created_at ? new Date(ev.created_at + "Z").toLocaleString("id-ID", { timeZone: "Asia/Jakarta", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "-";
+    return `${i + 1}. ${icon} *${escapeRadarMd(ev.camera_name || "CCTV")}* (${t})\n   ${escapeRadarMd(ev.summary || "-")} ${ev.objects_detected ? `_[${escapeRadarMd(ev.objects_detected)}]_` : ""}`;
+  });
+  await sendText(env, chatId,
+    `📜 *10 Riwayat Deteksi CCTV Terakhir*\n\n${lines.join("\n\n")}`,
+    {
+      parse_mode: "Markdown",
+      reply_markup: { inline_keyboard: [[{ text: "🔄 Segarkan", callback_data: "cctv_history" }, { text: "📹 Menu CCTV", callback_data: "menu_admin_cctv" }]] }
+    }
+  );
+}
+
+async function sendCctvDeleteMenu(env, chatId) {
+  const cfg = await getCctvConfig(env);
+  if (cfg.cameras.length === 0) {
+    await sendAdminCctvMenu(env, chatId);
+    return;
+  }
+  const rows = cfg.cameras.map(c => ([{
+    text: `🗑️ Hapus ${c.name} (${c.host || "URL"})`,
+    callback_data: `cctv_del_${c.id}`
+  }]));
+  rows.push([{ text: "🔙 Batal / Kembali", callback_data: "menu_admin_cctv" }]);
+  await sendText(env, chatId,
+    `🗑️ *Pilih Kamera CCTV yang Ingin Dihapus:*`,
+    { parse_mode: "Markdown", reply_markup: { inline_keyboard: rows } }
+  );
+}
+
 async function sendAdminBotFactoryMenu(env, chatId) {
   const bots = await getManagedBots(env);
   let text =
@@ -7737,7 +7984,8 @@ async function sendSettingsMenu(env, chatId, userId, admin = false) {
       { text: "🎯 AI Radar WA", callback_data: "menu_wa_radar" }
     ]);
     settingsButtons.push([
-      { text: "📡 Modem Wi-Fi", callback_data: "menu_admin_modem" }
+      { text: "📡 Modem Wi-Fi", callback_data: "menu_admin_modem" },
+      { text: "📹 Pantau CCTV", callback_data: "menu_admin_cctv" }
     ]);
   }
 
@@ -10709,6 +10957,472 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // --- SUBMENU & AKSI PANTAU CCTV UNIVERSAL + AI SECURITY GUARD ---
+  if (data === "menu_admin_cctv") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await sendAdminCctvMenu(env, chatId);
+    return;
+  }
+
+  if (data === "cctv_settings") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await sendAdminCctvSettingsMenu(env, chatId);
+    return;
+  }
+
+  if (data === "cctv_history") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await sendCctvHistoryMenu(env, chatId);
+    return;
+  }
+
+  if (data === "cctv_del_menu") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await sendCctvDeleteMenu(env, chatId);
+    return;
+  }
+
+  if (data.startsWith("cctv_del_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const camId = data.slice("cctv_del_".length);
+    const cfg = await getCctvConfig(env);
+    const target = cfg.cameras.find(c => c.id === camId);
+    cfg.cameras = cfg.cameras.filter(c => c.id !== camId);
+    await saveCctvConfig(env, cfg);
+    await syncCctvPatrolToGateway(env).catch(() => {});
+    await answerCallback(env, query.id, target ? `Kamera ${target.name} dihapus` : "Kamera dihapus");
+    await sendAdminCctvMenu(env, chatId);
+    return;
+  }
+
+  if (data === "cctv_scan") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id, "Memindai CCTV di Wi-Fi...");
+    await sendText(env, chatId, "🔍 *Memindai jaringan Wi-Fi lokal (ONVIF + RTSP/HTTP)...*\n_Tunggu sekitar 5-8 detik._", { parse_mode: "Markdown" });
+    const scanRes = await callGatewayCctv(env, "/cctv/scan", {}, 24000, "POST");
+    if (!scanRes?.ok) {
+      await sendText(env, chatId,
+        `⚠️ *Auto-Scan CCTV Belum Berhasil*\n\n${scanRes?.error || "Gateway Termux tidak dapat dijangkau."}`,
+        {
+          parse_mode: "Markdown",
+          reply_markup: { inline_keyboard: [[{ text: "🔄 Coba Scan Lagi", callback_data: "cctv_scan" }, { text: "📹 Menu CCTV", callback_data: "menu_admin_cctv" }]] }
+        }
+      );
+      return;
+    }
+
+    const devs = Array.isArray(scanRes.devices) ? scanRes.devices : [];
+    if (devs.length > 0 && env.DB) {
+      await env.DB.prepare("INSERT INTO settings(key, value) VALUES('cctv_last_scan', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .bind(JSON.stringify(devs.slice(0, 15))).run().catch(() => {});
+    }
+
+    if (devs.length === 0) {
+      await sendText(env, chatId,
+        `🔍 *Hasil Auto-Scan Wi-Fi (${scanRes.subnet || "LAN"})*\n\n` +
+        `Tidak ditemukan perangkat dengan port CCTV (RTSP/ONVIF) terbuka secara otomatis.\n\n` +
+        `💡 *Tips:*\n` +
+        `• Pastikan kamera aktif di Wi-Fi yang sama dengan HP Termux (\`${scanRes.wifiIp || "-"}\`).\n` +
+        `• Untuk Tapo/V380/EZVIZ, pastikan menu *Camera Account / ONVIF / RTSP* sudah diaktifkan di aplikasi kameranya.\n` +
+        `• Anda tetap bisa menambah kamera secara manual lewat tombol di bawah.`,
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "➕ Tambah Kamera Manual", callback_data: "cctv_add_prompt" }, { text: "🔄 Scan Ulang", callback_data: "cctv_scan" }],
+              [{ text: "📹 Menu CCTV", callback_data: "menu_admin_cctv" }]
+            ]
+          }
+        }
+      );
+      return;
+    }
+
+    const lines = devs.slice(0, 10).map((d, i) =>
+      `${i + 1}. \`${d.ip}\` — *${escapeRadarMd(d.hint || d.brand)}*${d.onvif ? " (ONVIF ✅)" : ""}\n   Port: \`${(d.ports || []).join(", ")}\``
+    );
+    const kb = devs.slice(0, 8).map((d, i) => ([{
+      text: `➕ Pasang ${d.ip} (${String(d.hint || d.brand).slice(0, 20)})`,
+      callback_data: `cctv_qadd_${i}`
+    }]));
+    if (!scanRes.ffmpegAvailable) {
+      kb.push([{ text: "🎞️ Install FFmpeg Termux (Wajib untuk RTSP)", callback_data: "cctv_install_ffmpeg" }]);
+    }
+    kb.push([{ text: "🔄 Scan Ulang", callback_data: "cctv_scan" }, { text: "📹 Menu CCTV", callback_data: "menu_admin_cctv" }]);
+
+    await sendText(env, chatId,
+      `✅ *Ditemukan ${devs.length} Perangkat CCTV di Wi-Fi (${scanRes.subnet})!*\n` +
+      `• FFmpeg Termux: ${scanRes.ffmpegAvailable ? "✅ Siap" : "⚠️ Belum terpasang"}\n\n` +
+      `${lines.join("\n")}\n\n` +
+      `Klik salah satu tombol di bawah untuk langsung mendaftarkannya:`,
+      { parse_mode: "Markdown", reply_markup: { inline_keyboard: kb } }
+    );
+    return;
+  }
+
+  if (data.startsWith("cctv_qadd_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const idx = parseInt(data.slice("cctv_qadd_".length), 10);
+    let devs = [];
+    try {
+      const row = await env.DB?.prepare("SELECT value FROM settings WHERE key='cctv_last_scan'").first();
+      if (row?.value) devs = JSON.parse(row.value);
+    } catch {}
+    const dev = devs[idx];
+    if (!dev) {
+      await answerCallback(env, query.id, "Data scan sudah kedaluwarsa, silakan scan ulang.", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const stateVal = `awaiting_cctv_quick_auth:${dev.ip}|${dev.brand || "auto"}|${dev.rtspPort || 554}|${dev.onvifPort || 80}`;
+    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .bind(`admin_state_${userId}`, stateVal).run();
+
+    await sendText(env, chatId,
+      `➕ *Pasang Kamera CCTV: \`${dev.ip}\`*\n` +
+      `• Deteksi Merek: *${escapeRadarMd(dev.hint || dev.brand)}*\n` +
+      `• Port Terdeteksi: \`${(dev.ports || []).join(", ")}\`\n\n` +
+      `Kirim data kamera dengan format:\n` +
+      `\`Nama Kamera | Username | Password\`\n\n` +
+      `*Contoh:*\n` +
+      `• \`Teras Depan | admin | rahasia123\`\n` +
+      `• \`Garasi\` _(jika kamera tanpa password)_\n\n` +
+      `Ketik \`/cancel\` untuk membatalkan.`,
+      { parse_mode: "Markdown" }
+    );
+    return;
+  }
+
+  if (data === "cctv_add_prompt") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_cctv_manual_add') ON CONFLICT(key) DO UPDATE SET value='awaiting_cctv_manual_add'")
+      .bind(`admin_state_${userId}`).run();
+    await sendText(env, chatId,
+      `➕ *Tambah Kamera CCTV Manual (Universal Semua Merek)*\n\n` +
+      `Kirim salah satu format di bawah ini:\n\n` +
+      `1️⃣ *Format IP Lokal:*\n` +
+      `\`Nama | IP | Username | Password | Merek\`\n` +
+      `_Contoh:_ \`Depan Rumah | 192.168.1.50 | admin | sandi123 | tapo\`\n` +
+      `_(Merek opsional: auto, tapo, hikvision, dahua, ezviz, reolink, v380, xiaomi, ipwebcam, generic)_\n\n` +
+      `2️⃣ *Format URL RTSP / HTTP Langsung:*\n` +
+      `\`Nama | rtsp://user:pass@192.168.1.50:554/stream1\`\n` +
+      `atau \`Nama | http://192.168.1.55:8080/shot.jpg\`\n\n` +
+      `Ketik \`/cancel\` untuk batal.`,
+      { parse_mode: "Markdown" }
+    );
+    return;
+  }
+
+  if (data.startsWith("cctv_snap_") || data.startsWith("cctv_ai_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const withAi = data.startsWith("cctv_ai_");
+    const camId = data.slice(withAi ? "cctv_ai_".length : "cctv_snap_".length);
+    const cfg = await getCctvConfig(env);
+    const cam = cfg.cameras.find(c => c.id === camId);
+    if (!cam) {
+      await answerCallback(env, query.id, "Kamera tidak ditemukan!", true);
+      return;
+    }
+    await answerCallback(env, query.id, withAi ? "Mengambil foto & menganalisis AI..." : "Mengambil foto CCTV...");
+    await telegram(env, "sendChatAction", { chat_id: chatId, action: "upload_photo" }).catch(() => {});
+
+    const snap = await callGatewayCctv(env, "/cctv/snapshot", { camera: cam }, 24000, "POST");
+    if (!snap?.ok || !snap.imageBase64) {
+      const kb = [[{ text: "🔄 Coba Lagi", callback_data: data }, { text: "📹 Menu CCTV", callback_data: "menu_admin_cctv" }]];
+      if (snap?.ffmpegMissing) {
+        kb.unshift([{ text: "🎞️ Install FFmpeg di Termux Sekarang", callback_data: "cctv_install_ffmpeg" }]);
+      }
+      await sendText(env, chatId,
+        `⚠️ *Gagal Mengambil Foto dari ${escapeRadarMd(cam.name)}*\n\n${snap?.error || "Gateway/kamera tidak merespons."}`,
+        { parse_mode: "Markdown", reply_markup: { inline_keyboard: kb } }
+      );
+      return;
+    }
+
+    const timeWib = new Date().toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    let caption = `📹 *${escapeRadarMd(cam.name)}* • 🕒 ${timeWib} WIB\n📡 Metode: \`${snap.method || "auto"}\` (${Math.round((snap.bytes || 0) / 1024)} KB)`;
+
+    if (withAi) {
+      const aiReport = await analyzeCctvFrameWithAi(env, snap.imageBase64, snap.mimeType || "image/jpeg", cam.name, "inspect", cfg);
+      if (aiReport?.summary) {
+        caption += `\n\n🧠 *Analisis Keamanan AI (Gemini 4 Hydrogen):*\n${aiReport.summary}`;
+      }
+      await recordCctvEvent(env, {
+        cameraId: cam.id,
+        cameraName: cam.name,
+        eventType: "manual_ai_inspect",
+        severity: aiReport?.severity || "info",
+        summary: aiReport?.summary || "Pemeriksaan snapshot manual",
+        objects: aiReport?.objects || "",
+        motionScore: 0,
+        notified: 1
+      });
+    }
+
+    const imgBytes = base64ToUint8Array(snap.imageBase64);
+    await sendPhoto(env, chatId, { bytes: imgBytes, filename: `${cam.id}.jpg` }, caption, {
+      parse_mode: "Markdown",
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: "🔄 Foto Lagi", callback_data: `cctv_snap_${cam.id}` },
+            { text: "🧠 Analisis AI", callback_data: `cctv_ai_${cam.id}` }
+          ],
+          [
+            { text: "🎬 Rekam Klip 8d", callback_data: `cctv_clip_${cam.id}` },
+            { text: "🎮 Kontrol PTZ", callback_data: `cctv_ptz_menu_${cam.id}` }
+          ],
+          [{ text: "📹 Menu CCTV", callback_data: "menu_admin_cctv" }]
+        ]
+      }
+    });
+    return;
+  }
+
+  if (data.startsWith("cctv_clip_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const camId = data.slice("cctv_clip_".length);
+    const cfg = await getCctvConfig(env);
+    const cam = cfg.cameras.find(c => c.id === camId);
+    if (!cam) {
+      await answerCallback(env, query.id, "Kamera tidak ditemukan!", true);
+      return;
+    }
+    await answerCallback(env, query.id, "Merekam klip 8 detik...");
+    await sendText(env, chatId, `🎬 *Merekam klip video 8 detik dari ${escapeRadarMd(cam.name)}...*\n_Mohon tunggu ~12-18 detik._`, { parse_mode: "Markdown" });
+    await telegram(env, "sendChatAction", { chat_id: chatId, action: "upload_video" }).catch(() => {});
+
+    const clip = await callGatewayCctv(env, "/cctv/clip", { camera: cam, durationSec: 8 }, 38000, "POST");
+    if (!clip?.ok || !clip.videoBase64) {
+      const kb = [[{ text: "📸 Ambil Foto Saja", callback_data: `cctv_snap_${cam.id}` }, { text: "📹 Menu CCTV", callback_data: "menu_admin_cctv" }]];
+      if (clip?.ffmpegMissing) {
+        kb.unshift([{ text: "🎞️ Install FFmpeg di Termux", callback_data: "cctv_install_ffmpeg" }]);
+      }
+      await sendText(env, chatId,
+        `⚠️ *Gagal Merekam Klip dari ${escapeRadarMd(cam.name)}*\n\n${clip?.error || "Kamera tidak merespons."}`,
+        { parse_mode: "Markdown", reply_markup: { inline_keyboard: kb } }
+      );
+      return;
+    }
+
+    const timeWib = new Date().toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const videoBytes = base64ToUint8Array(clip.videoBase64);
+    try {
+      await sendVideo(env, chatId, { bytes: videoBytes, filename: `${cam.id}_${Date.now()}.mp4` },
+        `🎬 *Klip CCTV: ${escapeRadarMd(cam.name)}* (${clip.durationSec || 8} detik)\n🕒 ${timeWib} WIB • ${(videoBytes.byteLength / (1024 * 1024)).toFixed(2)} MB`,
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "🎬 Rekam Lagi", callback_data: `cctv_clip_${cam.id}` }, { text: "📸 Foto + AI", callback_data: `cctv_ai_${cam.id}` }],
+              [{ text: "📹 Menu CCTV", callback_data: "menu_admin_cctv" }]
+            ]
+          }
+        }
+      );
+    } catch (vErr) {
+      await sendText(env, chatId, `⚠️ Klip berhasil direkam, tetapi gagal diunggah ke Telegram: ${vErr.message}`);
+    }
+    return;
+  }
+
+  if (data.startsWith("cctv_ptz_menu_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await sendCctvPtzMenu(env, chatId, data.slice("cctv_ptz_menu_".length));
+    return;
+  }
+
+  if (data.startsWith("cctv_ptz_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const rest = data.slice("cctv_ptz_".length);
+    const dirs = ["zoom_in", "zoom_out", "left", "right", "up", "down", "home", "stop"];
+    const dir = dirs.find(d => rest.startsWith(`${d}_`));
+    const camId = dir ? rest.slice(dir.length + 1) : "";
+    const cfg = await getCctvConfig(env);
+    const cam = cfg.cameras.find(c => c.id === camId);
+    if (!dir || !cam) {
+      await answerCallback(env, query.id, "Perintah PTZ atau kamera tidak valid.", true);
+      return;
+    }
+    await answerCallback(env, query.id, `Menggerakkan ${dir.toUpperCase()}...`);
+    const ptzRes = await callGatewayCctv(env, "/cctv/ptz", { camera: cam, direction: dir }, 14000, "POST");
+    if (!ptzRes?.ok) {
+      await sendText(env, chatId, `⚠️ ${ptzRes?.error || "Kamera tidak merespons PTZ."}`, { reply_markup: getCctvPtzKeyboard(cam.id) });
+      return;
+    }
+    // Setelah kamera bergerak, otomatis potret tampilan terbaru!
+    const snap = await callGatewayCctv(env, "/cctv/snapshot", { camera: cam }, 16000, "POST").catch(() => null);
+    if (snap?.ok && snap.imageBase64) {
+      const imgBytes = base64ToUint8Array(snap.imageBase64);
+      await sendPhoto(env, chatId, { bytes: imgBytes, filename: `${cam.id}_ptz.jpg` },
+        `🎮 *${escapeRadarMd(cam.name)}* — ${escapeRadarMd(ptzRes.message || `Digeser ${dir.toUpperCase()}`)}`,
+        { parse_mode: "Markdown", reply_markup: getCctvPtzKeyboard(cam.id) }
+      );
+    } else {
+      await sendText(env, chatId, `✅ ${ptzRes.message || "Perintah PTZ terkirim."}`, { reply_markup: getCctvPtzKeyboard(cam.id) });
+    }
+    return;
+  }
+
+  if (data === "cctv_patrol_toggle") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const cfg = await getCctvConfig(env);
+    if (!cfg.patrolEnabled && cfg.cameras.length === 0) {
+      await answerCallback(env, query.id, "Tambahkan minimal 1 kamera dulu!", true);
+      return;
+    }
+    cfg.patrolEnabled = !cfg.patrolEnabled;
+    if (cfg.patrolEnabled) cfg.mutedUntil = 0;
+    await saveCctvConfig(env, cfg);
+    const sync = await syncCctvPatrolToGateway(env);
+    await answerCallback(env, query.id, cfg.patrolEnabled
+      ? (sync?.ok ? "Patroli Gerak AI AKTIF!" : "Patroli disimpan (akan aktif saat Termux online)")
+      : "Patroli Gerak AI dimatikan");
+    await sendAdminCctvMenu(env, chatId);
+    return;
+  }
+
+  if (data === "cctv_aiverify_toggle") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const cfg = await getCctvConfig(env);
+    cfg.aiVerify = !cfg.aiVerify;
+    await saveCctvConfig(env, cfg);
+    await answerCallback(env, query.id, `Verifikasi AI Vision: ${cfg.aiVerify ? "ON" : "OFF"}`);
+    await sendAdminCctvSettingsMenu(env, chatId);
+    return;
+  }
+
+  if (data.startsWith("cctv_sens_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const sens = data.slice("cctv_sens_".length);
+    if (["low", "medium", "high"].includes(sens)) {
+      const cfg = await getCctvConfig(env);
+      cfg.sensitivity = sens;
+      await saveCctvConfig(env, cfg);
+      await syncCctvPatrolToGateway(env).catch(() => {});
+      await answerCallback(env, query.id, `Sensitivitas diubah ke ${sens.toUpperCase()}`);
+    }
+    await sendAdminCctvSettingsMenu(env, chatId);
+    return;
+  }
+
+  if (data.startsWith("cctv_interval_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const sec = parseInt(data.slice("cctv_interval_".length), 10);
+    if (sec >= 20 && sec <= 300) {
+      const cfg = await getCctvConfig(env);
+      cfg.patrolIntervalSec = sec;
+      await saveCctvConfig(env, cfg);
+      await syncCctvPatrolToGateway(env).catch(() => {});
+      await answerCallback(env, query.id, `Interval patroli: tiap ${sec} detik`);
+    }
+    await sendAdminCctvSettingsMenu(env, chatId);
+    return;
+  }
+
+  if (data.startsWith("cctv_notif_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const mode = data.slice("cctv_notif_".length);
+    if (["normal", "loud", "alarm"].includes(mode)) {
+      const cfg = await getCctvConfig(env);
+      cfg.notifyMode = mode;
+      await saveCctvConfig(env, cfg);
+      await answerCallback(env, query.id, `Mode notifikasi CCTV: ${mode.toUpperCase()}`);
+    }
+    await sendAdminCctvSettingsMenu(env, chatId);
+    return;
+  }
+
+  if (data === "cctv_mute_30" || data === "cctv_unmute") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const cfg = await getCctvConfig(env);
+    cfg.mutedUntil = data === "cctv_mute_30" ? (Date.now() + 30 * 60 * 1000) : 0;
+    await saveCctvConfig(env, cfg);
+    await syncCctvPatrolToGateway(env).catch(() => {});
+    await answerCallback(env, query.id, data === "cctv_mute_30" ? "Alarm CCTV dijeda 30 menit" : "Alarm CCTV aktif kembali!");
+    await sendAdminCctvSettingsMenu(env, chatId);
+    return;
+  }
+
+  if (data === "cctv_install_ffmpeg") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id, "Memeriksa / menginstal FFmpeg di Termux...");
+    const res = await callGatewayCctv(env, "/cctv/install-ffmpeg", {}, 12000, "POST");
+    await sendText(env, chatId,
+      res?.ok
+        ? `🎞️ *Status FFmpeg Termux*\n\n✅ ${res.message}`
+        : `⚠️ ${res?.error || "Gagal menghubungi Termux. Jalankan manual di Termux: `pkg install ffmpeg -y`"}`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: [[{ text: "📹 Kembali ke Menu CCTV", callback_data: "menu_admin_cctv" }]] }
+      }
+    );
+    return;
+  }
+
   // --- SUBMENU & AKSI PEMBAYARAN MULTIMEDIATAMA ---
   if (data === "menu_payment") {
     if (!admin) {
@@ -12078,6 +12792,134 @@ async function handleMessage(env, message) {
           }
         }
         await sendAdminModemSettingsMenu(env, chatId);
+        return;
+      }
+    }
+
+    if (adminState && adminState.startsWith("awaiting_cctv_quick_auth:")) {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (!text.startsWith("/cancel")) {
+        const metaRaw = adminState.slice("awaiting_cctv_quick_auth:".length);
+        const [ip, brand, port, onvifPort] = metaRaw.split("|");
+        const parts = text.split("|").map(s => s.trim());
+        const camName = (parts[0] || `CCTV ${ip}`).slice(0, 40);
+        const username = parts[1] || "";
+        const password = parts[2] || "";
+        const cfg = await getCctvConfig(env);
+        const existingIdx = cfg.cameras.findIndex(c => c.host === ip);
+        const camObj = {
+          id: existingIdx >= 0 ? cfg.cameras[existingIdx].id : `c_${Date.now().toString(36).slice(-5)}`,
+          name: camName,
+          brand: brand || "auto",
+          host: ip,
+          port: port || "554",
+          onvifPort: onvifPort || "",
+          username,
+          password,
+          rtspUrl: "",
+          snapshotUrl: "",
+          patrol: true
+        };
+        if (existingIdx >= 0) cfg.cameras[existingIdx] = camObj;
+        else cfg.cameras.push(camObj);
+        await saveCctvConfig(env, cfg);
+        await syncCctvPatrolToGateway(env).catch(() => {});
+        await sendText(env, chatId,
+          `✅ *Kamera CCTV Berhasil Dipasang!*\n\n` +
+          `• Nama: *${escapeRadarMd(camObj.name)}*\n` +
+          `• IP: \`${camObj.host}\` (${escapeRadarMd(CCTV_BRAND_LABELS[camObj.brand] || camObj.brand)})\n` +
+          `• Akun: \`${username || "(tanpa login)"}\`\n\n` +
+          `Langsung coba ambil foto di bawah ini:`,
+          {
+            parse_mode: "Markdown",
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "📸 Tes Foto Sekarang", callback_data: `cctv_snap_${camObj.id}` }, { text: "🧠 Tes Foto + AI", callback_data: `cctv_ai_${camObj.id}` }],
+                [{ text: "📹 Menu CCTV", callback_data: "menu_admin_cctv" }]
+              ]
+            }
+          }
+        );
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_cctv_manual_add") {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (!text.startsWith("/cancel")) {
+        const parts = text.split("|").map(s => s.trim());
+        if (parts.length < 2) {
+          await sendText(env, chatId, "❌ Format kurang lengkap. Gunakan `Nama | IP | Username | Password | Merek` atau `Nama | rtsp://...`.", { parse_mode: "Markdown" });
+          await sendAdminCctvMenu(env, chatId);
+          return;
+        }
+        const camName = (parts[0] || "CCTV Baru").slice(0, 40);
+        const target = parts[1];
+        let host = "";
+        let rtspUrl = "";
+        let snapshotUrl = "";
+        let port = "554";
+        let username = parts[2] || "";
+        let password = parts[3] || "";
+        let brand = (parts[4] || "auto").toLowerCase();
+
+        if (/^rtsps?:\/\//i.test(target)) {
+          rtspUrl = target;
+          try {
+            const u = new URL(target);
+            host = u.hostname;
+            port = u.port || "554";
+            if (!username && u.username) username = decodeURIComponent(u.username);
+            if (!password && u.password) password = decodeURIComponent(u.password);
+          } catch {}
+        } else if (/^https?:\/\//i.test(target)) {
+          snapshotUrl = target;
+          try {
+            const u = new URL(target);
+            host = u.hostname;
+            port = u.port || "80";
+            if (!username && u.username) username = decodeURIComponent(u.username);
+            if (!password && u.password) password = decodeURIComponent(u.password);
+          } catch {}
+        } else {
+          const hp = target.replace(/^https?:\/\//i, "").replace(/^rtsps?:\/\//i, "").split("/")[0].split(":");
+          host = hp[0];
+          if (hp[1]) port = hp[1];
+        }
+
+        if (!CCTV_BRAND_LABELS[brand]) brand = "auto";
+        const cfg = await getCctvConfig(env);
+        const camObj = {
+          id: `c_${Date.now().toString(36).slice(-5)}`,
+          name: camName,
+          brand,
+          host,
+          port,
+          onvifPort: "",
+          username,
+          password,
+          rtspUrl,
+          snapshotUrl,
+          patrol: true
+        };
+        cfg.cameras.push(camObj);
+        await saveCctvConfig(env, cfg);
+        await syncCctvPatrolToGateway(env).catch(() => {});
+        await sendText(env, chatId,
+          `✅ *Kamera CCTV Berhasil Ditambahkan!*\n\n` +
+          `• Nama: *${escapeRadarMd(camObj.name)}*\n` +
+          `• Target: \`${escapeRadarMd(camObj.host || camObj.rtspUrl || camObj.snapshotUrl)}\`\n` +
+          `• Merek: *${escapeRadarMd(CCTV_BRAND_LABELS[camObj.brand] || camObj.brand)}*`,
+          {
+            parse_mode: "Markdown",
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "📸 Tes Foto Sekarang", callback_data: `cctv_snap_${camObj.id}` }, { text: "🧠 Tes Foto + AI", callback_data: `cctv_ai_${camObj.id}` }],
+                [{ text: "📹 Menu CCTV", callback_data: "menu_admin_cctv" }]
+              ]
+            }
+          }
+        );
         return;
       }
     }
@@ -14004,6 +14846,75 @@ async function handleMessage(env, message) {
     return;
   }
 
+  // Perintah Pantau CCTV Universal & AI Security Guard (Admin)
+  if (text === "/cctv" || text.startsWith("/cctv ")) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
+      return;
+    }
+    const sub = text.split(/\s+/)[1]?.toLowerCase() || "";
+    if (!sub || sub === "menu") {
+      await sendAdminCctvMenu(env, chatId);
+      return;
+    }
+    if (sub === "setting" || sub === "settings" || sub === "pengaturan" || sub === "patroli") {
+      await sendAdminCctvSettingsMenu(env, chatId);
+      return;
+    }
+    if (sub === "riwayat" || sub === "history" || sub === "log") {
+      await sendCctvHistoryMenu(env, chatId);
+      return;
+    }
+    if (sub === "scan") {
+      await sendText(env, chatId, "🔍 *Memindai jaringan Wi-Fi lokal untuk mencari CCTV...*", { parse_mode: "Markdown" });
+      const scanRes = await callGatewayCctv(env, "/cctv/scan", {}, 24000, "POST");
+      if (!scanRes?.ok) {
+        await sendText(env, chatId, `⚠️ ${scanRes?.error || "Auto-scan CCTV gagal."}`);
+        return;
+      }
+      const devs = scanRes.devices || [];
+      if (devs.length > 0 && env.DB) {
+        await env.DB.prepare("INSERT INTO settings(key, value) VALUES('cctv_last_scan', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+          .bind(JSON.stringify(devs.slice(0, 15))).run().catch(() => {});
+      }
+      if (devs.length === 0) {
+        await sendText(env, chatId, `🔍 Tidak ditemukan kamera CCTV di subnet \`${scanRes.subnet}\`. Gunakan tombol Tambah Kamera Manual di /cctv.`, { parse_mode: "Markdown" });
+        return;
+      }
+      const lines = devs.slice(0, 10).map((d, i) => `${i + 1}. \`${d.ip}\` — *${escapeRadarMd(d.hint || d.brand)}* (Port: ${(d.ports || []).join(",")})`);
+      const kb = devs.slice(0, 8).map((d, i) => ([{ text: `➕ Pasang ${d.ip} (${String(d.hint || d.brand).slice(0, 20)})`, callback_data: `cctv_qadd_${i}` }]));
+      kb.push([{ text: "📹 Menu CCTV", callback_data: "menu_admin_cctv" }]);
+      await sendText(env, chatId, `✅ *Ditemukan ${devs.length} Perangkat CCTV di ${scanRes.subnet}:*\n\n${lines.join("\n")}`, { parse_mode: "Markdown", reply_markup: { inline_keyboard: kb } });
+      return;
+    }
+    if (sub === "foto" || sub === "snap" || sub === "ai") {
+      const cfg = await getCctvConfig(env);
+      if (cfg.cameras.length === 0) {
+        await sendText(env, chatId, "⚠️ Belum ada kamera terdaftar. Jalankan `/cctv scan` atau klik Tambah Kamera di `/cctv`.", { parse_mode: "Markdown" });
+        return;
+      }
+      const cam = cfg.cameras[0];
+      await telegram(env, "sendChatAction", { chat_id: chatId, action: "upload_photo" }).catch(() => {});
+      const snap = await callGatewayCctv(env, "/cctv/snapshot", { camera: cam }, 24000, "POST");
+      if (!snap?.ok || !snap.imageBase64) {
+        await sendText(env, chatId, `⚠️ Gagal ambil foto dari *${escapeRadarMd(cam.name)}*: ${snap?.error || "tidak merespons"}`, { parse_mode: "Markdown" });
+        return;
+      }
+      let caption = `📹 *${escapeRadarMd(cam.name)}*`;
+      if (sub === "ai") {
+        const aiReport = await analyzeCctvFrameWithAi(env, snap.imageBase64, snap.mimeType || "image/jpeg", cam.name, "inspect", cfg);
+        if (aiReport?.summary) caption += `\n\n🧠 *Analisis AI:*\n${aiReport.summary}`;
+      }
+      await sendPhoto(env, chatId, { bytes: base64ToUint8Array(snap.imageBase64), filename: `${cam.id}.jpg` }, caption, {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: [[{ text: "🧠 Analisis AI", callback_data: `cctv_ai_${cam.id}` }, { text: "📹 Menu CCTV", callback_data: "menu_admin_cctv" }]] }
+      });
+      return;
+    }
+    await sendAdminCctvMenu(env, chatId);
+    return;
+  }
+
   // Perintah Monitor & Kontrol Modem Wi-Fi (Admin)
   if (text === "/modem" || text.startsWith("/modem ")) {
     if (!admin) {
@@ -14809,6 +15720,7 @@ html{scroll-behavior:smooth}
 
   <nav class="quick-nav" aria-label="Menu Cepat Admin">
     <a href="#radarPanel" class="nav-modem" style="background:#3b0764;border-color:#9333ea;color:#f3e8ff">🎯 AI Radar WA</a>
+    <a href="#cctvPanel" class="nav-modem" style="background:#064e3b;border-color:#10b981;color:#d1fae5">📹 Pantau CCTV AI</a>
     <a href="#modemPanel" class="nav-modem">📡 Modem Wi-Fi &amp; Pengaturan</a>
     <a href="#waPanel">📱 WhatsApp Gateway</a>
     <a href="#webPanel">🌐 Website</a>
@@ -15322,6 +16234,157 @@ html{scroll-behavior:smooth}
     </div>
   </div>
 
+  <div class="panel" id="cctvPanel">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px">
+      <h3 style="margin:0">📹 Pantau CCTV Universal &amp; AI Security Guard</h3>
+      <span id="cctvStatusBadge" class="badge badge-yellow">Memuat status...</span>
+    </div>
+    <p class="muted" style="margin-bottom:14px">
+      Pantau semua merek CCTV di jaringan Wi-Fi yang sama melalui jembatan HP Termux (Tapo, Hikvision, Dahua, Imou, EZVIZ, Reolink, V380/ONVIF, IP Webcam, DVR/NVR). Mendukung <strong>Auto-Scan Wi-Fi</strong>, <strong>Foto Instan</strong>, <strong>Klip Video 8d</strong>, <strong>Kontrol PTZ</strong>, dan <strong>Patroli Gerak + Alarm AI Gemini 4 Hydrogen</strong>.
+    </p>
+
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+      <button onclick="scanCctvWifi()" style="flex:1;min-width:170px;background:#0284c7">🔍 Auto-Scan CCTV di Wi-Fi</button>
+      <button onclick="installCctvFfmpeg()" style="flex:1;min-width:160px;background:#7c3aed">🎞️ Cek / Install FFmpeg</button>
+      <button onclick="loadCctvData()" style="flex:1;min-width:130px;background:#334155">🔄 Refresh Data</button>
+    </div>
+
+    <p id="cctvMsg" class="muted" style="margin:4px 0 10px;font-size:13px"></p>
+
+    <div id="cctvScanBox" style="display:none;background:#0f172a;border:1px solid #1e3a8a;border-radius:10px;padding:12px;margin-bottom:14px">
+      <div style="font-size:12.5px;font-weight:700;color:#60a5fa;margin-bottom:8px" id="cctvScanTitle">Hasil Auto-Scan Wi-Fi:</div>
+      <div id="cctvScanList" style="display:flex;flex-direction:column;gap:6px"></div>
+    </div>
+
+    <div style="background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:14px;margin-bottom:14px">
+      <div style="font-size:13px;font-weight:700;color:#34d399;margin-bottom:10px">➕ Tambah / Ubah Kamera CCTV</div>
+      <input type="hidden" id="cctvCamId" />
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;margin-bottom:8px">
+        <div>
+          <label class="muted" style="font-size:11.5px;display:block;margin-bottom:3px">Nama Kamera</label>
+          <input id="cctvCamName" placeholder="mis. Teras Depan / Toko" />
+        </div>
+        <div>
+          <label class="muted" style="font-size:11.5px;display:block;margin-bottom:3px">Merek / Profil</label>
+          <select id="cctvCamBrand" style="width:100%;padding:10px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#e2e8f0">
+            <option value="auto">Auto-Deteksi (Semua Merek)</option>
+            <option value="tapo">TP-Link Tapo</option>
+            <option value="hikvision">Hikvision / HiLook</option>
+            <option value="dahua">Dahua / Imou</option>
+            <option value="ezviz">EZVIZ</option>
+            <option value="reolink">Reolink</option>
+            <option value="v380">V380 / Bardi / Tuya ONVIF</option>
+            <option value="xiaomi">Xiaomi / Yi / Wyze</option>
+            <option value="ipwebcam">IP Webcam HP / ESP32-CAM</option>
+            <option value="generic">Universal / NVR / DVR</option>
+          </select>
+        </div>
+        <div>
+          <label class="muted" style="font-size:11.5px;display:block;margin-bottom:3px">IP Lokal CCTV</label>
+          <input id="cctvCamHost" placeholder="192.168.1.50" />
+        </div>
+        <div>
+          <label class="muted" style="font-size:11.5px;display:block;margin-bottom:3px">Port RTSP / HTTP</label>
+          <input id="cctvCamPort" placeholder="554 (atau 8080)" />
+        </div>
+        <div>
+          <label class="muted" style="font-size:11.5px;display:block;margin-bottom:3px">Username Kamera</label>
+          <input id="cctvCamUser" placeholder="admin (kosong jika tanpa login)" />
+        </div>
+        <div>
+          <label class="muted" style="font-size:11.5px;display:block;margin-bottom:3px">Password Kamera</label>
+          <input id="cctvCamPass" type="password" placeholder="Sandi akun kamera" />
+        </div>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin-bottom:10px">
+        <div>
+          <label class="muted" style="font-size:11.5px;display:block;margin-bottom:3px">URL RTSP Kustom (Opsional)</label>
+          <input id="cctvCamRtsp" placeholder="rtsp://192.168.1.50:554/stream1" />
+        </div>
+        <div>
+          <label class="muted" style="font-size:11.5px;display:block;margin-bottom:3px">URL HTTP Snapshot Kustom (Opsional)</label>
+          <input id="cctvCamSnap" placeholder="http://192.168.1.55:8080/shot.jpg" />
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <label style="font-size:12.5px;display:flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="checkbox" id="cctvCamPatrol" checked style="width:auto;margin:0" /> Ikutkan di Patroli Gerak AI
+        </label>
+        <button onclick="saveCctvCamera()" style="width:auto;padding:8px 16px;background:#059669">💾 Simpan Kamera</button>
+        <button onclick="resetCctvForm()" style="width:auto;padding:8px 14px;background:#475569">Batal / Reset Form</button>
+      </div>
+    </div>
+
+    <div id="cctvCameraList" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:10px;margin-bottom:14px"></div>
+
+    <div id="cctvViewerBox" style="display:none;background:#020617;border:1px solid #1e293b;border-radius:12px;padding:14px;margin-bottom:14px">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        <strong id="cctvViewerTitle" style="color:#38bdf8">Tampilan Live CCTV</strong>
+        <button onclick="document.getElementById('cctvViewerBox').style.display='none'" style="width:auto;padding:4px 10px;font-size:12px;background:#334155;margin:0">Tutup</button>
+      </div>
+      <img id="cctvViewerImg" style="display:none;max-width:100%;border-radius:10px;border:1px solid #334155;margin-bottom:10px" />
+      <video id="cctvViewerVideo" controls playsinline style="display:none;max-width:100%;border-radius:10px;border:1px solid #334155;margin-bottom:10px"></video>
+      <div id="cctvViewerAi" style="display:none;background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px;font-size:13px;line-height:1.6;white-space:pre-wrap;margin-bottom:10px"></div>
+      <div id="cctvViewerPtz" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center"></div>
+    </div>
+
+    <div style="background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:14px;margin-bottom:14px">
+      <div style="font-size:13px;font-weight:700;color:#fbbf24;margin-bottom:10px">🚨 Pengaturan Patroli Gerak &amp; Alarm AI Otomatis</div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:10px">
+        <div>
+          <label class="muted" style="font-size:11.5px;display:block;margin-bottom:3px">Status Patroli</label>
+          <select id="cctvPatrolEnabled" style="width:100%;padding:9px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#e2e8f0">
+            <option value="0">⚪ Nonaktif</option>
+            <option value="1">🟢 AKTIF (Pantau Otomatis)</option>
+          </select>
+        </div>
+        <div>
+          <label class="muted" style="font-size:11.5px;display:block;margin-bottom:3px">Sensitivitas Gerak</label>
+          <select id="cctvSensitivity" style="width:100%;padding:9px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#e2e8f0">
+            <option value="high">Tinggi (Peka)</option>
+            <option value="medium" selected>Sedang (Seimbang)</option>
+            <option value="low">Rendah (Gerak Besar)</option>
+          </select>
+        </div>
+        <div>
+          <label class="muted" style="font-size:11.5px;display:block;margin-bottom:3px">Interval Cek (detik)</label>
+          <input id="cctvInterval" type="number" min="20" max="300" value="45" />
+        </div>
+        <div>
+          <label class="muted" style="font-size:11.5px;display:block;margin-bottom:3px">Cooldown Alarm (detik)</label>
+          <input id="cctvCooldown" type="number" min="30" max="1800" value="120" />
+        </div>
+        <div>
+          <label class="muted" style="font-size:11.5px;display:block;margin-bottom:3px">Verifikasi Gemini Vision</label>
+          <select id="cctvAiVerify" style="width:100%;padding:9px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#e2e8f0">
+            <option value="1">✅ Aktif (Saring False Alarm)</option>
+            <option value="0">⚪ Nonaktif (Semua Gerak)</option>
+          </select>
+        </div>
+        <div>
+          <label class="muted" style="font-size:11.5px;display:block;margin-bottom:3px">Mode Notifikasi Telegram</label>
+          <select id="cctvNotifyMode" style="width:100%;padding:9px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#e2e8f0">
+            <option value="loud">🔔 Bunyi + Pin Kritis</option>
+            <option value="alarm">🚨 Alarm Kuat (2x Ping + Pin)</option>
+            <option value="normal">🔔 Bunyi Standar</option>
+          </select>
+        </div>
+      </div>
+      <button onclick="saveCctvSettings()" style="width:auto;padding:9px 18px;background:#d97706">💾 Simpan &amp; Sinkronkan Patroli ke Termux</button>
+    </div>
+
+    <div class="tablewrap">
+      <table>
+        <thead>
+          <tr><th>Waktu</th><th>Kamera</th><th>Level</th><th>Ringkasan AI / Objek</th></tr>
+        </thead>
+        <tbody id="cctvEventsList">
+          <tr><td colspan="4" class="muted">Belum ada riwayat deteksi CCTV.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
   <div class="panel">
     <h3>Broadcast Telegram</h3>
     <textarea id="broadcast" rows="3" placeholder="Tulis pengumuman untuk seluruh pengguna..."></textarea>
@@ -15457,6 +16520,7 @@ function showDashboard(stats) {
   loadWaConfig();
   loadRadarData();
   loadModemConfig();
+  loadCctvData();
   loadBots();
   if (window.location.hash && window.location.hash.length > 1) {
     setTimeout(function() {
@@ -16814,6 +17878,302 @@ async function resetModemConfig() {
 
 window._radarAlertsMap = {};
 
+var cctvCachedCameras = [];
+
+function escCctvHtml(s) {
+  return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function resetCctvForm() {
+  document.getElementById("cctvCamId").value = "";
+  document.getElementById("cctvCamName").value = "";
+  document.getElementById("cctvCamBrand").value = "auto";
+  document.getElementById("cctvCamHost").value = "";
+  document.getElementById("cctvCamPort").value = "";
+  document.getElementById("cctvCamUser").value = "";
+  document.getElementById("cctvCamPass").value = "";
+  document.getElementById("cctvCamRtsp").value = "";
+  document.getElementById("cctvCamSnap").value = "";
+  document.getElementById("cctvCamPatrol").checked = true;
+}
+
+function editCctvCamera(camId) {
+  var c = cctvCachedCameras.find(function(x) { return x.id === camId; });
+  if (!c) return;
+  document.getElementById("cctvCamId").value = c.id || "";
+  document.getElementById("cctvCamName").value = c.name || "";
+  document.getElementById("cctvCamBrand").value = c.brand || "auto";
+  document.getElementById("cctvCamHost").value = c.host || "";
+  document.getElementById("cctvCamPort").value = c.port || "";
+  document.getElementById("cctvCamUser").value = c.username || "";
+  document.getElementById("cctvCamPass").value = "";
+  document.getElementById("cctvCamRtsp").value = c.rtspUrl || "";
+  document.getElementById("cctvCamSnap").value = c.snapshotUrl || "";
+  document.getElementById("cctvCamPatrol").checked = c.patrol !== false;
+  document.getElementById("cctvMsg").innerText = "Mengedit kamera: " + c.name + " (kosongkan password jika tidak ingin diubah).";
+}
+
+function fillScannedCctv(ip, brand, port, hint) {
+  resetCctvForm();
+  document.getElementById("cctvCamName").value = hint || ("CCTV " + ip);
+  document.getElementById("cctvCamBrand").value = brand || "auto";
+  document.getElementById("cctvCamHost").value = ip || "";
+  document.getElementById("cctvCamPort").value = String(port || 554);
+  document.getElementById("cctvMsg").innerText = "IP " + ip + " diisi ke form. Masukkan username/password kamera (jika ada) lalu klik Simpan Kamera.";
+  document.getElementById("cctvCamName").focus();
+}
+
+async function loadCctvData() {
+  var badge = document.getElementById("cctvStatusBadge");
+  try {
+    var res = await api("/admin/api/cctv");
+    if (!res || !res.ok) return;
+    var cfg = res.config || {};
+    var info = res.gatewayInfo || null;
+    cctvCachedCameras = cfg.cameras || [];
+
+    if (badge) {
+      if (!info || !info.ok) {
+        badge.className = "badge badge-yellow";
+        badge.innerText = "Gateway Termux Offline / Belum Siap";
+      } else if (!info.localNet || !info.localNet.onWifi) {
+        badge.className = "badge badge-yellow";
+        badge.innerText = "Termux di Luar Wi-Fi (Seluler)";
+      } else {
+        badge.className = "badge badge-green";
+        badge.innerText = "Wi-Fi " + info.localNet.wifiIp + " • FFmpeg: " + (info.ffmpegAvailable ? "Siap" : "Belum") + " • Patroli: " + (cfg.patrolEnabled ? "ON" : "OFF");
+      }
+    }
+
+    document.getElementById("cctvPatrolEnabled").value = cfg.patrolEnabled ? "1" : "0";
+    document.getElementById("cctvSensitivity").value = cfg.sensitivity || "medium";
+    document.getElementById("cctvInterval").value = cfg.patrolIntervalSec || 45;
+    document.getElementById("cctvCooldown").value = cfg.cooldownSec || 120;
+    document.getElementById("cctvAiVerify").value = cfg.aiVerify === false ? "0" : "1";
+    document.getElementById("cctvNotifyMode").value = cfg.notifyMode || "loud";
+
+    var listEl = document.getElementById("cctvCameraList");
+    if (cctvCachedCameras.length === 0) {
+      listEl.innerHTML = "<div class='muted' style='font-size:13px;padding:10px;background:#0f172a;border-radius:10px;border:1px dashed #334155'>Belum ada kamera terdaftar. Klik <strong>🔍 Auto-Scan CCTV di Wi-Fi</strong> atau tambah manual di atas.</div>";
+    } else {
+      listEl.innerHTML = cctvCachedCameras.map(function(c) {
+        return "<div style='background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:12px'>" +
+          "<div style='display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px'>" +
+            "<strong style='color:#f8fafc'>📹 " + escCctvHtml(c.name) + "</strong>" +
+            "<span class='badge " + (c.patrol !== false ? "badge-green" : "badge-yellow") + "' style='font-size:11px'>" + (c.patrol !== false ? "Patroli ON" : "Manual") + "</span>" +
+          "</div>" +
+          "<div class='muted' style='font-size:12px;margin-bottom:10px'>IP: <code>" + escCctvHtml(c.host || "URL Kustom") + "</code> • Merek: " + escCctvHtml(c.brand || "auto") + " • Akun: " + escCctvHtml(c.username || "-") + (c.hasPassword ? " 🔒" : "") + "</div>" +
+          "<div style='display:flex;gap:6px;flex-wrap:wrap'>" +
+            "<button onclick=\"viewCctvSnapshot('" + escCctvHtml(c.id) + "', false)\" style='width:auto;margin:0;padding:6px 10px;font-size:12px;background:#0284c7'>📸 Foto</button>" +
+            "<button onclick=\"viewCctvSnapshot('" + escCctvHtml(c.id) + "', true)\" style='width:auto;margin:0;padding:6px 10px;font-size:12px;background:#7c3aed'>🧠 AI Cek</button>" +
+            "<button onclick=\"recordCctvClip('" + escCctvHtml(c.id) + "')\" style='width:auto;margin:0;padding:6px 10px;font-size:12px;background:#059669'>🎬 Klip 8d</button>" +
+            "<button onclick=\"editCctvCamera('" + escCctvHtml(c.id) + "')\" style='width:auto;margin:0;padding:6px 10px;font-size:12px;background:#334155'>✏️ Edit</button>" +
+            "<button onclick=\"deleteCctvCamera('" + escCctvHtml(c.id) + "')\" style='width:auto;margin:0;padding:6px 10px;font-size:12px;background:#b91c1c'>🗑️</button>" +
+          "</div>" +
+        "</div>";
+      }).join("");
+    }
+
+    var evBody = document.getElementById("cctvEventsList");
+    var evs = res.events || [];
+    if (evs.length === 0) {
+      evBody.innerHTML = "<tr><td colspan='4' class='muted'>Belum ada riwayat deteksi CCTV.</td></tr>";
+    } else {
+      evBody.innerHTML = evs.map(function(ev) {
+        var lvlClass = ev.severity === "critical" ? "badge-red" : (ev.severity === "warning" ? "badge-yellow" : "badge-green");
+        return "<tr>" +
+          "<td style='font-size:12px'>" + escCctvHtml(ev.created_at || "-") + "</td>" +
+          "<td><strong>" + escCctvHtml(ev.camera_name || "-") + "</strong></td>" +
+          "<td><span class='badge " + lvlClass + "'>" + escCctvHtml(ev.severity || "info") + "</span></td>" +
+          "<td style='font-size:12.5px'>" + escCctvHtml(ev.summary || "-") + (ev.objects_detected ? "<div class='muted' style='font-size:11.5px'>Objek: " + escCctvHtml(ev.objects_detected) + "</div>" : "") + "</td>" +
+        "</tr>";
+      }).join("");
+    }
+  } catch (e) {
+    console.warn("loadCctvData error:", e);
+  }
+}
+
+async function scanCctvWifi() {
+  var msg = document.getElementById("cctvMsg");
+  var box = document.getElementById("cctvScanBox");
+  var list = document.getElementById("cctvScanList");
+  msg.innerText = "🔍 Memindai jaringan Wi-Fi lokal (ONVIF + RTSP/HTTP)... tunggu ~6 detik.";
+  try {
+    var res = await api("/admin/api/cctv/scan", { method: "POST", body: JSON.stringify({}) });
+    if (!res || !res.ok) {
+      msg.innerText = "⚠️ " + (res && res.error ? res.error : "Auto-scan gagal.");
+      return;
+    }
+    var devs = res.devices || [];
+    box.style.display = "block";
+    document.getElementById("cctvScanTitle").innerText = "Hasil Auto-Scan Wi-Fi (" + (res.subnet || "LAN") + ") • Ditemukan " + devs.length + " kamera • FFmpeg: " + (res.ffmpegAvailable ? "Siap" : "Belum terpasang");
+    if (devs.length === 0) {
+      list.innerHTML = "<div class='muted' style='font-size:12.5px'>Tidak ditemukan perangkat dengan port CCTV (RTSP/ONVIF) terbuka. Pastikan RTSP/ONVIF aktif di kamera atau tambah manual.</div>";
+    } else {
+      list.innerHTML = devs.map(function(d) {
+        return "<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;background:#1e293b;padding:8px 10px;border-radius:8px'>" +
+          "<div style='font-size:12.5px'><strong>" + escCctvHtml(d.ip) + "</strong> — " + escCctvHtml(d.hint || d.brand) + " <span class='muted'>(Port: " + escCctvHtml((d.ports || []).join(", ")) + ")</span></div>" +
+          "<button onclick=\"fillScannedCctv('" + escCctvHtml(d.ip) + "','" + escCctvHtml(d.brand || "auto") + "'," + Number(d.rtspPort || 554) + ",'" + escCctvHtml(d.hint || "") + "')\" style='width:auto;margin:0;padding:5px 10px;font-size:12px;background:#059669'>➕ Gunakan IP Ini</button>" +
+        "</div>";
+      }).join("");
+    }
+    msg.innerText = "✅ Scan selesai! Ditemukan " + devs.length + " perangkat CCTV.";
+  } catch (e) {
+    msg.innerText = "⚠️ Gagal scan CCTV: " + e.message;
+  }
+}
+
+async function saveCctvCamera() {
+  var msg = document.getElementById("cctvMsg");
+  var payload = {
+    id: document.getElementById("cctvCamId").value.trim() || undefined,
+    name: document.getElementById("cctvCamName").value.trim(),
+    brand: document.getElementById("cctvCamBrand").value,
+    host: document.getElementById("cctvCamHost").value.trim(),
+    port: document.getElementById("cctvCamPort").value.trim(),
+    username: document.getElementById("cctvCamUser").value.trim(),
+    password: document.getElementById("cctvCamPass").value,
+    rtspUrl: document.getElementById("cctvCamRtsp").value.trim(),
+    snapshotUrl: document.getElementById("cctvCamSnap").value.trim(),
+    patrol: document.getElementById("cctvCamPatrol").checked
+  };
+  if (!payload.name || (!payload.host && !payload.rtspUrl && !payload.snapshotUrl)) {
+    msg.innerText = "⚠️ Nama kamera dan IP Lokal (atau URL RTSP/Snapshot) wajib diisi.";
+    return;
+  }
+  msg.innerText = "⏳ Menyimpan kamera CCTV...";
+  var res = await api("/admin/api/cctv/camera", { method: "POST", body: JSON.stringify(payload) });
+  if (res && res.ok) {
+    msg.innerText = "✅ Kamera CCTV berhasil disimpan dan disinkronkan!";
+    resetCctvForm();
+    await loadCctvData();
+  } else {
+    msg.innerText = "⚠️ " + (res && res.error ? res.error : "Gagal menyimpan kamera.");
+  }
+}
+
+async function deleteCctvCamera(camId) {
+  if (!confirm("Hapus kamera CCTV ini dari daftar?")) return;
+  var res = await api("/admin/api/cctv/camera?id=" + encodeURIComponent(camId), { method: "DELETE" });
+  if (res && res.ok) {
+    document.getElementById("cctvMsg").innerText = "🗑️ Kamera dihapus.";
+    await loadCctvData();
+  }
+}
+
+async function saveCctvSettings() {
+  var msg = document.getElementById("cctvMsg");
+  msg.innerText = "⏳ Menyimpan & menyinkronkan pengaturan patroli ke Termux...";
+  var res = await api("/admin/api/cctv/settings", {
+    method: "POST",
+    body: JSON.stringify({
+      patrolEnabled: document.getElementById("cctvPatrolEnabled").value === "1",
+      sensitivity: document.getElementById("cctvSensitivity").value,
+      patrolIntervalSec: Number(document.getElementById("cctvInterval").value || 45),
+      cooldownSec: Number(document.getElementById("cctvCooldown").value || 120),
+      aiVerify: document.getElementById("cctvAiVerify").value === "1",
+      notifyMode: document.getElementById("cctvNotifyMode").value
+    })
+  });
+  if (res && res.ok) {
+    msg.innerText = res.synced ? "✅ Pengaturan Patroli CCTV tersimpan & aktif di Termux!" : "✅ Pengaturan tersimpan di D1 (akan otomatis aktif saat Termux online).";
+    await loadCctvData();
+  } else {
+    msg.innerText = "⚠️ " + (res && res.error ? res.error : "Gagal menyimpan pengaturan.");
+  }
+}
+
+function renderViewerPtzBar(camId) {
+  var bar = document.getElementById("cctvViewerPtz");
+  var btns = [
+    ["⬅️ Kiri", "left"], ["⬆️ Atas", "up"], ["⬇️ Bawah", "down"], ["Kanan ➡️", "right"],
+    ["🔍+", "zoom_in"], ["🔍-", "zoom_out"], ["🏠 Home", "home"]
+  ];
+  bar.innerHTML = "<span class='muted' style='font-size:12px;margin-right:4px'>🎮 PTZ:</span>" +
+    btns.map(function(b) {
+      return "<button onclick=\"moveCctvPtz('" + escCctvHtml(camId) + "','" + b[1] + "')\" style='width:auto;margin:0;padding:5px 9px;font-size:12px;background:#1e293b;border:1px solid #334155'>" + b[0] + "</button>";
+    }).join("") +
+    "<button onclick=\"viewCctvSnapshot('" + escCctvHtml(camId) + "', false)\" style='width:auto;margin:0;padding:5px 10px;font-size:12px;background:#0284c7'>🔄 Foto Ulang</button>" +
+    "<button onclick=\"viewCctvSnapshot('" + escCctvHtml(camId) + "', true)\" style='width:auto;margin:0;padding:5px 10px;font-size:12px;background:#7c3aed'>🧠 Analisis AI</button>";
+}
+
+async function viewCctvSnapshot(camId, withAi) {
+  var msg = document.getElementById("cctvMsg");
+  msg.innerText = withAi ? "⏳ Mengambil foto CCTV & menganalisis dengan Gemini 4 Hydrogen..." : "⏳ Mengambil foto live CCTV...";
+  try {
+    var res = await api("/admin/api/cctv/snapshot", { method: "POST", body: JSON.stringify({ cameraId: camId, withAi: Boolean(withAi) }) });
+    if (!res || !res.ok || !res.imageBase64) {
+      msg.innerText = "⚠️ " + (res && res.error ? res.error : "Gagal mengambil foto CCTV.");
+      return;
+    }
+    var box = document.getElementById("cctvViewerBox");
+    var img = document.getElementById("cctvViewerImg");
+    var vid = document.getElementById("cctvViewerVideo");
+    var aiBox = document.getElementById("cctvViewerAi");
+    box.style.display = "block";
+    document.getElementById("cctvViewerTitle").innerText = "📸 " + (res.cameraName || "CCTV") + " (" + (res.method || "live") + ")";
+    vid.style.display = "none";
+    img.src = "data:" + (res.mimeType || "image/jpeg") + ";base64," + res.imageBase64;
+    img.style.display = "block";
+    if (res.aiAnalysis && res.aiAnalysis.summary) {
+      aiBox.style.display = "block";
+      aiBox.innerText = "🧠 Analisis Keamanan Gemini 4 Hydrogen:\\n" + res.aiAnalysis.summary + (res.aiAnalysis.objects ? "\\nObjek terdeteksi: " + res.aiAnalysis.objects : "");
+    } else {
+      aiBox.style.display = "none";
+    }
+    renderViewerPtzBar(camId);
+    msg.innerText = "✅ Foto CCTV berhasil dimuat.";
+    if (withAi) loadCctvData();
+  } catch (e) {
+    msg.innerText = "⚠️ Gagal memuat foto CCTV: " + e.message;
+  }
+}
+
+async function recordCctvClip(camId) {
+  var msg = document.getElementById("cctvMsg");
+  msg.innerText = "🎬 Merekam klip video 8 detik dari CCTV... tunggu ~14 detik.";
+  try {
+    var res = await api("/admin/api/cctv/clip", { method: "POST", body: JSON.stringify({ cameraId: camId, durationSec: 8 }) });
+    if (!res || !res.ok || !res.videoBase64) {
+      msg.innerText = "⚠️ " + (res && res.error ? res.error : "Gagal merekam klip video.");
+      return;
+    }
+    var box = document.getElementById("cctvViewerBox");
+    var img = document.getElementById("cctvViewerImg");
+    var vid = document.getElementById("cctvViewerVideo");
+    box.style.display = "block";
+    document.getElementById("cctvViewerTitle").innerText = "🎬 Klip Video " + (res.durationSec || 8) + "d — " + (res.cameraName || "CCTV");
+    img.style.display = "none";
+    vid.src = "data:video/mp4;base64," + res.videoBase64;
+    vid.style.display = "block";
+    document.getElementById("cctvViewerAi").style.display = "none";
+    renderViewerPtzBar(camId);
+    msg.innerText = "✅ Klip video siap diputar!";
+  } catch (e) {
+    msg.innerText = "⚠️ Gagal merekam klip: " + e.message;
+  }
+}
+
+async function moveCctvPtz(camId, direction) {
+  var msg = document.getElementById("cctvMsg");
+  msg.innerText = "🎮 Menggerakkan kamera (" + direction + ")...";
+  var res = await api("/admin/api/cctv/ptz", { method: "POST", body: JSON.stringify({ cameraId: camId, direction: direction }) });
+  if (res && res.ok) {
+    msg.innerText = "✅ " + (res.message || "Kamera digerakkan.") + " Memperbarui tampilan...";
+    await viewCctvSnapshot(camId, false);
+  } else {
+    msg.innerText = "⚠️ " + (res && res.error ? res.error : "Kamera tidak mendukung PTZ.");
+  }
+}
+
+async function installCctvFfmpeg() {
+  var msg = document.getElementById("cctvMsg");
+  msg.innerText = "⏳ Memeriksa / memasang FFmpeg di Termux HP Anda...";
+  var res = await api("/admin/api/cctv/install-ffmpeg", { method: "POST", body: JSON.stringify({}) });
+  msg.innerText = res && res.ok ? ("🎞️ " + res.message) : ("⚠️ " + (res && res.error ? res.error : "Gagal menghubungi Termux."));
+}
+
 async function loadRadarData() {
   const badge = document.getElementById("radarStatusBadge");
   const tbody = document.getElementById("radarAlertsBody");
@@ -17136,6 +18496,383 @@ async function saveModemLastSnapshot(env, snap) {
   } catch {}
 }
 
+// ==========================================
+// UNIVERSAL CCTV MONITOR & AI SECURITY GUARD (CLOUDFLARE WORKER BACKEND)
+// ==========================================
+let cctvTableReady = false;
+async function ensureCctvTable(env) {
+  if (cctvTableReady || !env.DB) return;
+  try {
+    await env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS cctv_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        camera_id TEXT,
+        camera_name TEXT,
+        event_type TEXT DEFAULT 'motion',
+        severity TEXT DEFAULT 'info',
+        summary TEXT,
+        objects_detected TEXT,
+        motion_score REAL DEFAULT 0,
+        notified INTEGER DEFAULT 0,
+        created_at TEXT DEFAULT (datetime('now'))
+      )
+    `).run();
+    await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_cctv_events_created ON cctv_events(created_at DESC)`).run();
+    cctvTableReady = true;
+  } catch (e) {
+    console.warn("ensureCctvTable warning:", e?.message || e);
+  }
+}
+
+function getDefaultCctvConfig() {
+  return {
+    cameras: [],
+    patrolEnabled: false,
+    patrolIntervalSec: 45,
+    sensitivity: "medium",
+    cooldownSec: 120,
+    aiVerify: true,
+    notifyMode: "loud",
+    notifyObjects: "orang, kendaraan, kurir/paket, pintu/gerbang terbuka, api/asap, aktivitas mencurigakan",
+    mutedUntil: 0
+  };
+}
+
+async function getCctvConfig(env) {
+  const def = getDefaultCctvConfig();
+  try {
+    if (!env.DB) return def;
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='cctv_config'").first();
+    if (!row?.value) return def;
+    const parsed = JSON.parse(row.value);
+    return {
+      ...def,
+      ...parsed,
+      cameras: Array.isArray(parsed.cameras) ? parsed.cameras : [],
+      patrolIntervalSec: Math.max(20, Math.min(300, Number(parsed.patrolIntervalSec || 45))),
+      cooldownSec: Math.max(30, Math.min(1800, Number(parsed.cooldownSec || 120))),
+      sensitivity: ["low", "medium", "high"].includes(parsed.sensitivity) ? parsed.sensitivity : "medium",
+      notifyMode: ["normal", "loud", "alarm"].includes(parsed.notifyMode) ? parsed.notifyMode : "loud",
+      aiVerify: parsed.aiVerify !== false
+    };
+  } catch {
+    return def;
+  }
+}
+
+async function saveCctvConfig(env, cfg) {
+  const clean = {
+    ...getDefaultCctvConfig(),
+    ...cfg,
+    cameras: Array.isArray(cfg?.cameras) ? cfg.cameras.slice(0, 16) : []
+  };
+  if (env.DB) {
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES('cctv_config', ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(JSON.stringify(clean)).run();
+  }
+  return clean;
+}
+
+function sanitizeCctvConfigForClient(cfg) {
+  return {
+    ...cfg,
+    cameras: (cfg.cameras || []).map(c => ({
+      id: c.id,
+      name: c.name,
+      brand: c.brand || "auto",
+      host: c.host || "",
+      port: c.port || "",
+      onvifPort: c.onvifPort || "",
+      username: c.username || "",
+      hasPassword: Boolean(c.password),
+      rtspUrl: c.rtspUrl ? String(c.rtspUrl).replace(/\/\/[^@]+@/, "//***@") : "",
+      snapshotUrl: c.snapshotUrl ? String(c.snapshotUrl).replace(/\/\/[^@]+@/, "//***@") : "",
+      patrol: c.patrol !== false
+    }))
+  };
+}
+
+async function callGatewayCctv(env, endpointPath, payload = {}, timeoutMs = 24000, method = "POST") {
+  const { url, secret } = await getWaGatewayConfig(env);
+  if (!url) {
+    return {
+      ok: false,
+      gatewayOffline: true,
+      error: "URL Termux Gateway belum diatur. Pastikan gateway di HP Termux sudah aktif & terhubung."
+    };
+  }
+  try {
+    const fetchOpts = {
+      method,
+      headers: {
+        "x-gateway-secret": secret,
+        ...(method !== "GET" ? { "Content-Type": "application/json" } : {})
+      },
+      ...(method !== "GET" ? { body: JSON.stringify(payload || {}) } : {}),
+      signal: AbortSignal.timeout(timeoutMs)
+    };
+    const resp = await fetch(`${url.replace(/\/+$/, "")}${endpointPath}`, fetchOpts);
+    if (resp.status === 404) {
+      return {
+        ok: false,
+        gatewayOutdated: true,
+        error: "Gateway di HP Termux belum memakai versi CCTV terbaru. Klik 'Update Kode Gateway' di menu /whatsapp terlebih dahulu."
+      };
+    }
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok && !data) {
+      return { ok: false, error: `Gateway CCTV HTTP ${resp.status}` };
+    }
+    return data || { ok: false, error: "Respon gateway kosong." };
+  } catch (e) {
+    return {
+      ok: false,
+      gatewayOffline: true,
+      error: e?.name === "TimeoutError" || e?.name === "AbortError"
+        ? "Timeout menghubungi Termux CCTV Gateway. Pastikan HP Termux aktif di Wi-Fi yang sama."
+        : `Gagal menghubungi Termux CCTV Gateway: ${e?.message || "offline"}`
+    };
+  }
+}
+
+async function syncCctvPatrolToGateway(env) {
+  const cfg = await getCctvConfig(env);
+  return await callGatewayCctv(env, "/cctv/patrol/sync", {
+    patrolEnabled: cfg.patrolEnabled,
+    patrolIntervalSec: cfg.patrolIntervalSec,
+    sensitivity: cfg.sensitivity,
+    cooldownSec: cfg.cooldownSec,
+    mutedUntil: cfg.mutedUntil || 0,
+    cameras: cfg.cameras || []
+  }, 10000, "POST");
+}
+
+async function recordCctvEvent(env, ev) {
+  try {
+    if (!env.DB) return;
+    await ensureCctvTable(env);
+    await env.DB.prepare(`
+      INSERT INTO cctv_events (camera_id, camera_name, event_type, severity, summary, objects_detected, motion_score, notified)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      String(ev.cameraId || ""),
+      String(ev.cameraName || "CCTV").slice(0, 80),
+      String(ev.eventType || "motion").slice(0, 40),
+      String(ev.severity || "info").slice(0, 20),
+      String(ev.summary || "").slice(0, 500),
+      String(ev.objects || "").slice(0, 200),
+      Number(ev.motionScore || 0),
+      ev.notified ? 1 : 0
+    ).run();
+    // Simpan maksimal 150 log terbaru agar DB tetap ramping
+    await env.DB.prepare(`
+      DELETE FROM cctv_events WHERE id NOT IN (SELECT id FROM cctv_events ORDER BY id DESC LIMIT 150)
+    `).run().catch(() => {});
+  } catch {}
+}
+
+async function getRecentCctvEvents(env, limit = 15) {
+  try {
+    if (!env.DB) return [];
+    await ensureCctvTable(env);
+    const { results } = await env.DB.prepare(
+      "SELECT * FROM cctv_events ORDER BY id DESC LIMIT ?"
+    ).bind(limit).all();
+    return results || [];
+  } catch {
+    return [];
+  }
+}
+
+async function resolveAdminTelegramChatIds(env) {
+  const adminIds = (env.ADMIN_TELEGRAM_IDS || "").split(",").map(x => x.trim()).filter(Boolean);
+  try {
+    const dbAdmins = await env.DB?.prepare("SELECT value FROM settings WHERE key='admin_telegram_ids'").first();
+    if (dbAdmins?.value) {
+      for (const id of String(dbAdmins.value).split(",").map(x => x.trim()).filter(Boolean)) {
+        if (!adminIds.includes(id)) adminIds.push(id);
+      }
+    }
+  } catch {}
+  try {
+    const extraAdmins = await env.DB?.prepare("SELECT value FROM settings WHERE key IN ('last_admin_chat_id', 'admin_chat_id')").all();
+    for (const row of (extraAdmins?.results || [])) {
+      const val = String(row.value || "").trim();
+      if (val && !adminIds.includes(val)) adminIds.push(val);
+    }
+  } catch {}
+  if (adminIds.length === 0) {
+    try {
+      const latestUser = await env.DB?.prepare("SELECT telegram_id FROM users WHERE telegram_id NOT LIKE '%:%' ORDER BY last_seen DESC LIMIT 1").first();
+      if (latestUser?.telegram_id) adminIds.push(String(latestUser.telegram_id).trim());
+    } catch {}
+  }
+  return adminIds;
+}
+
+async function analyzeCctvFrameWithAi(env, imageBase64, mimeType, cameraName, mode = "inspect", cfg = null) {
+  try {
+    const media = {
+      bytes: base64ToUint8Array(imageBase64),
+      mimeType: mimeType || "image/jpeg"
+    };
+    const watchTargets = cfg?.notifyObjects || "orang, kendaraan, kurir/paket, pintu/gerbang terbuka, api/asap, aktivitas mencurigakan";
+
+    if (mode === "motion") {
+      const prompt =
+        `Anda adalah AI Security Guard CCTV profesional. Kamera "${cameraName}" baru saja mendeteksi gerakan.\n` +
+        `Target pantauan prioritas: ${watchTargets}.\n\n` +
+        `Analisis gambar ini dengan teliti lalu kembalikan HANYA JSON valid (tanpa markdown code block):\n` +
+        `{\n` +
+        `  "is_alert": true/false (false jika hanya false alarm seperti daun tertiup angin, hujan, bayangan/cahaya berubah, atau kosong tanpa objek penting),\n` +
+        `  "severity": "critical" | "warning" | "info" | "ignore" (critical = orang tidak dikenal masuk/mencurigakan/api/asap/bahaya; warning = orang/tamu/kurir/kendaraan masuk area; info = hewan/aktivitas ringan; ignore = kosong/false alarm),\n` +
+        `  "objects": "daftar objek utama yang terlihat singkat, mis: 1 orang pria, 1 motor",\n` +
+        `  "summary": "ringkasan situasi 1-2 kalimat bahasa Indonesia yang jelas & faktual"\n` +
+        `}`;
+      const raw = await askGemini(env, {
+        prompt,
+        media,
+        systemPrompt: "Anda adalah sistem analisis keamanan CCTV berbasis komputer vision. Jawab hanya dalam format JSON valid tanpa teks tambahan.",
+        timezone: "Asia/Jakarta"
+      });
+      const jsonMatch = String(raw || "").match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]);
+        return {
+          is_alert: Boolean(parsed.is_alert) && parsed.severity !== "ignore",
+          severity: ["critical", "warning", "info", "ignore"].includes(parsed.severity) ? parsed.severity : "warning",
+          objects: String(parsed.objects || "").slice(0, 180),
+          summary: String(parsed.summary || "").slice(0, 450)
+        };
+      }
+    }
+
+    const inspectPrompt =
+      `Analisis tangkapan layar CCTV "${cameraName}" ini secara singkat, objektif, dan informatif dalam bahasa Indonesia (maksimal 5 baris):\n` +
+      `1. Jumlah & ciri orang / kendaraan / objek penting yang terlihat.\n` +
+      `2. Kondisi area & pencahayaan (aman / ada aktivitas / mencurigakan).\n` +
+      `3. Status keamanan singkat (🟢 Aman / 🟠 Perlu Perhatian / 🔴 Waspada).`;
+    const answer = await askGemini(env, {
+      prompt: inspectPrompt,
+      media,
+      systemPrompt: "Anda adalah asisten keamanan CCTV profesional berbahasa Indonesia. Laporkan hanya apa yang benar-benar terlihat di gambar.",
+      timezone: "Asia/Jakarta"
+    });
+    const isCritical = /🔴|waspada|mencurigakan|api|asap|pencuri/i.test(answer);
+    const isWarn = /🟠|orang|tamu|kurir|kendaraan|perhatian/i.test(answer);
+    return {
+      is_alert: true,
+      severity: isCritical ? "critical" : (isWarn ? "warning" : "info"),
+      objects: "",
+      summary: String(answer || "").trim().slice(0, 650)
+    };
+  } catch (err) {
+    console.warn("analyzeCctvFrameWithAi fallback:", err?.message || err);
+    return {
+      is_alert: true,
+      severity: "warning",
+      objects: "Gerakan terdeteksi",
+      summary: `Gerakan terdeteksi di kamera ${cameraName} (analisis AI sementara dilewati: ${err?.message || "sibuk"}).`
+    };
+  }
+}
+
+async function processCctvMotionEvent(env, payload) {
+  try {
+    if (!payload?.imageBase64) return null;
+    const cfg = await getCctvConfig(env);
+    if (!cfg.patrolEnabled) return null;
+    if (cfg.mutedUntil && Date.now() < cfg.mutedUntil) return null;
+
+    const camId = String(payload.cameraId || "cam");
+    const camName = String(payload.cameraName || payload.host || "Kamera CCTV");
+    const diffScore = Number(payload.diffScore || 0);
+
+    let verdict = {
+      is_alert: true,
+      severity: "warning",
+      objects: "Gerakan Terdeteksi",
+      summary: `Terdeteksi perubahan gambar (skor gerak ${diffScore}%) pada kamera ${camName}.`
+    };
+
+    if (cfg.aiVerify) {
+      verdict = await analyzeCctvFrameWithAi(env, payload.imageBase64, payload.mimeType || "image/jpeg", camName, "motion", cfg);
+    }
+
+    await recordCctvEvent(env, {
+      cameraId: camId,
+      cameraName: camName,
+      eventType: "motion_patrol",
+      severity: verdict.severity,
+      summary: verdict.summary,
+      objects: verdict.objects,
+      motionScore: diffScore,
+      notified: verdict.is_alert ? 1 : 0
+    });
+
+    if (!verdict.is_alert || verdict.severity === "ignore") {
+      return { ok: true, filtered: true };
+    }
+
+    const badge = verdict.severity === "critical"
+      ? "🚨 *ALARM KRITIS CCTV!*"
+      : (verdict.severity === "warning" ? "🟠 *DETEKSI GERAKAN CCTV*" : "🔵 *INFO AKTIVITAS CCTV*");
+    const timeWib = new Date().toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const caption =
+      `${badge}\n` +
+      `📹 *Kamera:* ${escapeRadarMd(camName)} • 🕒 ${timeWib} WIB\n` +
+      `📊 *Skor Gerak:* ${diffScore}%${verdict.objects ? ` • 👁️ *Objek:* ${escapeRadarMd(verdict.objects)}` : ""}\n\n` +
+      `🧠 *Analisis AI:*\n${escapeRadarMd(verdict.summary)}`;
+
+    const adminIds = await resolveAdminTelegramChatIds(env);
+    const imgBytes = base64ToUint8Array(payload.imageBase64);
+    const replyMarkup = {
+      inline_keyboard: [
+        [
+          { text: "📸 Cek Foto Lagi", callback_data: `cctv_snap_${camId}` },
+          { text: "🎬 Rekam Klip 8d", callback_data: `cctv_clip_${camId}` }
+        ],
+        [
+          { text: "🔕 Jeda Alarm 30m", callback_data: "cctv_mute_30" },
+          { text: "📹 Menu CCTV", callback_data: "menu_admin_cctv" }
+        ]
+      ]
+    };
+
+    for (const aId of adminIds) {
+      try {
+        const sent = await sendPhoto(env, aId, { bytes: imgBytes, filename: `${camId}_alert.jpg` }, caption, {
+          parse_mode: "Markdown",
+          disable_notification: false,
+          reply_markup: replyMarkup
+        });
+        if (verdict.severity === "critical" && (cfg.notifyMode === "loud" || cfg.notifyMode === "alarm") && sent?.message_id) {
+          await telegram(env, "pinChatMessage", { chat_id: aId, message_id: sent.message_id, disable_notification: false }).catch(() => {});
+        }
+      } catch (e) {
+        console.warn("Failed sending CCTV alert photo to admin:", aId, e?.message);
+      }
+    }
+
+    if (verdict.severity === "critical" && cfg.notifyMode === "alarm") {
+      try {
+        await new Promise(r => setTimeout(r, 1800));
+        await broadcastToAdmins(env,
+          `🚨 *ALARM KEAMANAN CCTV (${escapeRadarMd(camName)})!*\nSegera periksa foto CCTV di atas: ${escapeRadarMd(verdict.summary)}`,
+          { parse_mode: "Markdown", disable_notification: false }
+        );
+      } catch {}
+    }
+
+    return { ok: true, notified: true, severity: verdict.severity };
+  } catch (err) {
+    console.error("processCctvMotionEvent error:", err);
+    return null;
+  }
+}
+
 async function callGatewayModem(env, endpointPath, payload, timeoutMs = 24000) {
   const { url, secret } = await getWaGatewayConfig(env);
   if (!url) {
@@ -17456,6 +19193,126 @@ async function adminApi(request, env, pathname, url) {
   if (pathname === "/admin/api/radar/test-notify" && request.method === "POST") {
     const delivery = await sendRadarTestNotification(env);
     return json({ ok: true, sentCount: delivery?.sentCount || 0, targets: delivery?.targets?.length || 0 });
+  }
+
+  // --- API PANTAU CCTV UNIVERSAL & AI SECURITY GUARD ---
+  if (pathname === "/admin/api/cctv" && request.method === "GET") {
+    const cfg = await getCctvConfig(env);
+    const [events, gatewayInfo] = await Promise.all([
+      getRecentCctvEvents(env, 20),
+      callGatewayCctv(env, "/cctv/info", null, 5500, "GET").catch(() => null)
+    ]);
+    return json({ ok: true, config: sanitizeCctvConfigForClient(cfg), events, gatewayInfo });
+  }
+
+  if (pathname === "/admin/api/cctv/camera" && request.method === "POST") {
+    const body = await request.json();
+    const name = String(body.name || "").trim().slice(0, 50);
+    const host = String(body.host || "").trim().replace(/^https?:\/\//i, "").replace(/^rtsps?:\/\//i, "").split("/")[0].split(":")[0];
+    const rtspUrl = String(body.rtspUrl || "").trim();
+    const snapshotUrl = String(body.snapshotUrl || "").trim();
+    if (!name || (!host && !rtspUrl && !snapshotUrl)) {
+      return json({ ok: false, error: "Nama kamera dan IP Lokal atau URL RTSP/Snapshot wajib diisi." }, 400);
+    }
+    const cfg = await getCctvConfig(env);
+    const existingIdx = body.id ? cfg.cameras.findIndex(c => c.id === body.id) : -1;
+    const prev = existingIdx >= 0 ? cfg.cameras[existingIdx] : null;
+    const camObj = {
+      id: prev ? prev.id : `c_${Date.now().toString(36).slice(-5)}`,
+      name,
+      brand: CCTV_BRAND_LABELS[body.brand] ? body.brand : "auto",
+      host,
+      port: String(body.port || "").trim(),
+      onvifPort: String(body.onvifPort || prev?.onvifPort || "").trim(),
+      username: String(body.username || "").trim(),
+      password: (body.password !== undefined && String(body.password).length > 0) ? String(body.password) : (prev?.password || ""),
+      rtspUrl: rtspUrl && !rtspUrl.includes("//***@") ? rtspUrl : (prev?.rtspUrl || ""),
+      snapshotUrl: snapshotUrl && !snapshotUrl.includes("//***@") ? snapshotUrl : (prev?.snapshotUrl || ""),
+      patrol: body.patrol !== false
+    };
+    if (existingIdx >= 0) cfg.cameras[existingIdx] = camObj;
+    else cfg.cameras.push(camObj);
+    await saveCctvConfig(env, cfg);
+    const sync = await syncCctvPatrolToGateway(env).catch(() => null);
+    return json({ ok: true, camera: sanitizeCctvConfigForClient({ cameras: [camObj] }).cameras[0], synced: Boolean(sync?.ok) });
+  }
+
+  if (pathname === "/admin/api/cctv/camera" && request.method === "DELETE") {
+    const camId = url.searchParams.get("id") || "";
+    const cfg = await getCctvConfig(env);
+    cfg.cameras = cfg.cameras.filter(c => c.id !== camId);
+    await saveCctvConfig(env, cfg);
+    await syncCctvPatrolToGateway(env).catch(() => null);
+    return json({ ok: true });
+  }
+
+  if (pathname === "/admin/api/cctv/settings" && request.method === "POST") {
+    const body = await request.json();
+    const cur = await getCctvConfig(env);
+    const updated = await saveCctvConfig(env, {
+      ...cur,
+      patrolEnabled: Boolean(body.patrolEnabled),
+      sensitivity: ["low", "medium", "high"].includes(body.sensitivity) ? body.sensitivity : cur.sensitivity,
+      patrolIntervalSec: Math.max(20, Math.min(300, Number(body.patrolIntervalSec || cur.patrolIntervalSec))),
+      cooldownSec: Math.max(30, Math.min(1800, Number(body.cooldownSec || cur.cooldownSec))),
+      aiVerify: body.aiVerify !== false,
+      notifyMode: ["normal", "loud", "alarm"].includes(body.notifyMode) ? body.notifyMode : cur.notifyMode,
+      mutedUntil: body.patrolEnabled ? 0 : cur.mutedUntil
+    });
+    const sync = await syncCctvPatrolToGateway(env).catch(() => null);
+    return json({ ok: true, config: sanitizeCctvConfigForClient(updated), synced: Boolean(sync?.ok) });
+  }
+
+  if (pathname === "/admin/api/cctv/scan" && request.method === "POST") {
+    const scanRes = await callGatewayCctv(env, "/cctv/scan", {}, 24000, "POST");
+    return json(scanRes);
+  }
+
+  if (pathname === "/admin/api/cctv/snapshot" && request.method === "POST") {
+    const body = await request.json();
+    const cfg = await getCctvConfig(env);
+    const cam = cfg.cameras.find(c => c.id === body.cameraId);
+    if (!cam) return json({ ok: false, error: "Kamera tidak ditemukan." }, 404);
+    const snap = await callGatewayCctv(env, "/cctv/snapshot", { camera: cam }, 24000, "POST");
+    if (!snap?.ok || !snap.imageBase64) return json(snap || { ok: false, error: "Gagal mengambil foto." });
+    let aiAnalysis = null;
+    if (body.withAi) {
+      aiAnalysis = await analyzeCctvFrameWithAi(env, snap.imageBase64, snap.mimeType || "image/jpeg", cam.name, "inspect", cfg);
+      await recordCctvEvent(env, {
+        cameraId: cam.id,
+        cameraName: cam.name,
+        eventType: "web_ai_inspect",
+        severity: aiAnalysis?.severity || "info",
+        summary: aiAnalysis?.summary || "Pemeriksaan snapshot web",
+        objects: aiAnalysis?.objects || "",
+        motionScore: 0,
+        notified: 0
+      });
+    }
+    return json({ ...snap, cameraName: cam.name, aiAnalysis });
+  }
+
+  if (pathname === "/admin/api/cctv/clip" && request.method === "POST") {
+    const body = await request.json();
+    const cfg = await getCctvConfig(env);
+    const cam = cfg.cameras.find(c => c.id === body.cameraId);
+    if (!cam) return json({ ok: false, error: "Kamera tidak ditemukan." }, 404);
+    const clip = await callGatewayCctv(env, "/cctv/clip", { camera: cam, durationSec: Number(body.durationSec || 8) }, 38000, "POST");
+    return json({ ...clip, cameraName: cam.name });
+  }
+
+  if (pathname === "/admin/api/cctv/ptz" && request.method === "POST") {
+    const body = await request.json();
+    const cfg = await getCctvConfig(env);
+    const cam = cfg.cameras.find(c => c.id === body.cameraId);
+    if (!cam) return json({ ok: false, error: "Kamera tidak ditemukan." }, 404);
+    const ptzRes = await callGatewayCctv(env, "/cctv/ptz", { camera: cam, direction: body.direction || "stop" }, 14000, "POST");
+    return json(ptzRes);
+  }
+
+  if (pathname === "/admin/api/cctv/install-ffmpeg" && request.method === "POST") {
+    const res = await callGatewayCctv(env, "/cctv/install-ffmpeg", {}, 12000, "POST");
+    return json(res);
   }
 
   // --- API GITHUB TOKEN ---
@@ -18754,9 +20611,9 @@ echo "  (Termux Android • 100% Gratis Selamanya)"
 echo "=================================================="
 echo ""
 
-echo "📦 [1/5] Memeriksa paket Node.js, git & cloudflared..."
+echo "📦 [1/5] Memeriksa paket Node.js, git, cloudflared & ffmpeg (untuk CCTV)..."
 pkg update -y || true
-pkg install nodejs-lts git cloudflared curl -y
+pkg install nodejs-lts git cloudflared curl ffmpeg -y || pkg install nodejs-lts git cloudflared curl -y
 
 echo "📁 [2/5] Menyiapkan direktori aplikasi..."
 mkdir -p ~/wa-gateway

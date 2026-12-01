@@ -18,9 +18,11 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const net = require("net");
+const dgram = require("dgram");
 const crypto = require("crypto");
 const http = require("http");
 const https = require("https");
+const { spawn, execFileSync } = require("child_process");
 const pino = require("pino");
 
 const {
@@ -3002,6 +3004,1308 @@ app.post("/modem/action", requireSecret, async (req, res) => {
         ? "HP Termux sedang tidak terhubung ke Wi-Fi modem."
         : `Gagal menjalankan aksi modem: ${err.message}`
     });
+  }
+});
+
+// ==========================================
+// UNIVERSAL MULTI-BRAND CCTV MONITOR & AI SECURITY PATROL
+// Mendukung semua merek CCTV di jaringan Wi-Fi lokal (LAN):
+// TP-Link Tapo, Hikvision/HiLook, Dahua/Imou, EZVIZ, Reolink,
+// V380/Bardi/Tuya ONVIF, Xiaomi/Yi, IP Webcam/ESP32-CAM, NVR/DVR & ONVIF Universal.
+// ==========================================
+
+let cachedFfmpegPath = null;
+let cachedFfmpegCheckedAt = 0;
+
+function findFfmpegBinary(forceRefresh = false) {
+  if (!forceRefresh && cachedFfmpegCheckedAt && (Date.now() - cachedFfmpegCheckedAt) < 5 * 60 * 1000) {
+    return cachedFfmpegPath;
+  }
+  cachedFfmpegCheckedAt = Date.now();
+  const candidates = [
+    "/data/data/com.termux/files/usr/bin/ffmpeg",
+    "/usr/bin/ffmpeg",
+    "/usr/local/bin/ffmpeg"
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) {
+        cachedFfmpegPath = p;
+        return p;
+      }
+    } catch {}
+  }
+  try {
+    const out = execFileSync("which", ["ffmpeg"], { encoding: "utf8", timeout: 2500 }).trim();
+    if (out) {
+      cachedFfmpegPath = out;
+      return out;
+    }
+  } catch {}
+  cachedFfmpegPath = null;
+  return null;
+}
+
+function isAllowedCctvUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || "").trim());
+    if (!["http:", "https:", "rtsp:", "rtsps:"].includes(u.protocol)) return false;
+    return isAllowedModemHost(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function injectUrlCredentials(rawUrl, username, password) {
+  try {
+    const u = new URL(String(rawUrl || "").trim());
+    if (!u.username && username) {
+      u.username = String(username);
+      if (password !== undefined && password !== null) u.password = String(password);
+    }
+    return u.toString();
+  } catch {
+    return String(rawUrl || "").trim();
+  }
+}
+
+function buildDigestAuthHeader(wwwAuth, method, uriPath, username, password) {
+  const getParam = (name) => {
+    const m = wwwAuth.match(new RegExp(`${name}="([^"]+)"`, "i")) || wwwAuth.match(new RegExp(`${name}=([^,\\s]+)`, "i"));
+    return m ? m[1] : "";
+  };
+  const realm = getParam("realm");
+  const nonce = getParam("nonce");
+  const opaque = getParam("opaque");
+  const qopRaw = getParam("qop");
+  const algo = (getParam("algorithm") || "MD5").toUpperCase();
+  const hashFn = algo.startsWith("SHA-256") ? "sha256" : "md5";
+  const h = (s) => crypto.createHash(hashFn).update(s).digest("hex");
+
+  const ha1 = h(`${username}:${realm}:${password}`);
+  const ha2 = h(`${method}:${uriPath}`);
+  const nc = "00000001";
+  const cnonce = crypto.randomBytes(8).toString("hex");
+  let qop = "";
+  let response = "";
+  if (qopRaw) {
+    qop = qopRaw.split(",").map(s => s.trim()).includes("auth") ? "auth" : qopRaw.split(",")[0].trim();
+    response = h(`${ha1}:${nonce}:${nc}:${cnonce}:${qop}:${ha2}`);
+  } else {
+    response = h(`${ha1}:${nonce}:${ha2}`);
+  }
+
+  let header = `Digest username="${username}", realm="${realm}", nonce="${nonce}", uri="${uriPath}", response="${response}"`;
+  if (qop) header += `, qop=${qop}, nc=${nc}, cnonce="${cnonce}"`;
+  if (opaque) header += `, opaque="${opaque}"`;
+  if (algo !== "MD5") header += `, algorithm=${algo}`;
+  return header;
+}
+
+function cctvHttpRaw(urlStr, opts = {}) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch {
+      return reject(new Error("URL CCTV tidak valid"));
+    }
+    if (!["http:", "https:"].includes(parsed.protocol) || !isAllowedModemHost(parsed.hostname)) {
+      return reject(new Error("Host CCTV ditolak: hanya IP/domain Wi-Fi lokal (LAN) yang diizinkan."));
+    }
+    const isHttps = parsed.protocol === "https:";
+    const mod = isHttps ? https : http;
+    const headers = {
+      "User-Agent": "Multimediatama-CCTV-Bridge/1.0",
+      ...(opts.headers || {})
+    };
+    let bodyBuf = null;
+    if (opts.body !== undefined && opts.body !== null) {
+      bodyBuf = Buffer.isBuffer(opts.body) ? opts.body : Buffer.from(String(opts.body), "utf8");
+      if (!headers["Content-Length"] && !headers["content-length"]) {
+        headers["Content-Length"] = String(bodyBuf.length);
+      }
+    }
+    const req = mod.request({
+      hostname: parsed.hostname,
+      port: parsed.port || (isHttps ? 443 : 80),
+      path: `${parsed.pathname}${parsed.search}`,
+      method: opts.method || "GET",
+      headers,
+      timeout: opts.timeoutMs || 7000,
+      ...(isHttps ? { rejectUnauthorized: false } : {})
+    }, (res) => {
+      const chunks = [];
+      let total = 0;
+      const maxBytes = opts.maxBytes || 5 * 1024 * 1024;
+      res.on("data", (chunk) => {
+        total += chunk.length;
+        if (total <= maxBytes) chunks.push(chunk);
+      });
+      res.on("end", () => {
+        resolve({
+          status: res.statusCode || 0,
+          headers: res.headers || {},
+          buffer: Buffer.concat(chunks)
+        });
+      });
+    });
+    req.on("timeout", () => {
+      req.destroy(new Error("CCTV HTTP timeout"));
+    });
+    req.on("error", reject);
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
+}
+
+async function cctvHttpWithAuth(urlStr, username = "", password = "", opts = {}) {
+  const method = opts.method || "GET";
+  const parsed = new URL(urlStr);
+  const uriPath = `${parsed.pathname}${parsed.search}`;
+  const cleanUrl = `${parsed.protocol}//${parsed.host}${uriPath}`;
+  const user = username || decodeURIComponent(parsed.username || "");
+  const pass = password || decodeURIComponent(parsed.password || "");
+
+  const baseHeaders = { ...(opts.headers || {}) };
+  if (user && !baseHeaders.Authorization) {
+    baseHeaders.Authorization = "Basic " + Buffer.from(`${user}:${pass}`).toString("base64");
+  }
+  let res = await cctvHttpRaw(cleanUrl, { ...opts, method, headers: baseHeaders });
+  if (res.status === 401 && user && res.headers["www-authenticate"]) {
+    const wwwAuth = String(res.headers["www-authenticate"]);
+    if (/^digest\s/i.test(wwwAuth)) {
+      const digestHeader = buildDigestAuthHeader(wwwAuth, method, uriPath, user, pass);
+      res = await cctvHttpRaw(cleanUrl, {
+        ...opts,
+        method,
+        headers: { ...(opts.headers || {}), Authorization: digestHeader }
+      });
+    }
+  }
+  return res;
+}
+
+function isJpegBuffer(buf) {
+  return Buffer.isBuffer(buf) && buf.length > 512 && buf[0] === 0xff && buf[1] === 0xd8;
+}
+
+function isPngBuffer(buf) {
+  return Buffer.isBuffer(buf) && buf.length > 512 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+}
+
+function buildOnvifSoapEnvelope(bodyXml, username = "", password = "") {
+  let securityHeader = "";
+  if (username) {
+    const nonceBuf = crypto.randomBytes(16);
+    const created = new Date().toISOString();
+    const digest = crypto.createHash("sha1")
+      .update(Buffer.concat([nonceBuf, Buffer.from(created, "utf8"), Buffer.from(String(password || ""), "utf8")]))
+      .digest("base64");
+    const safeUser = String(username).replace(/[<>&"]/g, "");
+    securityHeader = `<s:Header><Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"><UsernameToken><Username>${safeUser}</Username><Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">${digest}</Password><Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">${nonceBuf.toString("base64")}</Nonce><Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">${created}</Created></UsernameToken></Security></s:Header>`;
+  }
+  return `<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema">${securityHeader}<s:Body>${bodyXml}</s:Body></s:Envelope>`;
+}
+
+async function onvifSoapCall(serviceUrl, soapAction, bodyXml, username = "", password = "", timeoutMs = 4500) {
+  if (!isAllowedCctvUrl(serviceUrl)) return null;
+  const xml = buildOnvifSoapEnvelope(bodyXml, username, password);
+  const res = await cctvHttpWithAuth(serviceUrl, username, password, {
+    method: "POST",
+    timeoutMs,
+    maxBytes: 512 * 1024,
+    headers: {
+      "Content-Type": soapAction
+        ? `application/soap+xml; charset=utf-8; action="${soapAction}"`
+        : "application/soap+xml; charset=utf-8"
+    },
+    body: xml
+  });
+  const text = res.buffer.toString("utf8");
+  return { status: res.status, text };
+}
+
+const onvifProfileCache = new Map();
+const cctvWorkingUrls = new Map();
+
+async function discoverOnvifCamera(host, portHint, username = "", password = "") {
+  const cacheKey = `${host}:${portHint || ""}:${username || ""}`;
+  const cached = onvifProfileCache.get(cacheKey);
+  if (cached && (Date.now() - cached.at) < 30 * 60 * 1000) return cached.data;
+
+  const ports = [];
+  const pushPort = (p) => {
+    const n = Number(p);
+    if (n > 0 && n <= 65535 && !ports.includes(n)) ports.push(n);
+  };
+  if (portHint) pushPort(portHint);
+  [2020, 8899, 80, 8080, 8000, 5000].forEach(pushPort);
+
+  for (const p of ports) {
+    const devUrl = `http://${host}:${p}/onvif/device_service`;
+    try {
+      const cap = await onvifSoapCall(
+        devUrl,
+        "http://www.onvif.org/ver10/device/wsdl/GetCapabilities",
+        `<tds:GetCapabilities><tds:Category>All</tds:Category></tds:GetCapabilities>`,
+        username,
+        password,
+        2800
+      );
+      if (!cap || cap.status >= 500 || !cap.text.includes("Capabilities")) continue;
+
+      const mediaMatch = cap.text.match(/<[^>]*Media[^>]*>[\s\S]*?<[^>]*XAddr[^>]*>([^<]+)<\/[^>]*XAddr>/i);
+      const ptzMatch = cap.text.match(/<[^>]*PTZ[^>]*>[\s\S]*?<[^>]*XAddr[^>]*>([^<]+)<\/[^>]*XAddr>/i);
+      const mediaUrl = (mediaMatch?.[1] || `http://${host}:${p}/onvif/media_service`).replace(/&amp;/g, "&").trim();
+      const ptzUrl = (ptzMatch?.[1] || `http://${host}:${p}/onvif/ptz_service`).replace(/&amp;/g, "&").trim();
+
+      const prof = await onvifSoapCall(
+        mediaUrl,
+        "http://www.onvif.org/ver10/media/wsdl/GetProfiles",
+        `<trt:GetProfiles/>`,
+        username,
+        password,
+        3500
+      );
+      const tokenMatch = prof?.text?.match(/<[^>]*Profiles[^>]*token="([^"]+)"/i);
+      const profileToken = tokenMatch?.[1] || "";
+
+      let snapshotUri = "";
+      let streamUri = "";
+      if (profileToken) {
+        const snapRes = await onvifSoapCall(
+          mediaUrl,
+          "http://www.onvif.org/ver10/media/wsdl/GetSnapshotUri",
+          `<trt:GetSnapshotUri><trt:ProfileToken>${profileToken}</trt:ProfileToken></trt:GetSnapshotUri>`,
+          username,
+          password,
+          3000
+        ).catch(() => null);
+        const sMatch = snapRes?.text?.match(/<[^>]*Uri[^>]*>([^<]+)<\/[^>]*Uri>/i);
+        if (sMatch?.[1]) snapshotUri = sMatch[1].replace(/&amp;/g, "&").trim();
+
+        const stRes = await onvifSoapCall(
+          mediaUrl,
+          "http://www.onvif.org/ver10/media/wsdl/GetStreamUri",
+          `<trt:GetStreamUri><trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup><trt:ProfileToken>${profileToken}</trt:ProfileToken></trt:GetStreamUri>`,
+          username,
+          password,
+          3000
+        ).catch(() => null);
+        const rMatch = stRes?.text?.match(/<[^>]*Uri[^>]*>([^<]+)<\/[^>]*Uri>/i);
+        if (rMatch?.[1]) streamUri = rMatch[1].replace(/&amp;/g, "&").trim();
+      }
+
+      const data = { onvifPort: p, deviceUrl: devUrl, mediaUrl, ptzUrl, profileToken, snapshotUri, streamUri };
+      onvifProfileCache.set(cacheKey, { at: Date.now(), data });
+      return data;
+    } catch {}
+  }
+  return null;
+}
+
+const CCTV_BRAND_PROFILES = {
+  tapo: {
+    label: "TP-Link Tapo",
+    onvifPorts: [2020],
+    httpSnapshots: [],
+    rtspPaths: ["/stream1", "/stream2"]
+  },
+  hikvision: {
+    label: "Hikvision / HiLook",
+    onvifPorts: [80, 8000],
+    httpSnapshots: ["/ISAPI/Streaming/channels/101/picture", "/ISAPI/Streaming/channels/102/picture", "/Streaming/channels/1/picture"],
+    rtspPaths: ["/Streaming/Channels/101", "/Streaming/Channels/102", "/h264/ch1/main/av_stream"]
+  },
+  dahua: {
+    label: "Dahua / Imou",
+    onvifPorts: [80, 37777],
+    httpSnapshots: ["/cgi-bin/snapshot.cgi?channel=1", "/cgi-bin/snapshot.cgi"],
+    rtspPaths: ["/cam/realmonitor?channel=1&subtype=0", "/cam/realmonitor?channel=1&subtype=1"]
+  },
+  ezviz: {
+    label: "EZVIZ",
+    onvifPorts: [80, 8000],
+    httpSnapshots: ["/ISAPI/Streaming/channels/101/picture"],
+    rtspPaths: ["/h264_stream", "/Streaming/Channels/101", "/Streaming/Channels/102"]
+  },
+  reolink: {
+    label: "Reolink",
+    onvifPorts: [8000, 80],
+    httpSnapshots: ["/cgi-bin/api.cgi?cmd=Snap&channel=0&rs=1&user={user}&password={pass}"],
+    rtspPaths: ["/h264Preview_01_main", "/h264Preview_01_sub"]
+  },
+  v380: {
+    label: "V380 / Bardi / Tuya ONVIF",
+    onvifPorts: [8899, 8080, 80],
+    httpSnapshots: ["/snapshot.jpg", "/snap.jpg", "/image.jpg"],
+    rtspPaths: ["/live/ch00_1", "/live/ch00_0", "/onvif1", "/stream0", "/stream1", "/11"]
+  },
+  xiaomi: {
+    label: "Xiaomi / Yi / Wyze RTSP",
+    onvifPorts: [80, 8080],
+    httpSnapshots: ["/cgi-bin/snapshot.sh", "/snapshot.jpg"],
+    rtspPaths: ["/live", "/ch0_0.h264", "/ch0_1.h264", "/unicast"]
+  },
+  ipwebcam: {
+    label: "IP Webcam HP / ESP32-CAM",
+    onvifPorts: [8080, 80],
+    httpSnapshots: ["/shot.jpg", "/photo.jpg", "/capture", "/jpg/image.jpg", "/snap.jpg", "/snapshot.jpg"],
+    rtspPaths: ["/h264_ulaw.sdp", "/h264_pcm.sdp", "/video"]
+  },
+  generic: {
+    label: "Universal / NVR / DVR",
+    onvifPorts: [80, 8080, 2020, 8899, 8000],
+    httpSnapshots: ["/snapshot.jpg", "/snap.jpg", "/shot.jpg", "/cgi-bin/snapshot.cgi?channel=1", "/ISAPI/Streaming/channels/101/picture", "/jpg/image.jpg"],
+    rtspPaths: ["/stream1", "/Streaming/Channels/101", "/cam/realmonitor?channel=1&subtype=0", "/live/ch00_1", "/h264_stream", "/live", "/onvif1", "/11"]
+  }
+};
+
+function buildCameraCandidates(cam) {
+  const brand = String(cam.brand || "auto").toLowerCase();
+  const host = String(cam.host || "").trim().replace(/^https?:\/\//i, "").replace(/^rtsps?:\/\//i, "").split("/")[0].split(":")[0];
+  const rtspPort = Number(cam.port) || 554;
+  const httpPort = Number(cam.httpPort || (brand === "ipwebcam" ? 8080 : (Number(cam.port) && Number(cam.port) !== 554 && Number(cam.port) !== 8554 ? Number(cam.port) : 80)));
+  const user = String(cam.username || "");
+  const pass = String(cam.password || "");
+  const camKey = cam.id || `${host}:${rtspPort}:${brand}`;
+
+  const httpUrls = [];
+  const rtspUrls = [];
+  const addHttp = (u) => {
+    if (!u || !isAllowedCctvUrl(u)) return;
+    if (!httpUrls.includes(u)) httpUrls.push(u);
+  };
+  const addRtsp = (u) => {
+    if (!u || !isAllowedCctvUrl(u)) return;
+    const withCreds = injectUrlCredentials(u, user, pass);
+    if (!rtspUrls.includes(withCreds)) rtspUrls.push(withCreds);
+  };
+
+  const cached = cctvWorkingUrls.get(camKey);
+  if (cached?.url) {
+    if (cached.type === "http") addHttp(cached.url);
+    if (cached.type === "rtsp") addRtsp(cached.url);
+  }
+  if (cam.snapshotUrl) addHttp(cam.snapshotUrl);
+  if (cam.rtspUrl) addRtsp(cam.rtspUrl);
+
+  if (host && isAllowedModemHost(host)) {
+    const profile = CCTV_BRAND_PROFILES[brand] || CCTV_BRAND_PROFILES.generic;
+    const httpPortList = [...new Set([httpPort, 80, 8080])];
+    for (const p of (profile.httpSnapshots || [])) {
+      const filled = p
+        .replace(/\{user\}/g, encodeURIComponent(user))
+        .replace(/\{pass\}/g, encodeURIComponent(pass));
+      addHttp(`http://${host}:${httpPort}${filled}`);
+      if (brand === "ipwebcam" && httpPort !== 8080) addHttp(`http://${host}:8080${filled}`);
+    }
+    for (const rp of (profile.rtspPaths || [])) {
+      addRtsp(`rtsp://${host}:${rtspPort}${rp}`);
+    }
+    if (brand === "auto" || brand === "generic") {
+      for (const hp of httpPortList.slice(0, 2)) {
+        addHttp(`http://${host}:${hp}/shot.jpg`);
+        addHttp(`http://${host}:${hp}/snapshot.jpg`);
+      }
+      for (const rp of CCTV_BRAND_PROFILES.generic.rtspPaths) {
+        addRtsp(`rtsp://${host}:${rtspPort}${rp}`);
+      }
+    }
+  }
+  return { camKey, host, user, pass, httpUrls: httpUrls.slice(0, 10), rtspUrls: rtspUrls.slice(0, 10) };
+}
+
+function runFfmpegToBuffer(args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const bin = findFfmpegBinary();
+    if (!bin) return reject(new Error("FFMPEG_MISSING"));
+    const timeoutMs = Number(opts.timeoutMs || 13000);
+    const maxBytes = Number(opts.maxBytes || 5 * 1024 * 1024);
+    const proc = spawn(bin, args, { stdio: [opts.stdinBuffer ? "pipe" : "ignore", "pipe", "pipe"] });
+    const outChunks = [];
+    const errChunks = [];
+    let total = 0;
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { proc.kill("SIGTERM"); } catch {}
+      setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} }, 1000);
+      reject(new Error(`ffmpeg timeout (${timeoutMs}ms)`));
+    }, timeoutMs);
+
+    proc.stdout.on("data", (c) => {
+      total += c.length;
+      if (total <= maxBytes) outChunks.push(c);
+    });
+    proc.stderr.on("data", (c) => {
+      if (errChunks.length < 20) errChunks.push(c);
+    });
+    proc.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    proc.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const outBuf = Buffer.concat(outChunks);
+      if (code === 0 && outBuf.length > 0) {
+        return resolve(outBuf);
+      }
+      const errText = Buffer.concat(errChunks).toString("utf8").trim().slice(-240);
+      reject(new Error(errText || `ffmpeg exited with code ${code}`));
+    });
+    if (opts.stdinBuffer && proc.stdin) {
+      proc.stdin.on("error", () => {});
+      proc.stdin.end(opts.stdinBuffer);
+    }
+  });
+}
+
+async function grabRtspSnapshotFfmpeg(rtspUrl, opts = {}) {
+  const maxWidth = Number(opts.maxWidth || 1280);
+  const args = [
+    "-hide_banner",
+    "-loglevel", "error",
+    "-rtsp_transport", "tcp",
+    "-rw_timeout", "7000000",
+    "-i", rtspUrl,
+    "-frames:v", "1",
+    "-q:v", String(opts.quality || 4),
+    "-vf", `scale='min(${maxWidth},iw)':-2`,
+    "-f", "image2pipe",
+    "-vcodec", "mjpeg",
+    "pipe:1"
+  ];
+  const buf = await runFfmpegToBuffer(args, { timeoutMs: opts.timeoutMs || 13000, maxBytes: 4 * 1024 * 1024 });
+  if (!isJpegBuffer(buf)) throw new Error("Frame RTSP bukan gambar JPEG valid");
+  return buf;
+}
+
+async function recordRtspClipFfmpeg(sourceUrl, durationSec = 8) {
+  const bin = findFfmpegBinary();
+  if (!bin) throw new Error("FFMPEG_MISSING");
+  const sec = Math.max(3, Math.min(15, Number(durationSec) || 8));
+  const tmpFile = path.join(os.tmpdir(), `cctv_clip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.mp4`);
+  const isRtsp = /^rtsps?:\/\//i.test(sourceUrl);
+  const inputArgs = isRtsp
+    ? ["-rtsp_transport", "tcp", "-rw_timeout", "8000000", "-i", sourceUrl]
+    : ["-i", sourceUrl];
+
+  const runToFile = (codecArgs) => new Promise((resolve, reject) => {
+    const args = [
+      "-y",
+      "-hide_banner",
+      "-loglevel", "error",
+      ...inputArgs,
+      "-t", String(sec),
+      ...codecArgs,
+      "-an",
+      "-movflags", "+faststart",
+      tmpFile
+    ];
+    const proc = spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"] });
+    const errChunks = [];
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { proc.kill("SIGTERM"); } catch {}
+      setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} }, 1000);
+      reject(new Error("Rekam klip video timeout"));
+    }, (sec + 14) * 1000);
+
+    proc.stderr.on("data", (c) => { if (errChunks.length < 20) errChunks.push(c); });
+    proc.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    proc.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0 && fs.existsSync(tmpFile) && fs.statSync(tmpFile).size > 2048) {
+        return resolve();
+      }
+      const errTxt = Buffer.concat(errChunks).toString("utf8").trim().slice(-240);
+      reject(new Error(errTxt || `ffmpeg clip exit ${code}`));
+    });
+  });
+
+  try {
+    try {
+      await runToFile(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-vf", "scale='min(720,iw)':-2"]);
+    } catch {
+      await runToFile(["-c:v", "copy"]);
+    }
+    const stat = fs.statSync(tmpFile);
+    if (stat.size > 12 * 1024 * 1024) {
+      throw new Error("Ukuran klip terlalu besar (>12 MB). Kurangi durasi rekaman.");
+    }
+    return fs.readFileSync(tmpFile);
+  } finally {
+    try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch {}
+  }
+}
+
+async function captureCctvSnapshot(cam, opts = {}) {
+  const { camKey, host, user, pass, httpUrls, rtspUrls } = buildCameraCandidates(cam);
+  const ffmpegBin = findFfmpegBinary();
+  let lastErr = "Tidak dapat mengambil gambar dari kamera.";
+
+  // 1. Coba HTTP Snapshot langsung (paling cepat, 0 beban CPU, tidak butuh ffmpeg)
+  for (const url of httpUrls) {
+    try {
+      const res = await cctvHttpWithAuth(url, user, pass, { timeoutMs: 4500, maxBytes: 4 * 1024 * 1024 });
+      if (res.status === 200 && (isJpegBuffer(res.buffer) || isPngBuffer(res.buffer))) {
+        const mimeType = isPngBuffer(res.buffer) ? "image/png" : "image/jpeg";
+        cctvWorkingUrls.set(camKey, { type: "http", url, at: Date.now() });
+        return {
+          ok: true,
+          buffer: res.buffer,
+          mimeType,
+          method: "http_snapshot",
+          resolvedUrl: url.replace(/\/\/[^@]+@/, "//***@"),
+          ffmpegAvailable: Boolean(ffmpegBin)
+        };
+      }
+      if (res.status === 401 || res.status === 403) {
+        lastErr = "Username atau password CCTV ditolak (HTTP 401/403).";
+      }
+    } catch (e) {
+      lastErr = e.message || lastErr;
+    }
+  }
+
+  // 2. Coba ONVIF GetSnapshotUri / GetStreamUri jika host tersedia
+  let onvifStreamUrl = "";
+  if (host && isAllowedModemHost(host)) {
+    try {
+      const onvif = await discoverOnvifCamera(host, cam.onvifPort, user, pass);
+      if (onvif?.snapshotUri && isAllowedCctvUrl(onvif.snapshotUri)) {
+        const res = await cctvHttpWithAuth(onvif.snapshotUri, user, pass, { timeoutMs: 5000, maxBytes: 4 * 1024 * 1024 });
+        if (res.status === 200 && (isJpegBuffer(res.buffer) || isPngBuffer(res.buffer))) {
+          const mimeType = isPngBuffer(res.buffer) ? "image/png" : "image/jpeg";
+          cctvWorkingUrls.set(camKey, { type: "http", url: onvif.snapshotUri, at: Date.now() });
+          return {
+            ok: true,
+            buffer: res.buffer,
+            mimeType,
+            method: "onvif_snapshot",
+            resolvedUrl: onvif.snapshotUri.replace(/\/\/[^@]+@/, "//***@"),
+            ffmpegAvailable: Boolean(ffmpegBin)
+          };
+        }
+      }
+      if (onvif?.streamUri && isAllowedCctvUrl(onvif.streamUri)) {
+        onvifStreamUrl = injectUrlCredentials(onvif.streamUri, user, pass);
+      }
+    } catch {}
+  }
+
+  // 3. Coba RTSP Stream via ffmpeg
+  const allRtsp = onvifStreamUrl ? [onvifStreamUrl, ...rtspUrls.filter(u => u !== onvifStreamUrl)] : rtspUrls;
+  if (allRtsp.length > 0) {
+    if (!ffmpegBin) {
+      return {
+        ok: false,
+        ffmpegMissing: true,
+        ffmpegAvailable: false,
+        error: "Kamera RTSP membutuhkan paket `ffmpeg` di Termux. Klik tombol Install FFmpeg atau jalankan di Termux: pkg install ffmpeg -y"
+      };
+    }
+    for (const rUrl of allRtsp.slice(0, 6)) {
+      try {
+        const buf = await grabRtspSnapshotFfmpeg(rUrl, opts);
+        cctvWorkingUrls.set(camKey, { type: "rtsp", url: rUrl, at: Date.now() });
+        return {
+          ok: true,
+          buffer: buf,
+          mimeType: "image/jpeg",
+          method: "rtsp_ffmpeg",
+          resolvedUrl: rUrl.replace(/\/\/[^@]+@/, "//***@"),
+          ffmpegAvailable: true
+        };
+      } catch (e) {
+        lastErr = e.message || lastErr;
+        if (/401|Unauthorized/i.test(lastErr)) {
+          return {
+            ok: false,
+            ffmpegAvailable: true,
+            error: "Login RTSP ditolak (401 Unauthorized). Periksa Username/Password akun kamera (mis. Camera Account di aplikasi Tapo/Hikvision)."
+          };
+        }
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    ffmpegAvailable: Boolean(ffmpegBin),
+    error: `Gagal mengambil foto dari CCTV (${lastErr}). Pastikan IP, username/password, dan RTSP/ONVIF aktif di kamera.`
+  };
+}
+
+function discoverOnvifWsMulticast(timeoutMs = 2400) {
+  return new Promise((resolve) => {
+    const found = new Map();
+    let sock;
+    try {
+      sock = dgram.createSocket({ type: "udp4", reuseAddr: true });
+    } catch {
+      return resolve([]);
+    }
+    const msgId = `urn:uuid:${crypto.randomUUID()}`;
+    const probeXml =
+      `<?xml version="1.0" encoding="UTF-8"?>` +
+      `<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl">` +
+      `<e:Header><w:MessageID>${msgId}</w:MessageID><w:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To><w:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action></e:Header>` +
+      `<e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>`;
+
+    sock.on("message", (msg, rinfo) => {
+      try {
+        const ip = rinfo?.address;
+        if (!ip || !isAllowedModemHost(ip)) return;
+        const xml = msg.toString("utf8");
+        const xaddrsMatch = xml.match(/<[^>]*XAddrs[^>]*>([^<]+)<\/[^>]*XAddrs>/i);
+        const scopesMatch = xml.match(/<[^>]*Scopes[^>]*>([^<]+)<\/[^>]*Scopes>/i);
+        const xaddrs = (xaddrsMatch?.[1] || "").trim();
+        const scopes = decodeURIComponent((scopesMatch?.[1] || "").replace(/\+/g, " "));
+        let onvifPort = 80;
+        const pMatch = xaddrs.match(/https?:\/\/[^/:]+:(\d+)/i);
+        if (pMatch) onvifPort = Number(pMatch[1]);
+
+        let brand = "auto";
+        let hint = "Kamera ONVIF";
+        const low = `${scopes} ${xaddrs} ${xml}`.toLowerCase();
+        if (low.includes("tapo") || low.includes("tp-link")) { brand = "tapo"; hint = "TP-Link Tapo"; }
+        else if (low.includes("hikvision") || low.includes("hilook")) { brand = "hikvision"; hint = "Hikvision / HiLook"; }
+        else if (low.includes("dahua") || low.includes("imou")) { brand = "dahua"; hint = "Dahua / Imou"; }
+        else if (low.includes("ezviz")) { brand = "ezviz"; hint = "EZVIZ"; }
+        else if (low.includes("reolink")) { brand = "reolink"; hint = "Reolink"; }
+        else if (low.includes("v380") || low.includes("tuya") || low.includes("bardi") || onvifPort === 8899) { brand = "v380"; hint = "V380 / Tuya ONVIF"; }
+        else if (low.includes("xiaomi") || low.includes("yi")) { brand = "xiaomi"; hint = "Xiaomi / Yi"; }
+
+        const nameMatch = scopes.match(/onvif:\/\/www\.onvif\.org\/name\/([^\s]+)/i) || scopes.match(/onvif:\/\/www\.onvif\.org\/hardware\/([^\s]+)/i);
+        if (nameMatch?.[1]) hint = `${hint} (${nameMatch[1].slice(0, 28)})`;
+
+        found.set(ip, { ip, onvif: true, onvifPort, brand, hint, ports: [onvifPort] });
+      } catch {}
+    });
+
+    sock.on("error", () => {});
+    try {
+      sock.bind(0, () => {
+        try {
+          sock.setBroadcast(true);
+          const buf = Buffer.from(probeXml, "utf8");
+          sock.send(buf, 0, buf.length, 3702, "239.255.255.250", () => {});
+          setTimeout(() => {
+            try { sock.send(buf, 0, buf.length, 3702, "239.255.255.250", () => {}); } catch {}
+          }, 450);
+        } catch {}
+      });
+    } catch {}
+
+    setTimeout(() => {
+      try { sock.close(); } catch {}
+      resolve(Array.from(found.values()));
+    }, timeoutMs);
+  });
+}
+
+function tcpProbePort(ip, port, timeoutMs = 300) {
+  return new Promise((resolve) => {
+    const s = new net.Socket();
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { s.destroy(); } catch {}
+      resolve(ok);
+    };
+    s.setTimeout(timeoutMs);
+    s.once("connect", () => finish(true));
+    s.once("timeout", () => finish(false));
+    s.once("error", () => finish(false));
+    try {
+      s.connect(port, ip);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+async function scanWifiCctv() {
+  const localNet = getLocalNetworkInfo();
+  const ffmpegAvailable = Boolean(findFfmpegBinary());
+  if (!localNet.onWifi || !localNet.wifiIp) {
+    return {
+      ok: false,
+      awayFromWifi: true,
+      ffmpegAvailable,
+      localNet,
+      error: "HP Termux sedang tidak terhubung ke jaringan Wi-Fi lokal (memakai data seluler). Sambungkan HP ke Wi-Fi CCTV untuk auto-scan."
+    };
+  }
+
+  const parts = localNet.wifiIp.split(".");
+  const prefix = `${parts[0]}.${parts[1]}.${parts[2]}`;
+  const gatewayIp = localNet.guessedGateway || `${prefix}.1`;
+  const selfIp = localNet.wifiIp;
+
+  // 1. Jalankan ONVIF WS-Discovery + TCP Port Scan paralel di subnet Wi-Fi /24
+  const onvifPromise = discoverOnvifWsMulticast(2600);
+  const cctvPorts = [554, 8554, 2020, 8899, 8000, 37777, 8080];
+  const hostMap = new Map();
+
+  const tasks = [];
+  for (let i = 1; i <= 254; i++) {
+    const ip = `${prefix}.${i}`;
+    if (ip === selfIp) continue;
+    tasks.push(ip);
+  }
+
+  const CONCURRENCY = 48;
+  let cursor = 0;
+  const workers = Array.from({ length: CONCURRENCY }, async () => {
+    while (cursor < tasks.length) {
+      const ip = tasks[cursor++];
+      const openPorts = [];
+      const resArr = await Promise.all(cctvPorts.map(p => tcpProbePort(ip, p, 260).then(ok => ok ? p : 0)));
+      for (const p of resArr) if (p) openPorts.push(p);
+      if (openPorts.length > 0) {
+        // Jika hanya port 8080 di gateway router, pastikan memang CCTV/IP Webcam
+        hostMap.set(ip, { ip, ports: openPorts, onvif: false, brand: "auto", hint: "" });
+      }
+    }
+  });
+
+  const [onvifDevices] = await Promise.all([onvifPromise, Promise.all(workers)]);
+
+  for (const dev of onvifDevices) {
+    const existing = hostMap.get(dev.ip);
+    if (existing) {
+      existing.onvif = true;
+      existing.onvifPort = dev.onvifPort;
+      existing.brand = dev.brand !== "auto" ? dev.brand : existing.brand;
+      existing.hint = dev.hint || existing.hint;
+      if (dev.onvifPort && !existing.ports.includes(dev.onvifPort)) existing.ports.push(dev.onvifPort);
+    } else {
+      hostMap.set(dev.ip, dev);
+    }
+  }
+
+  // 2. Identifikasi merek tambahan dari port & banner HTTP ringan
+  const devices = [];
+  for (const item of hostMap.values()) {
+    if (item.ip === gatewayIp && !item.onvif && !item.ports.some(p => [554, 8554, 2020, 8899, 37777].includes(p))) {
+      continue; // lewati router Wi-Fi biasa
+    }
+    if (item.brand === "auto") {
+      if (item.ports.includes(2020)) { item.brand = "tapo"; item.hint = "TP-Link Tapo (RTSP/ONVIF)"; }
+      else if (item.ports.includes(37777)) { item.brand = "dahua"; item.hint = "Dahua / Imou"; }
+      else if (item.ports.includes(8899)) { item.brand = "v380"; item.hint = "V380 / Tuya ONVIF"; }
+      else if (item.ports.includes(8000)) { item.brand = "hikvision"; item.hint = "Hikvision / HiLook / Reolink"; }
+      else if (item.ports.includes(8080) && !item.ports.includes(554)) { item.brand = "ipwebcam"; item.hint = "IP Webcam / HTTP Cam"; }
+      else if (item.ports.includes(554) || item.ports.includes(8554)) { item.brand = "generic"; item.hint = "Kamera RTSP / DVR"; }
+    }
+
+    // Cek banner HTTP singkat pada port 80 / 8080 jika brand masih auto/generic
+    if (item.brand === "auto" || item.brand === "generic" || item.brand === "ipwebcam") {
+      const probePort = item.ports.includes(8080) ? 8080 : 80;
+      try {
+        const hRes = await cctvHttpRaw(`http://${item.ip}:${probePort}/`, { timeoutMs: 1200, maxBytes: 16384 });
+        const sig = `${hRes.headers?.server || ""} ${hRes.headers?.["www-authenticate"] || ""} ${hRes.buffer.toString("utf8").slice(0, 1200)}`.toLowerCase();
+        if (sig.includes("hikvision") || sig.includes("dnvrs-webs") || sig.includes("app-webs")) { item.brand = "hikvision"; item.hint = "Hikvision / HiLook"; }
+        else if (sig.includes("dahua") || sig.includes("imou")) { item.brand = "dahua"; item.hint = "Dahua / Imou"; }
+        else if (sig.includes("reolink")) { item.brand = "reolink"; item.hint = "Reolink"; }
+        else if (sig.includes("tapo")) { item.brand = "tapo"; item.hint = "TP-Link Tapo"; }
+        else if (sig.includes("ip webcam") || sig.includes("shot.jpg")) { item.brand = "ipwebcam"; item.hint = "IP Webcam Android"; }
+        else if (sig.includes("esp32") || sig.includes("ov2640")) { item.brand = "ipwebcam"; item.hint = "ESP32-CAM"; }
+      } catch {}
+    }
+
+    devices.push({
+      ip: item.ip,
+      brand: item.brand || "auto",
+      hint: item.hint || "Perangkat CCTV/RTSP",
+      ports: item.ports.sort((a, b) => a - b),
+      rtspPort: item.ports.includes(554) ? 554 : (item.ports.includes(8554) ? 8554 : 554),
+      onvif: Boolean(item.onvif),
+      onvifPort: item.onvifPort || (item.ports.includes(2020) ? 2020 : (item.ports.includes(8899) ? 8899 : 80))
+    });
+  }
+
+  devices.sort((a, b) => Number(b.onvif) - Number(a.onvif) || a.ip.localeCompare(b.ip));
+  return {
+    ok: true,
+    subnet: `${prefix}.0/24`,
+    wifiIp: selfIp,
+    ffmpegAvailable,
+    count: devices.length,
+    devices
+  };
+}
+
+async function sendCctvPtzCommand(cam, direction) {
+  const dir = String(direction || "").toLowerCase();
+  const host = String(cam.host || "").trim().replace(/^https?:\/\//i, "").replace(/^rtsps?:\/\//i, "").split("/")[0].split(":")[0];
+  const user = String(cam.username || "");
+  const pass = String(cam.password || "");
+  if (!host || !isAllowedModemHost(host)) {
+    return { ok: false, error: "IP kamera tidak valid atau bukan jaringan Wi-Fi lokal." };
+  }
+
+  // 1. Coba ONVIF PTZ ContinuousMove / GotoHomePosition (universal Tapo, Hikvision, Dahua, Reolink, V380 ONVIF, dll.)
+  const onvif = await discoverOnvifCamera(host, cam.onvifPort, user, pass);
+  if (onvif?.ptzUrl && onvif?.profileToken) {
+    try {
+      if (dir === "home") {
+        const res = await onvifSoapCall(
+          onvif.ptzUrl,
+          "http://www.onvif.org/ver20/ptz/wsdl/GotoHomePosition",
+          `<tptz:GotoHomePosition><tptz:ProfileToken>${onvif.profileToken}</tptz:ProfileToken></tptz:GotoHomePosition>`,
+          user,
+          pass,
+          4000
+        );
+        if (res && res.status < 400) return { ok: true, method: "onvif_ptz", message: "Kamera kembali ke posisi awal (Home)." };
+      } else if (dir === "stop") {
+        await onvifSoapCall(
+          onvif.ptzUrl,
+          "http://www.onvif.org/ver20/ptz/wsdl/Stop",
+          `<tptz:Stop><tptz:ProfileToken>${onvif.profileToken}</tptz:ProfileToken><tptz:PanTilt>true</tptz:PanTilt><tptz:Zoom>true</tptz:Zoom></tptz:Stop>`,
+          user,
+          pass,
+          3500
+        );
+        return { ok: true, method: "onvif_ptz", message: "Pergerakan kamera dihentikan." };
+      } else {
+        const velMap = {
+          left: { x: -0.5, y: 0, z: 0 },
+          right: { x: 0.5, y: 0, z: 0 },
+          up: { x: 0, y: 0.5, z: 0 },
+          down: { x: 0, y: -0.5, z: 0 },
+          zoom_in: { x: 0, y: 0, z: 0.5 },
+          zoom_out: { x: 0, y: 0, z: -0.5 }
+        };
+        const v = velMap[dir];
+        if (!v) return { ok: false, error: `Arah PTZ '${dir}' tidak dikenal.` };
+        const velXml = v.z !== 0
+          ? `<tt:Zoom x="${v.z}"/>`
+          : `<tt:PanTilt x="${v.x}" y="${v.y}"/>`;
+        const moveRes = await onvifSoapCall(
+          onvif.ptzUrl,
+          "http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove",
+          `<tptz:ContinuousMove><tptz:ProfileToken>${onvif.profileToken}</tptz:ProfileToken><tptz:Velocity>${velXml}</tptz:Velocity></tptz:ContinuousMove>`,
+          user,
+          pass,
+          4000
+        );
+        if (moveRes && moveRes.status < 400) {
+          await new Promise(r => setTimeout(r, 550));
+          await onvifSoapCall(
+            onvif.ptzUrl,
+            "http://www.onvif.org/ver20/ptz/wsdl/Stop",
+            `<tptz:Stop><tptz:ProfileToken>${onvif.profileToken}</tptz:ProfileToken><tptz:PanTilt>true</tptz:PanTilt><tptz:Zoom>true</tptz:Zoom></tptz:Stop>`,
+            user,
+            pass,
+            3000
+          ).catch(() => {});
+          return { ok: true, method: "onvif_ptz", message: `Kamera digerakkan ke arah: ${dir.toUpperCase()}.` };
+        }
+      }
+    } catch {}
+  }
+
+  // 2. Fallback HTTP CGI (Dahua / Hikvision ISAPI)
+  const brand = String(cam.brand || "auto").toLowerCase();
+  try {
+    if (brand === "dahua") {
+      const dahuaMap = { left: "Left", right: "Right", up: "Up", down: "Down", zoom_in: "ZoomTele", zoom_out: "ZoomWide" };
+      const code = dahuaMap[dir];
+      if (code) {
+        const startRes = await cctvHttpWithAuth(`http://${host}/cgi-bin/ptz.cgi?action=start&channel=1&code=${code}&arg1=0&arg2=2&arg3=0`, user, pass, { timeoutMs: 3500 });
+        if (startRes.status < 400) {
+          await new Promise(r => setTimeout(r, 550));
+          await cctvHttpWithAuth(`http://${host}/cgi-bin/ptz.cgi?action=stop&channel=1&code=${code}&arg1=0&arg2=2&arg3=0`, user, pass, { timeoutMs: 2500 }).catch(() => {});
+          return { ok: true, method: "dahua_cgi", message: `Kamera Dahua digerakkan: ${code}.` };
+        }
+      }
+    }
+    if (brand === "hikvision") {
+      const hikMap = {
+        left: "<PTZData><pan>-50</pan><tilt>0</tilt></PTZData>",
+        right: "<PTZData><pan>50</pan><tilt>0</tilt></PTZData>",
+        up: "<PTZData><pan>0</pan><tilt>50</tilt></PTZData>",
+        down: "<PTZData><pan>0</pan><tilt>-50</tilt></PTZData>",
+        zoom_in: "<PTZData><zoom>50</zoom></PTZData>",
+        zoom_out: "<PTZData><zoom>-50</zoom></PTZData>"
+      };
+      if (hikMap[dir]) {
+        const hRes = await cctvHttpWithAuth(`http://${host}/ISAPI/PTZCtrl/channels/1/continuous`, user, pass, {
+          method: "PUT",
+          headers: { "Content-Type": "application/xml" },
+          body: hikMap[dir],
+          timeoutMs: 3500
+        });
+        if (hRes.status < 400) {
+          await new Promise(r => setTimeout(r, 550));
+          await cctvHttpWithAuth(`http://${host}/ISAPI/PTZCtrl/channels/1/continuous`, user, pass, {
+            method: "PUT",
+            headers: { "Content-Type": "application/xml" },
+            body: "<PTZData><pan>0</pan><tilt>0</tilt><zoom>0</zoom></PTZData>",
+            timeoutMs: 2500
+          }).catch(() => {});
+          return { ok: true, method: "hikvision_isapi", message: `Kamera Hikvision digerakkan: ${dir.toUpperCase()}.` };
+        }
+      }
+    }
+  } catch {}
+
+  return { ok: false, error: "Kamera ini tidak mendukung PTZ ONVIF/CGI atau akun belum memiliki izin kontrol PTZ." };
+}
+
+// ==========================================
+// CCTV LOCAL MOTION PATROL ENGINE (RINGAN & HEMAT KUOTA AI)
+// ==========================================
+const cctvPatrolState = {
+  enabled: false,
+  intervalSec: 45,
+  sensitivity: "medium",
+  cooldownSec: 120,
+  mutedUntil: 0,
+  cameras: [],
+  timer: null,
+  inFlight: false,
+  lastTickAt: null,
+  lastMotionAt: null,
+  lastScores: {},
+  prevFrames: new Map(),
+  lastAlertAt: new Map()
+};
+
+async function computeFrameSignature(imgBuf) {
+  const bin = findFfmpegBinary();
+  if (bin) {
+    try {
+      const raw = await runFfmpegToBuffer(
+        ["-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-vf", "scale=32:24,format=gray", "-frames:v", "1", "-f", "rawvideo", "pipe:1"],
+        { stdinBuffer: imgBuf, timeoutMs: 4000, maxBytes: 4096 }
+      );
+      if (raw && raw.length >= 768) {
+        return { type: "gray", data: raw.subarray(0, 768) };
+      }
+    } catch {}
+  }
+  // Fallback ringan tanpa ffmpeg: histogram 32-bin + ukuran file JPEG
+  const hist = new Uint32Array(32);
+  const step = Math.max(1, Math.floor(imgBuf.length / 4096));
+  for (let i = 0; i < imgBuf.length; i += step) {
+    hist[imgBuf[i] >> 3]++;
+  }
+  return { type: "hist", size: imgBuf.length, data: hist };
+}
+
+function compareFrameSignatures(prev, curr) {
+  if (!prev || !curr || prev.type !== curr.type) return 0;
+  if (prev.type === "gray") {
+    const n = Math.min(prev.data.length, curr.data.length);
+    if (!n) return 0;
+    // Kompensasi perubahan kecerahan global (awan/auto-exposure) agar tidak false alarm
+    let meanDiff = 0;
+    for (let i = 0; i < n; i++) meanDiff += (curr.data[i] - prev.data[i]);
+    meanDiff /= n;
+    let absSum = 0;
+    for (let i = 0; i < n; i++) {
+      const d = Math.abs((curr.data[i] - prev.data[i]) - meanDiff);
+      if (d > 14) absSum += d;
+    }
+    return Number(((absSum / (n * 255)) * 100 * 2.2).toFixed(2));
+  }
+  const sizeRatio = Math.abs(curr.size - prev.size) / Math.max(1, prev.size);
+  let hDiff = 0;
+  let hTotal = 0;
+  for (let i = 0; i < 32; i++) {
+    hDiff += Math.abs(curr.data[i] - prev.data[i]);
+    hTotal += prev.data[i] + curr.data[i];
+  }
+  const histPct = hTotal > 0 ? (hDiff / hTotal) * 100 : 0;
+  return Number((sizeRatio * 60 + histPct * 0.8).toFixed(2));
+}
+
+function getMotionThreshold(sensitivity) {
+  if (sensitivity === "high") return 5.5;
+  if (sensitivity === "low") return 17.0;
+  return 10.0;
+}
+
+async function runCctvPatrolTick() {
+  if (!cctvPatrolState.enabled || cctvPatrolState.inFlight) return;
+  if (cctvPatrolState.mutedUntil && Date.now() < cctvPatrolState.mutedUntil) return;
+  const localNet = getLocalNetworkInfo();
+  if (!localNet.onWifi) return;
+
+  const activeCams = (cctvPatrolState.cameras || []).filter(c => c.patrol !== false && (c.host || c.rtspUrl || c.snapshotUrl));
+  if (activeCams.length === 0) return;
+
+  cctvPatrolState.inFlight = true;
+  cctvPatrolState.lastTickAt = new Date().toISOString();
+  const threshold = getMotionThreshold(cctvPatrolState.sensitivity);
+
+  try {
+    for (const cam of activeCams) {
+      if (!cctvPatrolState.enabled) break;
+      try {
+        const snap = await captureCctvSnapshot(cam, { maxWidth: 800, quality: 5, timeoutMs: 11000 });
+        if (!snap?.ok || !snap.buffer) continue;
+
+        const sig = await computeFrameSignature(snap.buffer);
+        const prev = cctvPatrolState.prevFrames.get(cam.id);
+        cctvPatrolState.prevFrames.set(cam.id, sig);
+        if (!prev) {
+          cctvPatrolState.lastScores[cam.id] = 0;
+          continue; // frame baseline pertama
+        }
+
+        const diffScore = compareFrameSignatures(prev, sig);
+        cctvPatrolState.lastScores[cam.id] = diffScore;
+
+        const lastAlert = cctvPatrolState.lastAlertAt.get(cam.id) || 0;
+        const cooldownMs = Math.max(30, Number(cctvPatrolState.cooldownSec || 120)) * 1000;
+        if (diffScore >= threshold && (Date.now() - lastAlert) >= cooldownMs) {
+          cctvPatrolState.lastAlertAt.set(cam.id, Date.now());
+          cctvPatrolState.lastMotionAt = new Date().toISOString();
+          logger.info({ cameraId: cam.id, cameraName: cam.name, diffScore, threshold }, "🚨 [CCTV Patrol] Gerakan terdeteksi! Mengirim ke AI Worker untuk verifikasi...");
+          await notifyWorker({
+            event: "cctv_motion",
+            cameraId: cam.id,
+            cameraName: cam.name || cam.host,
+            host: cam.host || "",
+            diffScore,
+            threshold,
+            mimeType: snap.mimeType || "image/jpeg",
+            imageBase64: snap.buffer.toString("base64"),
+            takenAt: new Date().toISOString()
+          });
+        }
+      } catch (camErr) {
+        logger.debug({ cameraId: cam.id, err: camErr?.message }, "CCTV patrol camera tick warning");
+      }
+    }
+  } finally {
+    cctvPatrolState.inFlight = false;
+  }
+}
+
+function applyCctvPatrolConfig(cfg = {}) {
+  if (cctvPatrolState.timer) {
+    clearInterval(cctvPatrolState.timer);
+    cctvPatrolState.timer = null;
+  }
+  cctvPatrolState.enabled = Boolean(cfg.patrolEnabled);
+  cctvPatrolState.intervalSec = Math.max(20, Math.min(300, Number(cfg.patrolIntervalSec || 45)));
+  cctvPatrolState.sensitivity = ["low", "medium", "high"].includes(cfg.sensitivity) ? cfg.sensitivity : "medium";
+  cctvPatrolState.cooldownSec = Math.max(30, Math.min(1800, Number(cfg.cooldownSec || 120)));
+  cctvPatrolState.mutedUntil = Number(cfg.mutedUntil || 0);
+  cctvPatrolState.cameras = Array.isArray(cfg.cameras) ? cfg.cameras : [];
+
+  if (cctvPatrolState.enabled && cctvPatrolState.cameras.length > 0) {
+    cctvPatrolState.timer = setInterval(() => {
+      runCctvPatrolTick().catch(() => {});
+    }, cctvPatrolState.intervalSec * 1000);
+    // Ambil baseline frame pertama 4 detik kemudian secara non-blocking
+    setTimeout(() => { runCctvPatrolTick().catch(() => {}); }, 4000);
+    logger.info({ cameras: cctvPatrolState.cameras.length, intervalSec: cctvPatrolState.intervalSec, sensitivity: cctvPatrolState.sensitivity }, "📹 [CCTV Patrol] Mode Patroli Gerak AI AKTIF");
+  } else {
+    logger.info("📹 [CCTV Patrol] Mode Patroli Gerak nonaktif");
+  }
+}
+
+// --- REST API CCTV GATEWAY ---
+app.get("/cctv/info", requireSecret, (req, res) => {
+  const localNet = getLocalNetworkInfo();
+  res.json({
+    ok: true,
+    localNet,
+    ffmpegAvailable: Boolean(findFfmpegBinary()),
+    patrol: {
+      enabled: cctvPatrolState.enabled,
+      intervalSec: cctvPatrolState.intervalSec,
+      sensitivity: cctvPatrolState.sensitivity,
+      cooldownSec: cctvPatrolState.cooldownSec,
+      mutedUntil: cctvPatrolState.mutedUntil,
+      cameraCount: cctvPatrolState.cameras.length,
+      lastTickAt: cctvPatrolState.lastTickAt,
+      lastMotionAt: cctvPatrolState.lastMotionAt,
+      lastScores: cctvPatrolState.lastScores
+    }
+  });
+});
+
+app.post("/cctv/scan", requireSecret, async (req, res) => {
+  try {
+    const result = await scanWifiCctv();
+    res.json(result);
+  } catch (err) {
+    res.json({ ok: false, error: `Gagal memindai CCTV di Wi-Fi: ${err.message}` });
+  }
+});
+
+app.post("/cctv/snapshot", requireSecret, async (req, res) => {
+  const localNet = getLocalNetworkInfo();
+  if (!localNet.onWifi) {
+    return res.json({
+      ok: false,
+      awayFromWifi: true,
+      ffmpegAvailable: Boolean(findFfmpegBinary()),
+      error: "HP Termux sedang tidak terhubung ke Wi-Fi CCTV (sedang memakai data seluler). Sambungkan HP ke Wi-Fi CCTV untuk melihat gambar."
+    });
+  }
+  try {
+    const cam = req.body?.camera || req.body || {};
+    const snap = await captureCctvSnapshot(cam, { maxWidth: 1280, quality: 4 });
+    if (!snap.ok) {
+      return res.json(snap);
+    }
+    res.json({
+      ok: true,
+      imageBase64: snap.buffer.toString("base64"),
+      mimeType: snap.mimeType || "image/jpeg",
+      bytes: snap.buffer.length,
+      method: snap.method,
+      resolvedUrl: snap.resolvedUrl,
+      ffmpegAvailable: snap.ffmpegAvailable,
+      takenAt: new Date().toISOString()
+    });
+  } catch (err) {
+    res.json({ ok: false, error: `Gagal mengambil foto CCTV: ${err.message}` });
+  }
+});
+
+app.post("/cctv/clip", requireSecret, async (req, res) => {
+  const localNet = getLocalNetworkInfo();
+  if (!localNet.onWifi) {
+    return res.json({
+      ok: false,
+      awayFromWifi: true,
+      error: "HP Termux sedang tidak terhubung ke Wi-Fi CCTV."
+    });
+  }
+  if (!findFfmpegBinary()) {
+    return res.json({
+      ok: false,
+      ffmpegMissing: true,
+      error: "Rekam klip video membutuhkan `ffmpeg` di Termux. Klik Install FFmpeg atau jalankan: pkg install ffmpeg -y"
+    });
+  }
+  try {
+    const cam = req.body?.camera || req.body || {};
+    const durationSec = Math.max(3, Math.min(15, Number(req.body?.durationSec || 8)));
+    const { camKey, host, user, pass, rtspUrls } = buildCameraCandidates(cam);
+
+    let targetRtsp = "";
+    const cached = cctvWorkingUrls.get(camKey);
+    if (cached?.type === "rtsp" && cached.url) targetRtsp = cached.url;
+    if (!targetRtsp && host && isAllowedModemHost(host)) {
+      const onvif = await discoverOnvifCamera(host, cam.onvifPort, user, pass).catch(() => null);
+      if (onvif?.streamUri && isAllowedCctvUrl(onvif.streamUri)) {
+        targetRtsp = injectUrlCredentials(onvif.streamUri, user, pass);
+      }
+    }
+    const candidates = targetRtsp ? [targetRtsp, ...rtspUrls.filter(u => u !== targetRtsp)] : rtspUrls;
+    if (candidates.length === 0) {
+      return res.json({ ok: false, error: "Kamera belum memiliki URL RTSP/IP yang valid untuk rekam klip video." });
+    }
+
+    let lastErr = "Gagal merekam klip RTSP";
+    for (const rUrl of candidates.slice(0, 4)) {
+      try {
+        const videoBuf = await recordRtspClipFfmpeg(rUrl, durationSec);
+        cctvWorkingUrls.set(camKey, { type: "rtsp", url: rUrl, at: Date.now() });
+        return res.json({
+          ok: true,
+          videoBase64: videoBuf.toString("base64"),
+          mimeType: "video/mp4",
+          bytes: videoBuf.length,
+          durationSec,
+          takenAt: new Date().toISOString()
+        });
+      } catch (e) {
+        lastErr = e.message || lastErr;
+      }
+    }
+    return res.json({ ok: false, error: `Gagal merekam klip video (${lastErr}).` });
+  } catch (err) {
+    res.json({ ok: false, error: `Gagal merekam klip video: ${err.message}` });
+  }
+});
+
+app.post("/cctv/ptz", requireSecret, async (req, res) => {
+  const localNet = getLocalNetworkInfo();
+  if (!localNet.onWifi) {
+    return res.json({ ok: false, awayFromWifi: true, error: "HP Termux sedang tidak terhubung ke Wi-Fi CCTV." });
+  }
+  try {
+    const cam = req.body?.camera || req.body || {};
+    const direction = req.body?.direction || "stop";
+    const result = await sendCctvPtzCommand(cam, direction);
+    res.json(result);
+  } catch (err) {
+    res.json({ ok: false, error: `Gagal kontrol PTZ: ${err.message}` });
+  }
+});
+
+app.post("/cctv/patrol/sync", requireSecret, (req, res) => {
+  try {
+    applyCctvPatrolConfig(req.body || {});
+    res.json({
+      ok: true,
+      enabled: cctvPatrolState.enabled,
+      intervalSec: cctvPatrolState.intervalSec,
+      sensitivity: cctvPatrolState.sensitivity,
+      cameraCount: cctvPatrolState.cameras.length,
+      ffmpegAvailable: Boolean(findFfmpegBinary())
+    });
+  } catch (err) {
+    res.json({ ok: false, error: err.message });
+  }
+});
+
+let ffmpegInstallInProgress = false;
+app.post("/cctv/install-ffmpeg", requireSecret, (req, res) => {
+  if (findFfmpegBinary(true)) {
+    return res.json({ ok: true, alreadyInstalled: true, message: "FFmpeg sudah terpasang dan siap untuk CCTV RTSP & klip video!" });
+  }
+  if (ffmpegInstallInProgress) {
+    return res.json({ ok: true, installing: true, message: "Instalasi FFmpeg sedang berjalan di latar belakang Termux. Tunggu 1-2 menit lalu cek ulang." });
+  }
+  const pkgBin = "/data/data/com.termux/files/usr/bin/pkg";
+  if (!fs.existsSync(pkgBin)) {
+    return res.json({ ok: false, error: "Perintah `pkg` Termux tidak ditemukan. Instal ffmpeg manual di sistem ini." });
+  }
+  ffmpegInstallInProgress = true;
+  try {
+    const child = spawn(pkgBin, ["install", "ffmpeg", "-y"], { stdio: "ignore", detached: true });
+    child.on("close", () => {
+      ffmpegInstallInProgress = false;
+      findFfmpegBinary(true);
+    });
+    child.on("error", () => { ffmpegInstallInProgress = false; });
+    child.unref();
+    res.json({ ok: true, installing: true, message: "Instalasi FFmpeg dimulai di Termux HP Anda (butuh ~1-2 menit). Anda dapat tetap menggunakan bot seperti biasa." });
+  } catch (err) {
+    ffmpegInstallInProgress = false;
+    res.json({ ok: false, error: `Gagal memulai instalasi ffmpeg: ${err.message}` });
   }
 });
 
