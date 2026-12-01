@@ -76,28 +76,68 @@ function recordUpsert(info) {
   } catch {}
 }
 
+// Deduplikasi ID pesan agar reconnect tidak pernah membalas pesan yang sama dua kali
+const processedMessageIds = new Set();
+function markMessageProcessed(msgId) {
+  if (!msgId) return true;
+  if (processedMessageIds.has(msgId)) return false;
+  processedMessageIds.add(msgId);
+  if (processedMessageIds.size > 2000) {
+    const oldest = processedMessageIds.values().next().value;
+    processedMessageIds.delete(oldest);
+  }
+  return true;
+}
+
+// Pembungkus timeout agar operasi socket/WebSocket tidak pernah macet selamanya
+function withTimeout(promise, ms, label = "Operasi") {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timeout (${ms}ms)`)), ms);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
+// Pelindung proses: cegah unhandledRejection / uncaughtException dari Baileys mematikan gateway
+process.on("unhandledRejection", (reason) => {
+  logger.error({ err: reason?.message || String(reason) }, "Unhandled Promise Rejection tertangkap (proses tetap aman berjalan)");
+});
+process.on("uncaughtException", (err) => {
+  logger.error({ err: err?.message || String(err) }, "Uncaught Exception tertangkap (proses tetap aman berjalan)");
+});
+
 /**
- * Notifikasi event ke Cloudflare Worker Webhook
+ * Notifikasi event ke Cloudflare Worker Webhook (dengan retry otomatis pada gangguan jaringan seluler)
  */
 async function notifyWorker(eventData) {
   if (!WORKER_WEBHOOK_URL) return null;
-  try {
-    const res = await fetch(WORKER_WEBHOOK_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-gateway-secret": GATEWAY_SECRET
-      },
-      body: JSON.stringify(eventData),
-      signal: AbortSignal.timeout(90000)
-    });
-    if (res.ok) {
-      return await res.json().catch(() => ({}));
-    } else {
-      logger.warn({ status: res.status, event: eventData.event, session: eventData.session }, "Worker webhook returned non-200 status");
+  const maxAttempts = eventData?.event === "message" ? 2 : 1;
+  const timeoutMs = eventData?.event === "message" ? 45000 : 25000;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(WORKER_WEBHOOK_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-gateway-secret": GATEWAY_SECRET
+        },
+        body: JSON.stringify(eventData),
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (res.ok) {
+        return await res.json().catch(() => ({}));
+      }
+      logger.warn({ status: res.status, event: eventData.event, session: eventData.session, attempt }, "Worker webhook returned non-200 status");
+      if (res.status < 500) break;
+    } catch (err) {
+      logger.error({ err: err.message, event: eventData.event, session: eventData.session, attempt }, "Gagal menghubungi Worker Webhook");
     }
-  } catch (err) {
-    logger.error({ err: err.message, event: eventData.event, session: eventData.session }, "Gagal menghubungi Worker Webhook");
+    if (attempt < maxAttempts) {
+      await new Promise(r => setTimeout(r, 2000));
+    }
   }
   return null;
 }
@@ -204,6 +244,10 @@ class WhatsAppSession {
     this.waVersion = null;
     this.waVersionSource = null;
     this.consecutive405 = 0;
+    this.lastPongAt = 0;
+    this.lastInboundAt = 0;
+    this.missedPings = 0;
+    this.pingInFlight = false;
 
     if (!fs.existsSync(this.dir)) {
       fs.mkdirSync(this.dir, { recursive: true });
@@ -225,19 +269,80 @@ class WhatsAppSession {
   }
 
   /**
-   * Jalankan presence keep-alive secara berkala agar koneksi tidak diputus idle oleh server WhatsApp
+   * Periksa status WebSocket mentah Baileys (1 = OPEN, 2 = CLOSING, 3 = CLOSED)
+   */
+  getWsReadyState() {
+    const ws = this.sock?.ws;
+    if (!ws) return null;
+    if (typeof ws.readyState === "number") return ws.readyState;
+    if (typeof ws.socket?.readyState === "number") return ws.socket.readyState;
+    if (typeof ws.isOpen === "boolean") return ws.isOpen ? 1 : 3;
+    return null;
+  }
+
+  /**
+   * Jalankan Health Watchdog dua arah (IQ Ping-Pong + Presence) agar koneksi zombie/half-open
+   * di jaringan seluler Android/Termux langsung terdeteksi dan dipulihkan otomatis!
    */
   startKeepAlive() {
     this.stopKeepAlive();
+    this.lastPongAt = Date.now();
+    this.missedPings = 0;
+    this.pingInFlight = false;
+
     this.keepAliveTimer = setInterval(async () => {
-      if (!this.isConnected || !this.sock) return;
+      if (!this.isConnected || !this.sock || this.pingInFlight) return;
+      this.pingInFlight = true;
+      const myToken = this.sockToken;
+
       try {
-        await this.sock.sendPresenceUpdate("available");
-        logger.debug({ session: this.id }, `[${this.name}] Keep-alive presence sent (online status maintained)`);
+        const wsState = this.getWsReadyState();
+        if (wsState !== null && wsState !== 1) {
+          throw new Error(`WebSocket tidak OPEN (readyState=${wsState})`);
+        }
+
+        // Kirim ping IQ dua arah ke server WhatsApp untuk memastikan jalur TCP/Noise benar-benar hidup
+        if (typeof this.sock.query === "function") {
+          await withTimeout(
+            this.sock.query({
+              tag: "iq",
+              attrs: { to: "@s.whatsapp.net", type: "get", xmlns: "w:p" },
+              content: [{ tag: "ping", attrs: {} }]
+            }),
+            15000,
+            "WA IQ Ping"
+          );
+        } else {
+          await withTimeout(this.sock.sendPresenceUpdate("available"), 12000, "WA Presence");
+        }
+
+        if (myToken !== this.sockToken) return;
+        this.missedPings = 0;
+        this.lastPongAt = Date.now();
+
+        // Pertahankan presence online (non-fatal jika gagal sesaat)
+        withTimeout(this.sock.sendPresenceUpdate("available"), 10000, "WA Presence").catch(() => {});
+        logger.debug({ session: this.id }, `[${this.name}] Ping-pong sehat & presence aktif`);
       } catch (e) {
-        logger.debug({ session: this.id, err: e.message }, `[${this.name}] Keep-alive presence ping debug`);
+        if (myToken !== this.sockToken) return;
+        this.missedPings = (this.missedPings || 0) + 1;
+        logger.warn({ session: this.id, missedPings: this.missedPings, err: e.message }, `[${this.name}] Health ping gagal (${this.missedPings}/2)`);
+
+        if (this.missedPings >= 2) {
+          logger.error({ session: this.id }, `🚨 [${this.name}] Koneksi zombie/macet terdeteksi! Memulihkan koneksi WhatsApp otomatis...`);
+          this.stopKeepAlive();
+          this.isConnected = false;
+          this.connectionStatus = "reconnecting";
+          this.lastDisconnect = { statusCode: 408, message: `Zombie WebSocket (${e.message})`, at: new Date().toISOString() };
+          this.missedPings = 0;
+          this.pingInFlight = false;
+          this.start();
+          return;
+        }
+      } finally {
+        this.pingInFlight = false;
       }
-    }, 50000); // Setiap 50 detik
+    }, 45000); // Setiap 45 detik
   }
 
   stopKeepAlive() {
@@ -245,6 +350,39 @@ class WhatsAppSession {
       clearInterval(this.keepAliveTimer);
       this.keepAliveTimer = null;
     }
+    this.pingInFlight = false;
+  }
+
+  /**
+   * Kirim pesan WhatsApp dengan batas waktu & 1x retry otomatis agar tidak macet di socket setengah-terputus
+   */
+  async sendMessageSafe(targetJid, content, timeoutMs = 25000) {
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        if (!this.sock) throw new Error("Socket WhatsApp belum aktif");
+        const sent = await withTimeout(this.sock.sendMessage(targetJid, content), timeoutMs, "sendMessage");
+        if (sent?.key?.id && sent.message) saveMessageToCache(sent.key.id, sent.message);
+        this.lastPongAt = Date.now();
+        this.missedPings = 0;
+        return sent;
+      } catch (err) {
+        lastErr = err;
+        logger.warn({ session: this.id, to: targetJid, attempt, err: err.message }, `[${this.name}] sendMessage percobaan ${attempt} gagal`);
+        if (attempt < 2) {
+          await new Promise(r => setTimeout(r, 2500));
+        }
+      }
+    }
+    const errMsg = String(lastErr?.message || "");
+    if (/timeout|closed|connection|socket|stream|not open/i.test(errMsg) && this.hasSavedSession()) {
+      logger.warn({ session: this.id, err: errMsg }, `[${this.name}] Pengiriman gagal karena socket tidak sehat, menjadwalkan reconnect...`);
+      this.stopKeepAlive();
+      this.isConnected = false;
+      this.connectionStatus = "reconnecting";
+      this.reconnectTimer = setTimeout(() => this.start(), 2000);
+    }
+    throw lastErr;
   }
 
   /**
@@ -520,6 +658,11 @@ class WhatsAppSession {
 
       // Menerima pesan masuk dari pengguna WhatsApp untuk sesi ini
       this.sock.ev.on("messages.upsert", async (upsertEvent) => {
+        if (myToken !== this.sockToken) return; // abaikan event dari socket lama
+        this.lastInboundAt = Date.now();
+        this.lastPongAt = Date.now();
+        this.missedPings = 0;
+
         const evType = upsertEvent?.type;
         const msgList = upsertEvent?.messages || [];
         recordUpsert({
@@ -540,7 +683,16 @@ class WhatsAppSession {
         if (evType !== "notify" && evType !== "append") return;
 
         for (const m of msgList) {
-          const isSelfChat = m.key?.remoteJid && (m.key.remoteJid === this.sock?.user?.id || m.key.remoteJid.split("@")[0].split(":")[0] === this.connectedUser?.phone);
+          try {
+          const remoteBase = m.key?.remoteJid ? m.key.remoteJid.split("@")[0].split(":")[0] : "";
+          const altBase = m.key?.remoteJidAlt ? m.key.remoteJidAlt.split("@")[0].split(":")[0] : "";
+          const isSelfChat = Boolean(
+            m.key?.remoteJid && (
+              m.key.remoteJid === this.sock?.user?.id ||
+              (this.connectedUser?.phone && (remoteBase === this.connectedUser.phone || altBase === this.connectedUser.phone)) ||
+              (this.connectedUser?.lid && (remoteBase === this.connectedUser.lid || altBase === this.connectedUser.lid))
+            )
+          );
           if (m.key?.fromMe) {
             if (!isSelfChat) {
               recordUpsert({ session: this.id, step: "skipped_from_me", id: m.key?.id, jid: m.key?.remoteJid });
@@ -550,6 +702,10 @@ class WhatsAppSession {
               recordUpsert({ session: this.id, step: "skipped_cached_outbound", id: m.key?.id });
               continue;
             }
+          }
+          if (m.key?.id && !markMessageProcessed(m.key.id)) {
+            recordUpsert({ session: this.id, step: "skipped_duplicate", id: m.key?.id });
+            continue;
           }
           if (m.key?.id && m.message) saveMessageToCache(m.key.id, m.message);
           const jid = m.key?.remoteJid;
@@ -744,9 +900,9 @@ class WhatsAppSession {
           // Simpan creds sebelum proses async untuk mengamankan state ratchet terbaru
           try { await saveCreds(); } catch {}
 
-          // Kirim indikator sedang mengetik
+          // Kirim indikator sedang mengetik (dengan timeout singkat agar tidak pernah macet)
           try {
-            await this.sock.sendPresenceUpdate("composing", targetJid);
+            await withTimeout(this.sock.sendPresenceUpdate("composing", targetJid), 8000, "Composing");
           } catch {}
 
           // Teruskan ke Cloudflare Worker AI Bot
@@ -771,7 +927,7 @@ class WhatsAppSession {
 
           // Hentikan indikator mengetik
           try {
-            await this.sock.sendPresenceUpdate("paused", targetJid);
+            await withTimeout(this.sock.sendPresenceUpdate("paused", targetJid), 6000, "Paused");
           } catch {}
 
           // Simpan creds kembali jika ada perubahan setelah pemanggilan worker
@@ -784,7 +940,7 @@ class WhatsAppSession {
               let fileBuffer = null;
 
               if (fileInfo.url) {
-                const fileResp = await fetch(fileInfo.url);
+                const fileResp = await fetch(fileInfo.url, { signal: AbortSignal.timeout(30000) });
                 if (fileResp.ok) {
                   fileBuffer = Buffer.from(await fileResp.arrayBuffer());
                 } else {
@@ -799,19 +955,17 @@ class WhatsAppSession {
                 const name = fileInfo.fileName || fileInfo.filename || "dokumen";
                 const caption = fileInfo.caption || workerRes.reply || "";
 
-                const sentFile = await this.sock.sendMessage(targetJid, {
+                await this.sendMessageSafe(targetJid, {
                   document: fileBuffer,
                   mimetype: mime,
                   fileName: name,
                   caption: caption
-                });
-                if (sentFile?.key?.id && sentFile.message) saveMessageToCache(sentFile.key.id, sentFile.message);
+                }, 40000);
                 try { await saveCreds(); } catch {}
                 recordUpsert({ session: this.id, step: "sent_file_to_wa", to: targetJid, file: name });
                 logger.info({ session: this.id, to: targetJid, file: name, bytes: fileBuffer.length }, `🎉 [${this.name}] Berkas fisik dokumen berhasil dikirim ke WhatsApp!`);
               } else if (workerRes.reply) {
-                const sentMsg = await this.sock.sendMessage(targetJid, { text: workerRes.reply });
-                if (sentMsg?.key?.id && sentMsg.message) saveMessageToCache(sentMsg.key.id, sentMsg.message);
+                const sentMsg = await this.sendMessageSafe(targetJid, { text: workerRes.reply });
                 try { await saveCreds(); } catch {}
                 recordUpsert({ session: this.id, step: "sent_to_wa", to: targetJid, msgId: sentMsg?.key?.id });
               }
@@ -820,16 +974,14 @@ class WhatsAppSession {
               recordUpsert({ session: this.id, step: "file_send_error", to: targetJid, err: fileErr.message });
               if (workerRes.reply) {
                 try {
-                  const sentFallback = await this.sock.sendMessage(targetJid, { text: workerRes.reply });
-                  if (sentFallback?.key?.id && sentFallback.message) saveMessageToCache(sentFallback.key.id, sentFallback.message);
+                  await this.sendMessageSafe(targetJid, { text: workerRes.reply });
                   try { await saveCreds(); } catch {}
                 } catch {}
               }
             }
           } else if (workerRes?.reply) {
             try {
-              const sentMsg = await this.sock.sendMessage(targetJid, { text: workerRes.reply });
-              if (sentMsg?.key?.id && sentMsg.message) saveMessageToCache(sentMsg.key.id, sentMsg.message);
+              const sentMsg = await this.sendMessageSafe(targetJid, { text: workerRes.reply });
               try { await saveCreds(); } catch {}
               recordUpsert({ session: this.id, step: "sent_to_wa", to: targetJid, msgId: sentMsg?.key?.id });
               logger.info({ session: this.id, to: targetJid }, `[${this.name}] Jawaban AI berhasil dikirim ke WhatsApp`);
@@ -840,6 +992,10 @@ class WhatsAppSession {
           } else {
             recordUpsert({ session: this.id, step: "no_reply_from_worker" });
             logger.warn({ session: this.id, workerRes }, `[${this.name}] Worker tidak mengembalikan reply untuk pesan WhatsApp`);
+          }
+          } catch (msgErr) {
+            logger.error({ session: this.id, err: msgErr?.message || String(msgErr), id: m?.key?.id }, `[${this.name}] Error saat memproses pesan masuk (dilewati dengan aman)`);
+            recordUpsert({ session: this.id, step: "msg_process_error", id: m?.key?.id, err: msgErr?.message || String(msgErr) });
           }
         }
       });
@@ -984,17 +1140,38 @@ app.get("/", (req, res) => {
  * Dedicated Keep-Alive Ping Endpoint
  */
 app.get("/ping", (req, res) => {
-  // Trigger presence on all connected sessions to maintain active state
+  const now = Date.now();
+  // Trigger presence pada sesi aktif & otomatis pulihkan sesi yang macet terputus
   for (const s of sessions.values()) {
     if (s.isConnected && s.sock) {
-      s.sock.sendPresenceUpdate("available").catch(() => {});
+      const wsState = s.getWsReadyState();
+      if (wsState !== null && wsState !== 1) {
+        logger.warn({ session: s.id, wsState }, `[${s.name}] /ping mendeteksi WebSocket mati (state=${wsState}), memulihkan...`);
+        s.stopKeepAlive();
+        s.isConnected = false;
+        s.connectionStatus = "reconnecting";
+        s.start();
+      } else {
+        withTimeout(s.sock.sendPresenceUpdate("available"), 8000, "Ping Presence").catch(() => {});
+      }
+    } else if (s.hasSavedSession() && !s.isConnected && !s.reconnectTimer && (now - (s.lastStartAt || 0)) > 60000) {
+      logger.warn({ session: s.id }, `[${s.name}] /ping mendeteksi sesi tersimpan terhenti >60 detik, memulihkan otomatis...`);
+      s.start();
     }
   }
   res.json({
     ok: true,
-    timestamp: Date.now(),
+    timestamp: now,
     uptime: Math.round(process.uptime()),
-    activeSessions: Array.from(sessions.values()).filter(s => s.isConnected).map(s => s.id)
+    activeSessions: Array.from(sessions.values()).filter(s => s.isConnected).map(s => s.id),
+    health: Array.from(sessions.values()).map(s => ({
+      id: s.id,
+      status: s.connectionStatus,
+      connected: s.isConnected,
+      wsReadyState: s.getWsReadyState(),
+      missedPings: s.missedPings || 0,
+      lastPongAgoSec: s.lastPongAt ? Math.round((now - s.lastPongAt) / 1000) : null
+    }))
   });
 });
 
@@ -1002,6 +1179,7 @@ app.get("/ping", (req, res) => {
  * Cek status detail WhatsApp (Semua sesi atau sesi spesifik ?session=bot2)
  */
 app.get("/status", requireSecret, (req, res) => {
+  const now = Date.now();
   const reqSession = req.query.session;
   if (reqSession && sessions.has(reqSession)) {
     const s = sessions.get(reqSession);
@@ -1016,6 +1194,9 @@ app.get("/status", requireSecret, (req, res) => {
       hasSavedSession: s.hasSavedSession(),
       waVersion: s.waVersion ? s.waVersion.join(".") : null,
       waVersionSource: s.waVersionSource || null,
+      wsReadyState: s.getWsReadyState(),
+      lastPongAgoSec: s.lastPongAt ? Math.round((now - s.lastPongAt) / 1000) : null,
+      missedPings: s.missedPings || 0,
       lastDisconnect: s.lastDisconnect
     });
   }
@@ -1030,6 +1211,9 @@ app.get("/status", requireSecret, (req, res) => {
     hasSavedSession: s.hasSavedSession(),
     waVersion: s.waVersion ? s.waVersion.join(".") : null,
     waVersionSource: s.waVersionSource || null,
+    wsReadyState: s.getWsReadyState(),
+    lastPongAgoSec: s.lastPongAt ? Math.round((now - s.lastPongAt) / 1000) : null,
+    missedPings: s.missedPings || 0,
     lastDisconnect: s.lastDisconnect
   }));
 
@@ -1349,8 +1533,46 @@ app.post("/restart", requireSecret, async (req, res) => {
 
 // Jalankan HTTP Server dan aktifkan semua sesi Baileys
 app.listen(PORT, () => {
-  logger.info(`🚀 WhatsApp Gateway (Multi-Session Anti-Logout) berjalan di port ${PORT}`);
+  logger.info(`🚀 WhatsApp Gateway (Multi-Session Anti-Logout & Anti-Zombie) berjalan di port ${PORT}`);
   for (const s of sessions.values()) {
     s.start();
   }
+
+  // Global Watchdog setiap 60 detik: tangkap sesi macet/zombie & jaga ukuran file log tetap ramping
+  setInterval(() => {
+    const now = Date.now();
+    for (const s of sessions.values()) {
+      try {
+        if (s.isConnected) {
+          const wsState = s.getWsReadyState();
+          const pongStaleMs = s.lastPongAt ? (now - s.lastPongAt) : 0;
+          if ((wsState !== null && wsState !== 1) || pongStaleMs > 180000) {
+            logger.warn({ session: s.id, wsState, pongStaleSec: Math.round(pongStaleMs / 1000) }, `🚨 [${s.name}] Watchdog mendeteksi koneksi zombie/idle macet, memulihkan otomatis...`);
+            s.stopKeepAlive();
+            s.isConnected = false;
+            s.connectionStatus = "reconnecting";
+            s.lastDisconnect = { statusCode: 408, message: "Watchdog zombie recovery", at: new Date().toISOString() };
+            s.start();
+          }
+        } else if (s.hasSavedSession() && !s.reconnectTimer && (now - (s.lastStartAt || 0)) > 75000) {
+          logger.warn({ session: s.id }, `🚨 [${s.name}] Watchdog mendeteksi sesi tersimpan tidak aktif >75 detik, menyambungkan ulang...`);
+          s.start();
+        }
+      } catch (wErr) {
+        logger.debug({ session: s.id, err: wErr.message }, "Watchdog tick warning");
+      }
+    }
+
+    // Potong otomatis gateway.log jika melebihi 2 MB agar penyimpanan HP tidak penuh
+    try {
+      const logPath = path.join(__dirname, "gateway.log");
+      if (fs.existsSync(logPath)) {
+        const stat = fs.statSync(logPath);
+        if (stat.size > 2 * 1024 * 1024) {
+          const buf = fs.readFileSync(logPath);
+          fs.writeFileSync(logPath, buf.slice(-256 * 1024));
+        }
+      }
+    } catch {}
+  }, 60000);
 });

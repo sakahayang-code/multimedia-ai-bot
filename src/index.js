@@ -5156,11 +5156,14 @@ async function sendAdminWhatsAppMenu(env, chatId) {
       if (s.connected) {
         const phone = s.user?.phone || "Aktif";
         const userName = s.user?.name || "WhatsApp Bot";
+        const pongLine = typeof s.lastPongAgoSec === "number"
+          ? `\n• Kesehatan Sinyal: ${s.lastPongAgoSec <= 120 ? "💚 Stabil" : "🟠 Lambat"} (ping ${s.lastPongAgoSec} dtk lalu)`
+          : "";
         sessionDetails.push(
           `🤖 *${i + 1}. ${sName}* (\`${sId}\`)\n` +
           `• Status: 🟢 *TERHUBUNG*\n` +
           `• Nomor: \`+${phone}\`\n` +
-          `• Akun: ${userName}`
+          `• Akun: ${userName}${pongLine}`
         );
         actionRows.push([{ text: `🔌 Logout ${sName}`, callback_data: `wa_disconnect_${sId}` }]);
       } else {
@@ -5204,7 +5207,7 @@ async function sendAdminWhatsAppMenu(env, chatId) {
       ...actionRows,
       [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }],
       [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
-      [{ text: "🛠️ Perbaiki Sesi Pesan", callback_data: "wa_repair_session" }],
+      [{ text: "🔁 Restart Koneksi WA", callback_data: "wa_restart_session" }, { text: "🛠️ Perbaiki Sesi Pesan", callback_data: "wa_repair_session" }],
       [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }, { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
     ];
@@ -8066,6 +8069,53 @@ async function handleCallbackQuery(env, query) {
       await sendText(env, chatId,
         `⚠️ Belum dapat menghubungi gateway: ${e.message}\n\n` +
         "Pastikan Termux di HP Anda sedang berjalan."
+      );
+    }
+    return;
+  }
+
+  // Restart lembut koneksi WebSocket WhatsApp tanpa logout / scan QR ulang
+  if (data === "wa_restart_session") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id, "Menyegarkan koneksi WhatsApp...");
+    const config = await getWaGatewayConfig(env);
+    if (!config.url) {
+      await sendText(env, chatId, "URL gateway belum dikonfigurasi.");
+      return;
+    }
+    try {
+      const resp = await fetch(`${config.url.replace(/\/$/, "")}/restart`, {
+        method: "POST",
+        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" },
+        signal: AbortSignal.timeout(10000)
+      });
+      const resJson = await resp.json().catch(() => ({}));
+      if (resJson.ok) {
+        await sendText(env, chatId,
+          "🔁 *Koneksi WhatsApp Sedang Disegarkan!*\n\n" +
+          "Socket WhatsApp di Termux sedang dibuka ulang secara bersih (tanpa logout / tanpa scan QR ulang).\n" +
+          "Tunggu 5–10 detik lalu klik *🔄 Refresh Status*.",
+          {
+            parse_mode: "Markdown",
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }],
+                [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+              ]
+            }
+          }
+        );
+      } else {
+        await sendText(env, chatId, `⚠️ Gateway merespons: ${resJson.error || "Gagal merestart koneksi"}`);
+      }
+    } catch (e) {
+      await sendText(env, chatId,
+        `⚠️ Belum dapat menghubungi gateway: ${e.message}\n\n` +
+        "Pastikan Termux di HP Anda sedang aktif (jalankan `bash ~/wa-gateway/start.sh`).",
+        { parse_mode: "Markdown" }
       );
     }
     return;
@@ -15267,23 +15317,64 @@ fi
 cat <<'DAEMON' > ~/wa-gateway/daemon.sh
 #!/data/data/com.termux/files/usr/bin/bash
 LAST_REG=""
+NODE_FAILS=0
+TUNNEL_FAILS=0
+TICK=0
 while true; do
   sleep 15
-  if ! curl -s --max-time 2 http://127.0.0.1:7860/ping > /dev/null && ! pgrep -f "node.*index.js" > /dev/null; then
-    nohup node ~/wa-gateway/index.js >> ~/wa-gateway/gateway.log 2>&1 &
+  TICK=$((TICK + 1))
+
+  # 1. Pastikan node index.js benar-benar responsif (bukan hanya hidup tapi macet/hang)
+  if curl -s --max-time 4 http://127.0.0.1:7860/ping > /dev/null; then
+    NODE_FAILS=0
+  else
+    NODE_FAILS=$((NODE_FAILS + 1))
+    if ! pgrep -f "node.*index.js" > /dev/null || [ "$NODE_FAILS" -ge 3 ]; then
+      pkill -f "node.*index.js" 2>/dev/null || true
+      sleep 1
+      nohup node ~/wa-gateway/index.js >> ~/wa-gateway/gateway.log 2>&1 &
+      NODE_FAILS=0
+    fi
   fi
+
+  # 2. Pastikan cloudflared tunnel berjalan & URL publiknya benar-benar aktif (anti-tunnel zombie saat ganti WiFi/4G)
   if ! pgrep -f "cloudflared tunnel" > /dev/null; then
     rm -f ~/wa-gateway/tunnel.log
     nohup cloudflared tunnel --url http://127.0.0.1:7860 > ~/wa-gateway/tunnel.log 2>&1 &
+    TUNNEL_FAILS=0
     sleep 6
   fi
+
   CURR_URL=$(grep -o 'https://[-a-zA-Z0-9@:%._\\+~#=]*\\.trycloudflare\\.com' ~/wa-gateway/tunnel.log | tail -n 1 || true)
   if [ -n "$CURR_URL" ] && [ "$CURR_URL" != "$LAST_REG" ]; then
     LAST_REG="$CURR_URL"
-    curl -s -X POST "${url.origin}/whatsapp/webhook" \\
+    TUNNEL_FAILS=0
+    curl -s --max-time 10 -X POST "${url.origin}/whatsapp/webhook" \\
       -H "Content-Type: application/json" \\
       -H "x-gateway-secret: multimedia-wa-secret-2026" \\
       -d "{\\"event\\":\\"register_gateway\\",\\"url\\":\\"$CURR_URL\\"}" > /dev/null 2>&1 || true
+  fi
+
+  # Setiap ~60 detik cek kesehatan tunnel publik saat node lokal sehat
+  if [ $((TICK % 4)) -eq 0 ] && [ -n "$CURR_URL" ] && [ "$NODE_FAILS" -eq 0 ]; then
+    if curl -s --max-time 6 "$CURR_URL/ping" > /dev/null; then
+      TUNNEL_FAILS=0
+    else
+      TUNNEL_FAILS=$((TUNNEL_FAILS + 1))
+      if [ "$TUNNEL_FAILS" -ge 3 ]; then
+        pkill -f "cloudflared tunnel" 2>/dev/null || true
+        rm -f ~/wa-gateway/tunnel.log
+        nohup cloudflared tunnel --url http://127.0.0.1:7860 > ~/wa-gateway/tunnel.log 2>&1 &
+        LAST_REG=""
+        TUNNEL_FAILS=0
+        sleep 6
+      fi
+    fi
+  fi
+
+  # Segarkan wake-lock setiap ~5 menit agar Android tidak menidurkan Termux
+  if [ $((TICK % 20)) -eq 0 ]; then
+    termux-wake-lock 2>/dev/null || true
   fi
 done
 DAEMON
