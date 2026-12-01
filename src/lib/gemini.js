@@ -16,6 +16,21 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+function isAuthError(error) {
+  const status = Number(error?.status || 0);
+  const msg = String(error?.message || "");
+  if (status === 401) return true;
+  if (status === 403 && /api.?key|permission|credentials|unregistered/i.test(msg)) return true;
+  if (/API_KEY_INVALID|API key not valid|invalid api key/i.test(msg)) return true;
+  return false;
+}
+
+function isThinkingConfigError(error) {
+  const status = Number(error?.status || 0);
+  const msg = String(error?.message || "");
+  return status === 400 && /thinking|thinkingConfig|thinkingLevel|unknown name/i.test(msg);
+}
+
 function isTemporaryError(error) {
   return (
     [429, 500, 502, 503, 504, 524].includes(error.status) ||
@@ -23,6 +38,73 @@ function isTemporaryError(error) {
       error.message || ""
     )
   );
+}
+
+// Cache ringan di memori Worker (per isolate) agar model yang terbukti sehat diprioritaskan
+// dan model live dari Google API ditemukan otomatis jika model statis berubah/deprecated.
+let cachedWorkingModel = { name: "", verifiedAt: 0 };
+let cachedDiscoveredModels = { models: [], fetchedAt: 0 };
+const WORKING_MODEL_TTL_MS = 15 * 60 * 1000;
+const DISCOVERED_MODELS_TTL_MS = 60 * 60 * 1000;
+
+async function discoverGeminiModels(apiKey) {
+  if (
+    cachedDiscoveredModels.models.length > 0 &&
+    (Date.now() - cachedDiscoveredModels.fetchedAt) < DISCOVERED_MODELS_TTL_MS
+  ) {
+    return cachedDiscoveredModels.models;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const response = await fetch(
+      "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
+      {
+        method: "GET",
+        headers: { "x-goog-api-key": apiKey },
+        signal: controller.signal
+      }
+    );
+    if (!response.ok) return [];
+    const data = await response.json().catch(() => null);
+    const list = Array.isArray(data?.models) ? data.models : [];
+
+    const scored = [];
+    for (const m of list) {
+      const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+      if (!methods.includes("generateContent")) continue;
+      const name = String(m.name || "").replace(/^models\//, "").trim();
+      if (!name || !name.startsWith("gemini-")) continue;
+      if (/(embedding|imagen|veo|tts|audio|live|robotics|computer-use|aqa|bison|gecko|learnlm|image-generation)/i.test(name)) {
+        continue;
+      }
+
+      let score = 0;
+      if (name.includes("flash-lite")) score += 40;
+      else if (name.includes("flash")) score += 50;
+      else if (name.includes("pro")) score += 20;
+
+      const verMatch = name.match(/gemini-(\d+)(?:\.(\d+))?/i);
+      if (verMatch) {
+        score += Number(verMatch[1]) * 10 + Number(verMatch[2] || 0);
+      }
+      if (/(preview|exp|experimental|001|002)/i.test(name)) score -= 8;
+      if (name.endsWith("-latest")) score += 5;
+
+      scored.push({ name, score });
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    const topModels = scored.slice(0, 5).map(item => item.name);
+    if (topModels.length > 0) {
+      cachedDiscoveredModels = { models: topModels, fetchedAt: Date.now() };
+    }
+    return topModels;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export const ROLE_CONFIG = {
@@ -172,9 +254,11 @@ export async function validateGeminiKey(apiKey) {
   if (key.length < 15) {
     return { ok: false, error: "Format API Key tidak valid atau terlalu pendek." };
   }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
   try {
     const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`;
-    const response = await fetch(url);
+    const response = await fetch(url, { signal: controller.signal });
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
       const message = data?.error?.message || `Google API error (${response.status})`;
@@ -182,19 +266,23 @@ export async function validateGeminiKey(apiKey) {
     }
     return { ok: true };
   } catch (e) {
-    return { ok: false, error: e.message || "Gagal menghubungi server Google." };
+    return { ok: false, error: e.name === "AbortError" ? "Timeout menghubungi server Google." : (e.message || "Gagal menghubungi server Google.") };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-async function requestGemini(env, model, contents, apiKey) {
+async function requestGemini(env, model, contents, apiKey, opts = {}) {
+  const timeoutMs = Number(opts.timeoutMs || 16000);
+  const disableThinking = Boolean(opts.disableThinking);
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 35000);
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
   const isGemini3or4 = String(model).includes("3.") || String(model).includes("4.");
   const generationConfig = {
     temperature: 0.7,
-    maxOutputTokens: 1800,
-    ...(isGemini3or4 ? { thinkingConfig: { thinkingLevel: "low" } } : {})
+    maxOutputTokens: Number(opts.maxOutputTokens || 1800),
+    ...(isGemini3or4 && !disableThinking ? { thinkingConfig: { thinkingLevel: "low" } } : {})
   };
 
   try {
@@ -233,16 +321,37 @@ async function requestGemini(env, model, contents, apiKey) {
         data?.error?.message || `Gemini API error ${response.status}`
       );
       error.status = response.status;
+      if (isThinkingConfigError(error) && !disableThinking) {
+        clearTimeout(timeoutId);
+        return await requestGemini(env, model, contents, apiKey, {
+          ...opts,
+          disableThinking: true,
+          timeoutMs: Math.min(timeoutMs, 14000)
+        });
+      }
       throw error;
     }
 
-    const answer = (data.candidates?.[0]?.content?.parts || [])
-      .map(part => part.text || "")
+    const candidate = data.candidates?.[0];
+    const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+    const visibleParts = parts.filter(part => !part?.thought && typeof part?.text === "string");
+    const chosenParts = visibleParts.length > 0 ? visibleParts : parts;
+    const answer = chosenParts
+      .map(part => part?.text || "")
       .join("\n")
       .trim();
 
     if (!answer) {
-      throw new Error("AI tidak mengembalikan jawaban.");
+      const blockReason = data?.promptFeedback?.blockReason || candidate?.finishReason || "";
+      if (/SAFETY|PROHIBITED|BLOCKLIST|RECITATION/i.test(String(blockReason))) {
+        const blockErr = new Error(`Permintaan dibatasi oleh filter keamanan AI (${blockReason}).`);
+        blockErr.status = 422;
+        blockErr.isContentBlocked = true;
+        throw blockErr;
+      }
+      const emptyErr = new Error("AI tidak mengembalikan jawaban.");
+      emptyErr.status = 502;
+      throw emptyErr;
     }
 
     return answer;
@@ -263,9 +372,8 @@ export async function askGemini(
   options = {}
 ) {
   const { prompt, history = [], memory = "", media = null, apiKey = null, role = "general", timezone = "Asia/Jakarta", systemPrompt = null } = options;
-  const primaryModel = env.GEMINI_MODEL || "gemini-3.5-flash-lite";
-  const fallbackModel =
-    env.GEMINI_FALLBACK_MODEL || "gemini-3.8-flash";
+  const primaryModel = String(env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
+  const fallbackModel = String(env.GEMINI_FALLBACK_MODEL || "gemini-3.8-flash").trim();
 
   const activeKey = apiKey || (await getActiveGeminiKey(env));
   if (!activeKey) {
@@ -329,14 +437,14 @@ export async function askGemini(
       ""
     ).trim();
     if (!text) continue;
-    const role = (item.role === "model" || item.role === "assistant" || item.role === "bot") ? "model" : "user";
+    const itemRole = (item.role === "model" || item.role === "assistant" || item.role === "bot") ? "model" : "user";
 
     // Pastikan tidak ada dua role berurutan yang sama (aturan Gemini API)
-    if (sanitizedHistory.length > 0 && sanitizedHistory[sanitizedHistory.length - 1].role === role) {
+    if (sanitizedHistory.length > 0 && sanitizedHistory[sanitizedHistory.length - 1].role === itemRole) {
       sanitizedHistory[sanitizedHistory.length - 1].parts[0].text += `\n\n${text}`;
     } else {
       sanitizedHistory.push({
-        role,
+        role: itemRole,
         parts: [{ text }]
       });
     }
@@ -361,50 +469,87 @@ export async function askGemini(
     }
   ];
 
-  const models = [
-    { name: primaryModel, attempts: 2 },
-    ...(fallbackModel !== primaryModel
-      ? [{ name: fallbackModel, attempts: 1 }]
-      : [])
-  ];
+  // Susun rantai model resilien: prioritaskan model sehat ter-cache (15 menit), lalu primary, fallback, & model stabil Google
+  const candidateModels = [];
+  const pushModel = (m) => {
+    const clean = String(m || "").trim().replace(/^models\//, "");
+    if (clean && !candidateModels.includes(clean)) candidateModels.push(clean);
+  };
+  if (
+    cachedWorkingModel.name &&
+    (Date.now() - cachedWorkingModel.verifiedAt) < WORKING_MODEL_TTL_MS
+  ) {
+    pushModel(cachedWorkingModel.name);
+  }
+  pushModel(primaryModel);
+  pushModel(fallbackModel);
+  pushModel("gemini-2.5-flash");
+  pushModel("gemini-2.5-flash-lite");
+  pushModel("gemini-2.0-flash");
 
+  const startedAt = Date.now();
+  const MAX_TOTAL_BUDGET_MS = 32000;
+  const triedModels = new Set();
   let lastError;
 
-  for (let modelIndex = 0; modelIndex < models.length; modelIndex++) {
-    const model = models[modelIndex];
+  const tryModelList = async (list) => {
+    for (let idx = 0; idx < list.length; idx++) {
+      const modelName = list[idx];
+      if (triedModels.has(modelName)) continue;
 
-    for (let attempt = 1; attempt <= model.attempts; attempt++) {
+      const elapsed = Date.now() - startedAt;
+      if (triedModels.size > 0 && elapsed >= MAX_TOTAL_BUDGET_MS) {
+        console.warn(`Gemini total budget exceeded (${elapsed}ms), stopping fallback chain.`);
+        break;
+      }
+
+      triedModels.add(modelName);
+      const remaining = Math.max(8000, MAX_TOTAL_BUDGET_MS - elapsed);
+      const timeoutMs = Math.min(remaining, triedModels.size === 1 ? 16000 : (triedModels.size === 2 ? 14000 : 12000));
+
       try {
-        console.log(
-          `Gemini request: ${model.name}, role: ${selectedRole.id}, attempt ${attempt}`
-        );
-
-        return await requestGemini(env, model.name, contents, activeKey);
-
+        console.log(`Gemini request: ${modelName}, role: ${selectedRole.id}, timeout: ${timeoutMs}ms`);
+        const answer = await requestGemini(env, modelName, contents, activeKey, { timeoutMs });
+        cachedWorkingModel = { name: modelName, verifiedAt: Date.now() };
+        return answer;
       } catch (error) {
         lastError = error;
+        if (cachedWorkingModel.name === modelName) {
+          cachedWorkingModel = { name: "", verifiedAt: 0 };
+        }
 
         console.error("Gemini request failed:", JSON.stringify({
-          model: model.name,
-          attempt,
+          model: modelName,
           status: error.status || null,
           message: error.message
         }));
 
-        if (!isTemporaryError(error)) {
+        if (isAuthError(error)) {
           throw error;
         }
+        if (error.isContentBlocked) {
+          return "Maaf, permintaan ini tidak dapat diproses karena kebijakan keamanan konten AI.";
+        }
 
-        if (attempt < model.attempts) {
-          await sleep(500 * Math.pow(2, attempt - 1));
+        if (isTemporaryError(error) && (Date.now() - startedAt) < 12000) {
+          await sleep(300);
         }
       }
     }
+    return null;
+  };
 
-    if (modelIndex < models.length - 1) {
-      console.warn(
-        `Primary model unavailable. Switching to ${fallbackModel}`
-      );
+  const staticResult = await tryModelList(candidateModels);
+  if (staticResult !== null) return staticResult;
+
+  // Jika semua model statis gagal (mis. 404 karena deprecate) & masih ada waktu, auto-discover model aktif dari Google API
+  if ((Date.now() - startedAt) < 26000) {
+    const discovered = await discoverGeminiModels(activeKey);
+    const freshModels = discovered.filter(m => !triedModels.has(m)).slice(0, 2);
+    if (freshModels.length > 0) {
+      console.warn(`Static Gemini models failed. Trying discovered models: ${freshModels.join(", ")}`);
+      const discoveredResult = await tryModelList(freshModels);
+      if (discoveredResult !== null) return discoveredResult;
     }
   }
 

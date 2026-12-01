@@ -39,6 +39,12 @@ const WORKER_WEBHOOK_URL = process.env.WORKER_WEBHOOK_URL || "https://multimedia
 
 const logger = pino({ level: process.env.LOG_LEVEL || "info" });
 
+// Helper normalisasi base ID (hapus @s.whatsapp.net / @lid dan :device) agar perbandingan JID/LID selalu akurat
+function extractJidBase(jid) {
+  if (!jid) return "";
+  return String(jid).split("@")[0].split(":")[0].trim();
+}
+
 // In-memory cache pesan untuk menjawab retry request enkripsi (mencegah "Menunggu pesan ini / Waiting for this message")
 const messageCache = new Map();
 function saveMessageToCache(keyId, message) {
@@ -50,31 +56,99 @@ function saveMessageToCache(keyId, message) {
   }
 }
 
+// Daftar ID pesan keluar yang BENAR-BENAR dikirim oleh bot ini (terpisah dari messageCache inbound!)
+// Mencegah pesan self-chat pengguna sendiri salah terdeteksi sebagai echo balasan bot.
+const botOutboundIds = new Set();
+function markBotOutbound(keyId) {
+  if (!keyId) return;
+  botOutboundIds.add(keyId);
+  if (botOutboundIds.size > 3000) {
+    const oldest = botOutboundIds.values().next().value;
+    botOutboundIds.delete(oldest);
+  }
+}
+
 // In-memory mapping JID Phone <-> LID untuk resolusi routing pesan keluar yang konsisten (mencegah session mismatch)
 const phoneToLid = new Map();
 const lidToPhone = new Map();
 
-// Cache nama grup WhatsApp (TTL 30 menit) untuk AI Radar pemantauan pasif
+// Cache nama grup WhatsApp (TTL 6 jam, diisi pasif dari event Baileys + cooldown IQ 15 detik agar anti rate-limit WA)
 const groupMetaCache = new Map();
+const groupMetaInFlight = new Map();
+const GROUP_META_TTL_MS = 6 * 60 * 60 * 1000;
+const GROUP_META_IQ_COOLDOWN_MS = 15000;
+let lastGroupMetaIqAt = 0;
+
+function cacheGroupName(groupJid, subject) {
+  if (!groupJid || !String(groupJid).endsWith("@g.us")) return;
+  const cleanSubject = String(subject || "").trim();
+  if (!cleanSubject) return;
+  groupMetaCache.set(groupJid, { subject: cleanSubject, fetchedAt: Date.now() });
+  if (groupMetaCache.size > 600) {
+    const first = groupMetaCache.keys().next().value;
+    groupMetaCache.delete(first);
+  }
+}
+
 async function resolveGroupName(sock, groupJid) {
   if (!groupJid) return "Grup WhatsApp";
   const cached = groupMetaCache.get(groupJid);
-  if (cached && (Date.now() - cached.fetchedAt) < 30 * 60 * 1000) {
+  if (cached && (Date.now() - cached.fetchedAt) < GROUP_META_TTL_MS) {
     return cached.subject;
   }
-  try {
-    if (sock && typeof sock.groupMetadata === "function") {
-      const meta = await withTimeout(sock.groupMetadata(groupJid), 5000, "groupMetadata");
-      const subject = (meta?.subject || "").trim() || groupJid.split("@")[0];
-      groupMetaCache.set(groupJid, { subject, fetchedAt: Date.now() });
-      if (groupMetaCache.size > 500) {
-        const first = groupMetaCache.keys().next().value;
-        groupMetaCache.delete(first);
+  if (groupMetaInFlight.has(groupJid)) {
+    return groupMetaInFlight.get(groupJid);
+  }
+  // Cegah banjir IQ groupMetadata yang bisa memicu disconnect 428/503 dari server WhatsApp
+  if ((Date.now() - lastGroupMetaIqAt) < GROUP_META_IQ_COOLDOWN_MS) {
+    return cached?.subject || extractJidBase(groupJid) || "Grup WhatsApp";
+  }
+  const lookupPromise = (async () => {
+    try {
+      if (sock && typeof sock.groupMetadata === "function") {
+        lastGroupMetaIqAt = Date.now();
+        const meta = await withTimeout(sock.groupMetadata(groupJid), 4500, "groupMetadata");
+        const subject = (meta?.subject || "").trim() || extractJidBase(groupJid);
+        cacheGroupName(groupJid, subject);
+        return subject;
       }
-      return subject;
-    }
-  } catch {}
-  return cached?.subject || groupJid.split("@")[0];
+    } catch {}
+    return cached?.subject || extractJidBase(groupJid) || "Grup WhatsApp";
+  })().finally(() => {
+    groupMetaInFlight.delete(groupJid);
+  });
+  groupMetaInFlight.set(groupJid, lookupPromise);
+  return lookupPromise;
+}
+
+// Antrean terbatas untuk penerusan AI Radar agar grup sangat ramai tidak pernah membebani Termux/Worker
+const MAX_CONCURRENT_RADAR = 2;
+const MAX_RADAR_QUEUE = 15;
+let radarInFlight = 0;
+const radarQueue = [];
+
+function enqueueRadarTask(taskFn) {
+  if (radarQueue.length >= MAX_RADAR_QUEUE) {
+    radarQueue.shift(); // buang item terlama saat banjir spam grup
+  }
+  radarQueue.push(taskFn);
+  drainRadarQueue();
+}
+
+function drainRadarQueue() {
+  while (radarInFlight < MAX_CONCURRENT_RADAR && radarQueue.length > 0) {
+    const fn = radarQueue.shift();
+    radarInFlight++;
+    Promise.resolve()
+      .then(fn)
+      .catch((err) => {
+        logger.debug({ err: err?.message }, "Radar queued task warning");
+      })
+      .finally(() => {
+        radarInFlight = Math.max(0, radarInFlight - 1);
+        drainRadarQueue();
+      });
+  }
 }
 
 // In-memory retry counter cache (diperlukan Baileys untuk menangani retry receipt enkripsi E2EE)
@@ -140,14 +214,17 @@ process.on("uncaughtException", (err) => {
 });
 
 /**
- * Notifikasi event ke Cloudflare Worker Webhook (dengan retry otomatis pada gangguan jaringan seluler)
+ * Notifikasi event ke Cloudflare Worker Webhook (dengan retry cerdas pada gangguan jaringan seluler)
  */
 async function notifyWorker(eventData) {
-  if (!WORKER_WEBHOOK_URL) return null;
-  const maxAttempts = eventData?.event === "message" ? 2 : 1;
-  const timeoutMs = eventData?.event === "message" ? 45000 : 25000;
+  if (!WORKER_WEBHOOK_URL) return { ok: false, _workerError: "WORKER_WEBHOOK_URL tidak dikonfigurasi" };
+  const isPrivateMsg = eventData?.event === "message";
+  const maxAttempts = isPrivateMsg ? 2 : 1;
+  const timeoutMs = isPrivateMsg ? 38000 : 20000;
+  let lastErrMsg = "Worker tidak merespons";
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const attemptStart = Date.now();
     try {
       const res = await fetch(WORKER_WEBHOOK_URL, {
         method: "POST",
@@ -159,18 +236,28 @@ async function notifyWorker(eventData) {
         signal: AbortSignal.timeout(timeoutMs)
       });
       if (res.ok) {
-        return await res.json().catch(() => ({}));
+        const parsed = await res.json().catch(() => ({}));
+        return parsed || {};
       }
+      const errBody = await res.text().catch(() => "");
+      lastErrMsg = `HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 100)}` : ""}`;
       logger.warn({ status: res.status, event: eventData.event, session: eventData.session, attempt }, "Worker webhook returned non-200 status");
       if (res.status < 500) break;
     } catch (err) {
-      logger.error({ err: err.message, event: eventData.event, session: eventData.session, attempt }, "Gagal menghubungi Worker Webhook");
+      lastErrMsg = err?.name === "TimeoutError" || err?.name === "AbortError"
+        ? `Timeout menghubungi Worker (${Math.round(timeoutMs / 1000)}d)`
+        : (err?.message || "Gagal koneksi jaringan ke Worker");
+      logger.error({ err: lastErrMsg, event: eventData.event, session: eventData.session, attempt }, "Gagal menghubungi Worker Webhook");
     }
-    if (attempt < maxAttempts) {
-      await new Promise(r => setTimeout(r, 2000));
+    const elapsed = Date.now() - attemptStart;
+    // Hanya retry jika gagal cepat (< 14 detik, mis. glitch TCP/502). Jangan kirim ulang jika sudah timeout penuh!
+    if (attempt < maxAttempts && elapsed < 14000) {
+      await new Promise(r => setTimeout(r, 1500));
+    } else {
+      break;
     }
   }
-  return null;
+  return { ok: false, _workerError: lastErrMsg };
 }
 
 // ==========================================
@@ -393,7 +480,10 @@ class WhatsAppSession {
       try {
         if (!this.sock) throw new Error("Socket WhatsApp belum aktif");
         const sent = await withTimeout(this.sock.sendMessage(targetJid, content), timeoutMs, "sendMessage");
-        if (sent?.key?.id && sent.message) saveMessageToCache(sent.key.id, sent.message);
+        if (sent?.key?.id) {
+          markBotOutbound(sent.key.id);
+          if (sent.message) saveMessageToCache(sent.key.id, sent.message);
+        }
         this.lastPongAt = Date.now();
         this.missedPings = 0;
         return sent;
@@ -519,6 +609,32 @@ class WhatsAppSession {
           this.debounceBackupCreds();
         } catch (e) {
           logger.warn({ session: this.id, err: e.message }, "saveCreds warning");
+        }
+      });
+
+      // Isi cache nama grup secara pasif (0 biaya IQ ke server WhatsApp) agar Radar tidak memicu rate-limit
+      this.sock.ev.on("groups.update", (updates) => {
+        if (myToken !== this.sockToken || !Array.isArray(updates)) return;
+        for (const g of updates) {
+          if (g?.id && g?.subject) cacheGroupName(g.id, g.subject);
+        }
+      });
+      this.sock.ev.on("groups.upsert", (groups) => {
+        if (myToken !== this.sockToken || !Array.isArray(groups)) return;
+        for (const g of groups) {
+          if (g?.id && g?.subject) cacheGroupName(g.id, g.subject);
+        }
+      });
+      this.sock.ev.on("chats.upsert", (chats) => {
+        if (myToken !== this.sockToken || !Array.isArray(chats)) return;
+        for (const c of chats) {
+          if (c?.id && c?.name && String(c.id).endsWith("@g.us")) cacheGroupName(c.id, c.name);
+        }
+      });
+      this.sock.ev.on("messaging-history.set", (hist) => {
+        if (myToken !== this.sockToken || !hist) return;
+        for (const c of (hist.chats || [])) {
+          if (c?.id && c?.name && String(c.id).endsWith("@g.us")) cacheGroupName(c.id, c.name);
         }
       });
 
@@ -661,13 +777,25 @@ class WhatsAppSession {
           // Aktifkan presence keep-alive otomatis
           this.startKeepAlive();
 
-          const phone = (this.sock.user?.id || "").split(":")[0] || (this.sock.user?.id || "").split("@")[0];
-          const lid = (this.sock.user?.lid || "").split(":")[0] || (this.sock.user?.lid || "").split("@")[0];
+          const rawUserId = this.sock.user?.id || state.creds?.me?.id || "";
+          const rawUserLid = this.sock.user?.lid || state.creds?.me?.lid || "";
+          const phone = extractJidBase(rawUserId);
+          let lid = extractJidBase(rawUserLid);
+          if (!lid && phone && this.sock.signalRepository?.lidMapping?.getLIDForPN) {
+            try {
+              const mappedLid = await withTimeout(
+                this.sock.signalRepository.lidMapping.getLIDForPN(`${phone}@s.whatsapp.net`),
+                3000,
+                "getLIDForPN"
+              );
+              if (mappedLid) lid = extractJidBase(mappedLid);
+            } catch {}
+          }
           this.connectedUser = {
-            id: this.sock.user?.id,
+            id: rawUserId || undefined,
             phone,
             lid,
-            name: this.sock.user?.name || this.name
+            name: this.sock.user?.name || state.creds?.me?.name || this.name
           };
 
           logger.info({ session: this.id, connectedUser: this.connectedUser }, `🎉 [${this.name}] WhatsApp berhasil terhubung & stabil! (+${phone})`);
@@ -678,8 +806,8 @@ class WhatsAppSession {
             sessionName: this.name,
             phone,
             lid,
-            id: this.sock.user?.id,
-            name: this.sock.user?.name || this.name
+            id: rawUserId,
+            name: this.connectedUser.name
           });
 
           // Backup kredensial ke D1 saat koneksi berhasil dibuka
@@ -715,13 +843,23 @@ class WhatsAppSession {
 
         for (const m of msgList) {
           try {
-          const remoteBase = m.key?.remoteJid ? m.key.remoteJid.split("@")[0].split(":")[0] : "";
-          const altBase = m.key?.remoteJidAlt ? m.key.remoteJidAlt.split("@")[0].split(":")[0] : "";
+          const remoteBase = extractJidBase(m.key?.remoteJid);
+          const altBase = extractJidBase(m.key?.remoteJidAlt);
+          const selfIds = new Set(
+            [
+              extractJidBase(this.connectedUser?.phone),
+              extractJidBase(this.connectedUser?.lid),
+              extractJidBase(this.sock?.user?.id),
+              extractJidBase(this.sock?.user?.lid),
+              extractJidBase(state.creds?.me?.id),
+              extractJidBase(state.creds?.me?.lid)
+            ].filter(Boolean)
+          );
           const isSelfChat = Boolean(
             m.key?.remoteJid && (
               m.key.remoteJid === this.sock?.user?.id ||
-              (this.connectedUser?.phone && (remoteBase === this.connectedUser.phone || altBase === this.connectedUser.phone)) ||
-              (this.connectedUser?.lid && (remoteBase === this.connectedUser.lid || altBase === this.connectedUser.lid))
+              (remoteBase && selfIds.has(remoteBase)) ||
+              (altBase && selfIds.has(altBase))
             )
           );
           if (m.key?.fromMe) {
@@ -729,7 +867,7 @@ class WhatsAppSession {
               recordUpsert({ session: this.id, step: "skipped_from_me", id: m.key?.id, jid: m.key?.remoteJid });
               continue;
             }
-            if (m.key?.id && messageCache.has(m.key.id)) {
+            if (m.key?.id && botOutboundIds.has(m.key.id)) {
               recordUpsert({ session: this.id, step: "skipped_cached_outbound", id: m.key?.id });
               continue;
             }
@@ -809,11 +947,11 @@ class WhatsAppSession {
             const msgKey = m.key;
             const msgTs = m.messageTimestamp;
 
-            // Jalankan non-blocking agar tidak pernah memperlambat balasan chat pribadi
-            (async () => {
+            // Jalankan lewat antrean terbatas non-blocking agar grup ramai tidak membebani Termux/Worker
+            enqueueRadarTask(async () => {
               const chatName = sourceType === "group"
                 ? await resolveGroupName(sockRef, jid)
-                : (m.pushName || jid.split("@")[0] || "Saluran WhatsApp");
+                : (m.pushName || extractJidBase(jid) || "Saluran WhatsApp");
 
               let radarImage = null;
               if (gIsImage && typeof downloadMediaMessage === "function") {
@@ -860,8 +998,6 @@ class WhatsAppSession {
                 image: radarImage || undefined,
                 timestamp: msgTs
               });
-            })().catch((rErr) => {
-              logger.debug({ session: sessId, err: rErr?.message }, "Radar async forward warning");
             });
             continue;
           }
@@ -981,14 +1117,18 @@ class WhatsAppSession {
                 key: m.key,
                 message: rawMsg
               };
-              const buffer = await downloadMediaMessage(
-                msgToDownload,
-                "buffer",
-                {},
-                {
-                  logger,
-                  reuploadRequest: this.sock?.updateMediaMessage ? this.sock.updateMediaMessage.bind(this.sock) : undefined
-                }
+              const buffer = await withTimeout(
+                downloadMediaMessage(
+                  msgToDownload,
+                  "buffer",
+                  {},
+                  {
+                    logger,
+                    reuploadRequest: this.sock?.updateMediaMessage ? this.sock.updateMediaMessage.bind(this.sock) : undefined
+                  }
+                ),
+                15000,
+                "PrivateImageDownload"
               );
               if (buffer && buffer.length > 0) {
                 const mime = (isImageMsg ? rawMsg.imageMessage?.mimetype : rawMsg.documentMessage?.mimetype) || "image/jpeg";
@@ -1054,7 +1194,11 @@ class WhatsAppSession {
 
           if (!realPhone && senderLid && this.sock.signalRepository?.lidMapping?.getPNForLID) {
             try {
-              const mappedPn = await this.sock.signalRepository.lidMapping.getPNForLID(jid);
+              const mappedPn = await withTimeout(
+                this.sock.signalRepository.lidMapping.getPNForLID(jid),
+                3000,
+                "getPNForLID"
+              );
               if (mappedPn) {
                 realPhone = mappedPn.split("@")[0].split(":")[0];
               }
@@ -1080,10 +1224,8 @@ class WhatsAppSession {
           // Simpan creds sebelum proses async untuk mengamankan state ratchet terbaru
           try { await saveCreds(); } catch {}
 
-          // Kirim indikator sedang mengetik (dengan timeout singkat agar tidak pernah macet)
-          try {
-            await withTimeout(this.sock.sendPresenceUpdate("composing", targetJid), 8000, "Composing");
-          } catch {}
+          // Kirim indikator sedang mengetik secara non-blocking agar tidak pernah menambah jeda 8 detik
+          withTimeout(this.sock.sendPresenceUpdate("composing", targetJid), 3000, "Composing").catch(() => {});
 
           // Teruskan ke Cloudflare Worker AI Bot
           recordUpsert({ session: this.id, step: "calling_worker", from: phone, realPhone, lid: senderLid, jid: targetJid, text: messageText, hasImage: !!imagePayload });
@@ -1106,12 +1248,17 @@ class WhatsAppSession {
             order: orderData || undefined,
             timestamp: m.messageTimestamp
           });
-          recordUpsert({ session: this.id, step: "worker_response", hasReply: Boolean(workerRes?.reply), replyLen: workerRes?.reply?.length, hasFile: Boolean(workerRes?.file) });
+          recordUpsert({
+            session: this.id,
+            step: workerRes?._workerError ? "worker_error" : "worker_response",
+            hasReply: Boolean(workerRes?.reply),
+            replyLen: workerRes?.reply?.length,
+            hasFile: Boolean(workerRes?.file),
+            err: workerRes?._workerError || undefined
+          });
 
-          // Hentikan indikator mengetik
-          try {
-            await withTimeout(this.sock.sendPresenceUpdate("paused", targetJid), 6000, "Paused");
-          } catch {}
+          // Hentikan indikator mengetik secara non-blocking
+          withTimeout(this.sock.sendPresenceUpdate("paused", targetJid), 3000, "Paused").catch(() => {});
 
           // Simpan creds kembali jika ada perubahan setelah pemanggilan worker
           try { await saveCreds(); } catch {}
@@ -1172,9 +1319,19 @@ class WhatsAppSession {
               recordUpsert({ session: this.id, step: "send_error", to: targetJid, err: sendErr.message });
               logger.error({ session: this.id, sendErr: sendErr.message, to: targetJid }, `[${this.name}] Gagal mengirim balasan ke WhatsApp`);
             }
+          } else if (workerRes?._workerError) {
+            logger.error({ session: this.id, err: workerRes._workerError }, `[${this.name}] Gagal memperoleh balasan dari Worker`);
+            // Jika pengguna secara eksplisit memanggil bot/AI, beri tahu kendala jaringan agar tidak diam tanpa respon
+            if (/^(?:\/|!)?(?:tanya\s*ai|menu|help|kuota|cek\s*kuota|topup|beli\s*kuota|katalog)\b/i.test(messageText.trim())) {
+              try {
+                await this.sendMessageSafe(targetJid, {
+                  text: `⚠️ Maaf, koneksi ke server AI sedang terganggu sementara (${workerRes._workerError}). Silakan kirim ulang pesan Anda beberapa detik lagi.`
+                });
+              } catch {}
+            }
           } else {
             recordUpsert({ session: this.id, step: "no_reply_from_worker" });
-            logger.warn({ session: this.id, workerRes }, `[${this.name}] Worker tidak mengembalikan reply untuk pesan WhatsApp`);
+            logger.info({ session: this.id, text: messageText.slice(0, 40) }, `[${this.name}] Pesan tidak memicu balasan otomatis (mode kata kunci / non-trigger)`);
           }
           } catch (msgErr) {
             logger.error({ session: this.id, err: msgErr?.message || String(msgErr), id: m?.key?.id }, `[${this.name}] Error saat memproses pesan masuk (dilewati dengan aman)`);
@@ -1286,7 +1443,7 @@ function getSession(req) {
 // ==========================================
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "15mb" }));
 
 // Middleware validasi secret token untuk keamanan
 function requireSecret(req, res, next) {
@@ -1633,7 +1790,8 @@ app.post("/send-file", requireSecret, async (req, res) => {
       const resp = await fetch(url, {
         headers: {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        }
+        },
+        signal: AbortSignal.timeout(30000)
       });
       if (!resp.ok) throw new Error("Gagal mengunduh file dari URL: " + resp.statusText);
       buf = Buffer.from(await resp.arrayBuffer());
@@ -1641,14 +1799,13 @@ app.post("/send-file", requireSecret, async (req, res) => {
       buf = Buffer.from(base64, "base64");
     }
 
-    const result = await sess.sock.sendMessage(targetJid, {
+    const result = await sess.sendMessageSafe(targetJid, {
       document: buf,
       mimetype: mimeType || "application/octet-stream",
       fileName: fileName || "dokumen",
       caption: caption || ""
-    });
-    if (result?.key?.id && result.message) saveMessageToCache(result.key.id, result.message);
-    res.json({ ok: true, session: sess.id, messageId: result.key.id, to: targetJid });
+    }, 35000);
+    res.json({ ok: true, session: sess.id, messageId: result?.key?.id, to: targetJid });
   } catch (err) {
     logger.error({ session: sess.id, err: err.message, targetJid }, "Gagal mengirim file via API /send-file");
     res.status(500).json({ ok: false, error: err.message });
@@ -2846,6 +3003,13 @@ app.post("/modem/action", requireSecret, async (req, res) => {
         : `Gagal menjalankan aksi modem: ${err.message}`
     });
   }
+});
+
+// Middleware penangkap error global Express agar server tidak pernah mengembalikan stack trace mentah atau crash
+app.use((err, req, res, next) => {
+  logger.error({ err: err?.message || String(err), path: req?.path }, "Express middleware error");
+  if (res.headersSent) return next(err);
+  res.status(err?.status || 500).json({ ok: false, error: err?.message || "Internal gateway error" });
 });
 
 // Jalankan HTTP Server dan aktifkan semua sesi Baileys

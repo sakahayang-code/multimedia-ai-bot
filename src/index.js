@@ -3785,6 +3785,36 @@ async function getWhatsAppQuotaReply(env, targetUserId, targetPhone, targetName,
   return reply;
 }
 
+async function recordWaMsgTrace(env, entry) {
+  try {
+    if (!env.DB) return;
+    let list = [];
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='wa_last_msg_trace'").first();
+    if (row?.value) {
+      try { list = JSON.parse(row.value); } catch {}
+    }
+    if (!Array.isArray(list)) list = [];
+    list.push({ at: new Date().toISOString(), ...entry });
+    if (list.length > 10) list = list.slice(-10);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES('wa_last_msg_trace', ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(JSON.stringify(list)).run();
+  } catch {}
+}
+
+async function getWaMsgTrace(env) {
+  try {
+    if (!env.DB) return [];
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='wa_last_msg_trace'").first();
+    if (!row?.value) return [];
+    const parsed = JSON.parse(row.value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 async function handleWhatsAppMessage(env, payload, origin) {
   try {
     const effectivePhone = payload.realPhone || payload.from;
@@ -4805,6 +4835,12 @@ async function handleWhatsAppMessage(env, payload, origin) {
       }
     }
 
+    // Jaminan bawaan: kata kunci "tanya ai" / "tanyaai" / "/tanya ai" SELALU memicu AI Gemini
+    // meskipun daftar kata kunci di D1 sempat diubah atau dihapus admin.
+    if (!matchedKeyword && /^(?:\/|!)?tanya\s*ai(?:\s|[,.:;!?-]|$)/i.test(cleanLowerText)) {
+      matchedKeyword = { keyword: "tanya ai", reply: "[AI]", _builtinTanyaAi: true };
+    }
+
     // 2. Cek apakah ada permintaan eksplisit dokumen (contoh: "minta file laporan", "kirim dokumen brosur", dll)
     const fileReqMatch = text.match(/^(?:tolong\s+)?(?:bisa\s+)?(?:minta|kirimkan|kirim|ambilkan|ambil|unduh|download|carikan|cari|get)\s+(?:file|dokumen|berkas|arsip)\s+(.+)$/i) ||
       text.match(/^(?:file|dokumen|berkas|arsip)\s+(.+)$/i);
@@ -4848,7 +4884,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
     }
 
     // 4. Jika mode "Hanya Kata Kunci" (keyword_only) DAN tidak ada kata kunci yang cocok:
-    const isSenderAdmin = await isWaAdmin(env, fromPhone, incomingLid);
+    const isSenderAdmin = await isWaAdmin(env, fromPhone, incomingLid).catch(() => false);
     if (replyMode === "keyword_only" && !matchedKeyword && !isSenderAdmin) {
       // Cek apakah pesan tepat sama dengan nama file arsip (misal: "laporan.pdf")
       const directDoc = await findArchiveDocument(env, text);
@@ -4859,6 +4895,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
         return await makeDocResponse(directDoc);
       }
       // Jangan dibalas sama sekali
+      await recordWaMsgTrace(env, { from: fromPhone || incomingLid || "?", txt: text.slice(0, 35), step: "keyword_only_ignored" });
       return null;
     }
 
@@ -4870,11 +4907,11 @@ async function handleWhatsAppMessage(env, payload, origin) {
           id: userId,
           username: fromPhone || incomingLid || effectiveId,
           first_name: pushName
-        });
+        }).catch(() => {});
         return await getWhatsAppQuotaReply(env, userId, fromPhone, pushName, isSenderAdmin);
       }
       const customReply = matchedKeyword.reply.replace(/{nama}/gi, pushName);
-      const disclaimer = await getWaAiDisclaimer(env);
+      const disclaimer = await getWaAiDisclaimer(env).catch(() => "");
       if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
         return `${customReply.trim()}\n\n──────────────────\n${disclaimer.trim()}`;
       }
@@ -4886,8 +4923,11 @@ async function handleWhatsAppMessage(env, payload, origin) {
     if (matchedKeyword && (matchedKeyword.reply || "").trim().toUpperCase() === "[AI]") {
       const rawKw = (matchedKeyword.keyword || "").trim().toLowerCase();
       const cleanKw = rawKw.replace(/[?!.,;:]+$/, "").trim();
-      const kwPattern = cleanKw ? `${cleanKw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}|${rawKw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}` : rawKw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const regex = new RegExp(`^(?:${kwPattern})[\\s,.:;!?-]*`, "i");
+      const escapedRaw = rawKw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const escapedClean = cleanKw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const regex = matchedKeyword._builtinTanyaAi
+        ? /^(?:\/|!)?tanya\s*ai[\s,.:;!?-]*/i
+        : new RegExp(`^(?:${cleanKw ? `${escapedClean}|${escapedRaw}` : escapedRaw})[\\s,.:;!?-]*`, "i");
       const cleaned = text.replace(regex, "").replace(/^[,.:;!?-]+\s*/, "").trim();
       if (cleaned) {
         promptText = cleaned;
@@ -4901,20 +4941,34 @@ async function handleWhatsAppMessage(env, payload, origin) {
     }
 
     const userId = waUserId;
-    const user = await ensureUser(env, {
-      id: userId,
-      username: fromPhone || incomingLid || effectiveId,
-      first_name: pushName
-    });
+    let user = null;
+    try {
+      user = await ensureUser(env, {
+        id: userId,
+        username: fromPhone || incomingLid || effectiveId,
+        first_name: pushName
+      });
+    } catch (uErr) {
+      console.warn("ensureUser WA non-fatal:", uErr?.message || uErr);
+    }
 
-    const isUserAllowed = await allowed(env, userId, isSenderAdmin, "Asia/Jakarta");
+    let isUserAllowed = true;
+    try {
+      isUserAllowed = await allowed(env, userId, isSenderAdmin, "Asia/Jakarta");
+    } catch (aErr) {
+      console.warn("allowed WA non-fatal:", aErr?.message || aErr);
+      isUserAllowed = true;
+    }
     if (!isUserAllowed) {
-      const effective = await getEffectiveUserLimit(env, userId);
+      const effective = await getEffectiveUserLimit(env, userId).catch(() => ({ limit: 30 }));
+      await recordWaMsgTrace(env, { from: fromPhone || incomingLid || "?", txt: text.slice(0, 35), step: "quota_exceeded" });
       return `Maaf ${pushName}, batas kuota pesan harian Anda (${effective.limit} pesan/hari) telah tercapai. Silakan coba lagi besok atau ketik *topup* untuk menambah kuota.`;
     }
 
-    const history = await getHistory(env, userId);
-    const userRole = await getUserRole(env, userId);
+    let history = [];
+    let userRole = "general";
+    try { history = await getHistory(env, userId); } catch (hErr) { console.warn("getHistory WA non-fatal:", hErr?.message || hErr); }
+    try { userRole = await getUserRole(env, userId); } catch (rErr) { console.warn("getUserRole WA non-fatal:", rErr?.message || rErr); }
 
     const imageMedia = (payload.image && payload.image.base64) ? {
       bytes: base64ToUint8Array(payload.image.base64),
@@ -4930,21 +4984,24 @@ async function handleWhatsAppMessage(env, payload, origin) {
       timezone: "Asia/Jakarta"
     });
 
-    await incrementUsage(env, userId, "Asia/Jakarta");
-    await saveMessage(env, userId, "user", text || "[Mengirim Gambar]");
-    await saveMessage(env, userId, "model", answer);
+    // Simpan histori & hitung kuota secara aman — kendala D1 sementara TIDAK BOLEH membatalkan jawaban AI yang sudah jadi!
+    try { await incrementUsage(env, userId, "Asia/Jakarta"); } catch (iErr) { console.warn("incrementUsage WA non-fatal:", iErr?.message || iErr); }
+    try { await saveMessage(env, userId, "user", text || "[Mengirim Gambar]"); } catch {}
+    try { await saveMessage(env, userId, "model", answer); } catch {}
 
     // Sisipkan catatan kaki otomatis AI jika aktif
-    const disclaimer = await getWaAiDisclaimer(env);
+    const disclaimer = await getWaAiDisclaimer(env).catch(() => "");
     let finalAnswer = answer;
     if (disclaimer && disclaimer.trim() && !["off", "none", "false", "0"].includes(disclaimer.trim().toLowerCase())) {
       finalAnswer = `${answer.trim()}\n\n──────────────────\n${disclaimer.trim()}`;
     }
 
+    await recordWaMsgTrace(env, { from: fromPhone || incomingLid || "?", txt: text.slice(0, 35), step: "ai_reply_ok", len: finalAnswer.length });
     return finalAnswer;
   } catch (err) {
     console.error("Error handling WhatsApp message:", err);
-    return `⚠️ Maaf ${pushName}, asisten AI sedang mengalami kendala teknis: ${err.message || "Gagal memproses pesan"}. Silakan coba lagi beberapa saat.`;
+    await recordWaMsgTrace(env, { from: payload?.realPhone || payload?.from || "?", txt: String(payload?.text || "").slice(0, 35), step: "ai_error", err: String(err?.message || "unknown").slice(0, 80) });
+    return `⚠️ Maaf ${payload?.name || "Kak"}, asisten AI sedang mengalami kendala teknis: ${err?.message || "Gagal memproses pesan"}. Silakan coba lagi beberapa saat.`;
   }
 }
 
@@ -9148,6 +9205,15 @@ async function handleCallbackQuery(env, query) {
           const t = (ev.time || "").slice(11, 19);
           const extra = ev.err ? ` err=${ev.err}` : (ev.hasReply !== undefined ? ` reply=${ev.hasReply}` : (ev.text ? ` txt="${String(ev.text).slice(0, 30)}"` : (ev.messages ? ` msgs=${ev.messages.map(m => `${m.fromMe ? "me" : "in"}:${m.hasMessage ? (m.msgTypes?.[0] || "ok") : `stub${m.stubType}`}`).join(",")}` : "")));
           lines.push(`${t} [${ev.session || "def"}] ${ev.step}${extra}`);
+        }
+      }
+      const workerTrace = await getWaMsgTrace(env);
+      if (workerTrace.length > 0) {
+        lines.push(``);
+        lines.push(`🧠 Trace Worker WA (${workerTrace.slice(-5).length} terakhir):`);
+        for (const tr of workerTrace.slice(-5)) {
+          const t = (tr.at || "").slice(11, 19);
+          lines.push(`${t} [${tr.from || "?"}] ${tr.step}${tr.err ? ` err=${tr.err}` : (tr.len ? ` len=${tr.len}` : "")}${tr.txt ? ` "${tr.txt}"` : ""}`);
         }
       }
       if (logsRes && logsRes.ok) {
@@ -14565,23 +14631,25 @@ async function handleMessage(env, message) {
       return;
     }
 
-    await telegram(env, "sendChatAction", { chat_id: chatId, action: "typing" });
-    const history = await getHistory(env, userId);
-    const userRole = await getUserRole(env, userId);
+    await telegram(env, "sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
+    let history = [];
+    let userRole = "general";
+    try { history = await getHistory(env, userId); } catch (hErr) { console.warn("getHistory TG non-fatal:", hErr?.message || hErr); }
+    try { userRole = await getUserRole(env, userId); } catch (rErr) { console.warn("getUserRole TG non-fatal:", rErr?.message || rErr); }
     const selectedRole = ROLE_CONFIG[userRole] || ROLE_CONFIG.general;
 
     const answer = await askGemini(env, {
       prompt: incoming.prompt,
       history,
-      memory: user.long_memory || "",
+      memory: user?.long_memory || "",
       media: incoming.media,
       role: userRole,
       timezone: userTz
     });
 
-    await incrementUsage(env, userId, userTz);
-    await saveMessage(env, userId, "user", incoming.prompt || "[Lampiran media]");
-    await saveMessage(env, userId, "model", answer);
+    try { await incrementUsage(env, userId, userTz); } catch (iErr) { console.warn("incrementUsage TG non-fatal:", iErr?.message || iErr); }
+    try { await saveMessage(env, userId, "user", incoming.prompt || "[Lampiran media]"); } catch {}
+    try { await saveMessage(env, userId, "model", answer); } catch {}
 
     const formattedAnswer = userRole !== "general"
       ? `*${selectedRole.badge}*\n\n${answer}`
@@ -18059,13 +18127,23 @@ export default {
     if (url.pathname === "/webhook" && request.method === "POST") {
       const secret = request.headers.get("x-telegram-bot-api-secret-token");
       if (!env.TELEGRAM_WEBHOOK_SECRET || secret !== env.TELEGRAM_WEBHOOK_SECRET) return new Response("Forbidden", { status: 403 });
-      const update = await request.json();
+      let update = null;
       try {
-        if (update.message) await handleMessage(env, update.message);
-        if (update.callback_query) await handleCallbackQuery(env, update.callback_query);
+        update = await request.json();
+      } catch {
+        return json({ ok: false, error: "Invalid JSON" }, 200);
+      }
+      try {
+        if (update?.message) await handleMessage(env, update.message);
+        if (update?.callback_query) await handleCallbackQuery(env, update.callback_query);
         return json({ ok: true });
       } catch (e) {
         console.error("Webhook error", e);
+        if (update?.callback_query?.id) {
+          await answerCallback(env, update.callback_query.id, "Terjadi kendala sementara, silakan coba lagi.", false).catch(() => {});
+        } else if (update?.message?.chat?.id) {
+          await sendText(env, update.message.chat.id, "⚠️ Terjadi kendala sementara saat memproses permintaan Anda. Silakan coba lagi beberapa saat.").catch(() => {});
+        }
         return json({ ok: false }, 200);
       }
     }
@@ -18080,14 +18158,24 @@ export default {
       if (childBot.webhook_secret && secret !== childBot.webhook_secret) {
         return new Response("Forbidden", { status: 403 });
       }
-      const update = await request.json();
+      let update = null;
       try {
-        const childEnv = createChildBotEnv(env, childBot);
-        if (update.message) await handleMessage(childEnv, update.message);
-        if (update.callback_query) await handleCallbackQuery(childEnv, update.callback_query);
+        update = await request.json();
+      } catch {
+        return json({ ok: false, error: "Invalid JSON" }, 200);
+      }
+      const childEnv = createChildBotEnv(env, childBot);
+      try {
+        if (update?.message) await handleMessage(childEnv, update.message);
+        if (update?.callback_query) await handleCallbackQuery(childEnv, update.callback_query);
         return json({ ok: true });
       } catch (e) {
         console.error(`Child bot webhook error (${botId}):`, e);
+        if (update?.callback_query?.id) {
+          await answerCallback(childEnv, update.callback_query.id, "Terjadi kendala sementara, silakan coba lagi.", false).catch(() => {});
+        } else if (update?.message?.chat?.id) {
+          await sendText(childEnv, update.message.chat.id, "⚠️ Terjadi kendala sementara saat memproses pesan. Silakan coba lagi.").catch(() => {});
+        }
         return json({ ok: false }, 200);
       }
     }
