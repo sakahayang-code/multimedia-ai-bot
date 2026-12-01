@@ -11890,6 +11890,43 @@ async function handleMessage(env, message) {
     return;
   }
 
+  // Perintah Monitor & Kontrol Modem Wi-Fi (Admin)
+  if (text === "/modem" || text.startsWith("/modem ")) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
+      return;
+    }
+    const sub = text.split(/\s+/)[1]?.toLowerCase() || "status";
+    const cfg = await getModemConfig(env);
+    if (!cfg.host && sub !== "status") {
+      await sendText(env, chatId, "⚙️ Konfigurasi modem belum diisi. Silakan buka Panel Admin (`/admin`) -> *Monitor & Optimasi Modem Wi-Fi* untuk menyimpan IP & akun login modem.");
+      return;
+    }
+    if (sub === "reboot") {
+      await sendText(env, chatId, "🔄 Mengirim perintah reboot ke modem Wi-Fi lewat jembatan Termux...");
+      const res = await callGatewayModem(env, "/modem/action", { ...cfg, action: "reboot" }, 22000);
+      if (res?.ok) {
+        await sendText(env, chatId, `✅ ${res.message || "Perintah reboot berhasil dikirim! Wi-Fi akan menyala kembali dalam 1-2 menit."}`);
+      } else {
+        await sendText(env, chatId, `⚠️ Gagal reboot modem: ${res?.message || res?.error || "Modem tidak terjangkau."}`);
+      }
+      return;
+    }
+
+    await sendText(env, chatId, "⏳ Memantau status modem Wi-Fi & menguji kualitas koneksi...");
+    const lastSnapshot = await getModemLastSnapshot(env);
+    const res = await callGatewayModem(env, "/modem/status", cfg, 25000);
+    if (res?.ok) {
+      await saveModemLastSnapshot(env, res);
+      await sendText(env, chatId, formatModemTelegramReport(res, false));
+    } else if (lastSnapshot) {
+      await sendText(env, chatId, `⚠️ ${res?.error || "Modem sedang tidak terjangkau."}\n\n${formatModemTelegramReport(lastSnapshot, true)}`);
+    } else {
+      await sendText(env, chatId, `⚠️ ${res?.error || "Modem belum terjangkau."}\n\nAtur IP & akun login modem di Panel Admin (\`/admin\`) lalu pastikan HP Termux terhubung Wi-Fi modem.`);
+    }
+    return;
+  }
+
   if (text.startsWith("/setwaurl")) {
     if (!admin) {
       await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
@@ -12894,6 +12931,118 @@ small{color:#94a3b8}
   </div>
 
   <div class="panel">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
+      <div>
+        <h3 style="margin:0 0 4px">📡 Monitor &amp; Optimasi Modem Wi-Fi (Semua Merek)</h3>
+        <p class="muted" style="margin:0;font-size:13px">Login ke modem lokal (ZTE F670L, Huawei ONT/Orbit, FiberHome, MikroTik, OpenWrt, TP-Link, Tenda, dll.) lewat jembatan Termux saat terhubung Wi-Fi.</p>
+      </div>
+      <div id="modemStatusBadge" class="badge">Memuat...</div>
+    </div>
+
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-bottom:10px">
+      <div>
+        <label style="display:block;margin-bottom:5px;font-size:12px;font-weight:600">Merek / Tipe Modem:</label>
+        <select id="modemBrand" style="width:100%;padding:10px;border-radius:10px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:13px">
+          <option value="auto">Auto-Deteksi (Semua Merek)</option>
+          <option value="zte">ZTE (F670L / F609 / F660 / F680)</option>
+          <option value="huawei_ont">Huawei ONT (HG8245H / EG8145V5)</option>
+          <option value="huawei_hilink">Huawei 4G / Telkomsel Orbit HiLink</option>
+          <option value="fiberhome">FiberHome (HG6243C / HG6145D2)</option>
+          <option value="mikrotik">MikroTik (RouterOS REST API)</option>
+          <option value="openwrt">OpenWrt (LuCI)</option>
+          <option value="tplink">TP-Link (Archer / TL-WR)</option>
+          <option value="tenda">Tenda (N301 / F3 / AC)</option>
+          <option value="generic">Merek Lainnya (Universal)</option>
+        </select>
+      </div>
+      <div>
+        <label style="display:block;margin-bottom:5px;font-size:12px;font-weight:600">Alamat IP Modem Lokal:</label>
+        <input id="modemHost" type="text" placeholder="192.168.1.1" style="margin:0" />
+      </div>
+      <div>
+        <label style="display:block;margin-bottom:5px;font-size:12px;font-weight:600">Protokol &amp; Port (Opsional):</label>
+        <div style="display:flex;gap:6px">
+          <select id="modemProto" style="width:92px;padding:10px 6px;border-radius:10px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:13px">
+            <option value="http">HTTP</option>
+            <option value="https">HTTPS</option>
+          </select>
+          <input id="modemPort" type="text" placeholder="80" style="margin:0;flex:1" />
+        </div>
+      </div>
+    </div>
+
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-bottom:10px">
+      <div>
+        <label style="display:block;margin-bottom:5px;font-size:12px;font-weight:600">Username Login Modem:</label>
+        <input id="modemUser" type="text" placeholder="admin / user" style="margin:0" />
+      </div>
+      <div>
+        <label style="display:block;margin-bottom:5px;font-size:12px;font-weight:600">Password Login Modem:</label>
+        <div style="position:relative">
+          <input id="modemPass" type="password" placeholder="Masukkan password modem" style="margin:0;padding-right:42px" />
+          <button type="button" onclick="toggleModemPass()" style="position:absolute;right:6px;top:50%;transform:translateY(-50%);width:auto;padding:4px 8px;background:transparent;font-size:14px">👁️</button>
+        </div>
+      </div>
+    </div>
+
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+      <button onclick="saveAndProbeModem()" style="flex:1;min-width:150px">💾 Simpan &amp; Tes Login</button>
+      <button onclick="autoDetectModem()" style="flex:1;min-width:150px;background:#0284c7">🔍 Auto-Deteksi IP</button>
+      <button onclick="refreshModemStatus()" style="flex:1;min-width:160px;background:#059669">📊 Pantau &amp; Diagnosa</button>
+      <button onclick="rebootModem()" style="flex:1;min-width:130px;background:#dc2626">🔄 Reboot Modem</button>
+    </div>
+
+    <p id="modemMsg" class="muted" style="margin:6px 0 10px;font-size:13px"></p>
+
+    <div id="modemTelemetryBox" style="display:none;background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:14px;margin-top:8px">
+      <div id="modemSnapshotBanner" style="display:none;background:#422006;border:1px solid #a16207;color:#fef08a;padding:8px 12px;border-radius:8px;font-size:12px;margin-bottom:12px"></div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        <div style="font-weight:700;font-size:14px" id="modemModelTitle">Modem Wi-Fi</div>
+        <div id="modemScorePill" class="badge badge-green">Skor: -/100</div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:12px" id="modemMetricGrid"></div>
+
+      <div style="background:#1e293b;border-radius:10px;padding:10px 12px;margin-bottom:12px">
+        <div style="font-size:12px;font-weight:700;margin-bottom:8px;color:#38bdf8">⚡ Optimasi Channel Wi-Fi (Kurangi Interferensi)</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <select id="modemOptBand" style="padding:8px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:12px">
+            <option value="2.4g">Wi-Fi 2.4 GHz</option>
+            <option value="5g">Wi-Fi 5 GHz</option>
+          </select>
+          <select id="modemOptChannel" style="padding:8px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#e2e8f0;font-size:12px">
+            <option value="Auto">Auto (Otomatis)</option>
+            <option value="1">Channel 1 (2.4 GHz Terbaik)</option>
+            <option value="6">Channel 6 (2.4 GHz Terbaik)</option>
+            <option value="11">Channel 11 (2.4 GHz Terbaik)</option>
+            <option value="36">Channel 36 (5 GHz)</option>
+            <option value="40">Channel 40 (5 GHz)</option>
+            <option value="44">Channel 44 (5 GHz)</option>
+            <option value="48">Channel 48 (5 GHz)</option>
+            <option value="149">Channel 149 (5 GHz)</option>
+          </select>
+          <button onclick="applyModemChannel()" style="width:auto;padding:8px 14px;font-size:12px;background:#7c3aed">⚡ Terapkan Channel</button>
+        </div>
+      </div>
+
+      <div id="modemRecommendations" style="font-size:12.5px;line-height:1.65;color:#cbd5e1;margin-bottom:10px"></div>
+
+      <div id="modemClientsWrap" style="display:none;margin-top:10px">
+        <div style="font-size:12px;font-weight:700;margin-bottom:6px;color:#93c5fd">👥 Perangkat Tersambung ke Wi-Fi / LAN:</div>
+        <div class="tablewrap">
+          <table>
+            <thead>
+              <tr><th>Nama Perangkat</th><th>Alamat IP</th><th>MAC Address</th></tr>
+            </thead>
+            <tbody id="modemClientsList"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
     <h3>Broadcast Telegram</h3>
     <textarea id="broadcast" rows="3" placeholder="Tulis pengumuman untuk seluruh pengguna..."></textarea>
     <button onclick="broadcast()">Kirim broadcast</button>
@@ -13026,6 +13175,7 @@ function showDashboard(stats) {
   loadArchives();
   loadGhToken();
   loadWaConfig();
+  loadModemConfig();
   loadBots();
 }
 
@@ -13989,6 +14139,321 @@ async function checkWaStatus() {
   msg.textContent = "Status diperbarui pada " + new Date().toLocaleTimeString();
 }
 
+function toggleModemPass() {
+  const el = document.getElementById("modemPass");
+  if (!el) return;
+  el.type = el.type === "password" ? "text" : "password";
+}
+
+function setModemBadge(text, bg, color) {
+  const b = document.getElementById("modemStatusBadge");
+  if (!b) return;
+  b.className = "badge";
+  b.style.background = bg || "#1e293b";
+  b.style.color = color || "#94a3b8";
+  b.textContent = text;
+}
+
+function renderModemTelemetry(data, isSnapshot) {
+  const box = document.getElementById("modemTelemetryBox");
+  const banner = document.getElementById("modemSnapshotBanner");
+  const title = document.getElementById("modemModelTitle");
+  const scorePill = document.getElementById("modemScorePill");
+  const grid = document.getElementById("modemMetricGrid");
+  const recBox = document.getElementById("modemRecommendations");
+  const clientsWrap = document.getElementById("modemClientsWrap");
+  const clientsList = document.getElementById("modemClientsList");
+  if (!box || !data) return;
+
+  box.style.display = "block";
+  const checkedTime = data.checkedAt ? new Date(data.checkedAt).toLocaleString("id-ID") : "-";
+
+  if (isSnapshot) {
+    banner.style.display = "block";
+    banner.innerHTML = "📶 <b>Mode Snapshot Terakhir (" + esc(checkedTime) + "):</b> HP Termux sedang di luar jaringan Wi-Fi modem. Sambungkan HP ke Wi-Fi modem lalu klik <b>Pantau &amp; Diagnosa</b> untuk data langsung.";
+  } else {
+    banner.style.display = "none";
+  }
+
+  const m = data.modem || {};
+  const net = data.network || {};
+  const loginState = data.loginOk ? "🔐 Login OK" : "👁️ Mode Pantau Jaringan";
+  title.innerHTML = esc(m.model || data.activeBrand || "Modem Wi-Fi") + " <span style='font-size:11px;color:#94a3b8;font-weight:400'>(" + esc(data.baseUrl || data.host || "") + " • " + loginState + " • " + esc(checkedTime) + ")</span>";
+
+  const sc = typeof data.healthScore === "number" ? data.healthScore : null;
+  if (sc !== null) {
+    scorePill.textContent = "Skor Koneksi: " + sc + "/100";
+    scorePill.style.background = sc >= 80 ? "#064e3b" : (sc >= 55 ? "#713f12" : "#7f1d1d");
+    scorePill.style.color = sc >= 80 ? "#6ee7b7" : (sc >= 55 ? "#fef08a" : "#fca5a5");
+  }
+
+  const cardStyle = "background:#1e293b;border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.55";
+  const cards = [];
+
+  // Card 1: Sistem & Perangkat
+  const sysLines = [];
+  if (m.firmware) sysLines.push("Firmware: <b>" + esc(m.firmware) + "</b>");
+  if (m.uptime) sysLines.push("Uptime: <b>" + esc(m.uptime) + "</b>");
+  if (typeof m.cpuPct === "number") sysLines.push("CPU: <b>" + m.cpuPct + "%</b>");
+  if (typeof m.memPct === "number") sysLines.push("RAM: <b>" + m.memPct + "%</b>");
+  if (m.wan && m.wan.ip) sysLines.push("WAN IP: <code>" + esc(m.wan.ip) + "</code>");
+  if (sysLines.length === 0) sysLines.push("Status: <b>" + esc(data.loginMessage || "Terhubung") + "</b>");
+  cards.push("<div style='" + cardStyle + "'><div style='color:#38bdf8;font-weight:700;margin-bottom:4px'>🖥️ Sistem Modem</div>" + sysLines.join("<br>") + "</div>");
+
+  // Card 2: Optik GPON / Sinyal 4G
+  const sigLines = [];
+  if (m.optical) {
+    if (m.optical.rxPowerDbm !== null && m.optical.rxPowerDbm !== undefined) {
+      const rxColor = (m.optical.rxPowerDbm < -27 || m.optical.rxPowerDbm > -8) ? "#f87171" : (m.optical.rxPowerDbm < -25 ? "#facc15" : "#34d399");
+      sigLines.push("RX Power: <b style='color:" + rxColor + "'>" + m.optical.rxPowerDbm + " dBm</b>");
+    }
+    if (m.optical.txPowerDbm !== null && m.optical.txPowerDbm !== undefined) sigLines.push("TX Power: <b>" + m.optical.txPowerDbm + " dBm</b>");
+    if (m.optical.tempC !== null && m.optical.tempC !== undefined) sigLines.push("Suhu ONT: <b>" + m.optical.tempC + " °C</b>");
+  } else if (m.cellularSignal) {
+    if (m.cellularSignal.rsrp) sigLines.push("RSRP: <b>" + esc(m.cellularSignal.rsrp) + "</b>");
+    if (m.cellularSignal.sinr) sigLines.push("SINR: <b>" + esc(m.cellularSignal.sinr) + "</b>");
+    if (m.cellularSignal.band) sigLines.push("Band: <b>" + esc(m.cellularSignal.band) + "</b>");
+  } else {
+    sigLines.push("Channel 2.4G: <b>" + esc(m.wifi?.channel24 || "-") + "</b>");
+    sigLines.push("Channel 5G: <b>" + esc(m.wifi?.channel5 || "-") + "</b>");
+    sigLines.push("Perangkat: <b>" + (Array.isArray(m.clients) ? m.clients.length : 0) + " aktif</b>");
+  }
+  cards.push("<div style='" + cardStyle + "'><div style='color:#a78bfa;font-weight:700;margin-bottom:4px'>📶 Sinyal &amp; Optik</div>" + sigLines.join("<br>") + "</div>");
+
+  // Card 3: Latensi LAN & Internet
+  const netLines = [];
+  if (net.lanPing && net.lanPing.ok) {
+    netLines.push("Ping Wi-Fi → Modem: <b>" + net.lanPing.avgMs + " ms</b> (jitter " + net.lanPing.jitterMs + " ms)");
+  }
+  if (net.internetPing && net.internetPing.ok) {
+    netLines.push("Ping Internet: <b>" + net.internetPing.avgMs + " ms</b> (loss " + net.internetPing.lossPct + "%)");
+  }
+  if (typeof net.downloadMbps === "number") {
+    netLines.push("Estimasi Speed: <b style='color:#34d399'>" + net.downloadMbps + " Mbps</b>");
+  }
+  if (netLines.length === 0) netLines.push("Belum diuji");
+  cards.push("<div style='" + cardStyle + "'><div style='color:#34d399;font-weight:700;margin-bottom:4px'>⚡ Kinerja Koneksi</div>" + netLines.join("<br>") + "</div>");
+
+  // Card 4: DNS Benchmark & Wi-Fi
+  const dnsLines = [];
+  if (Array.isArray(net.dnsBenchmark)) {
+    net.dnsBenchmark.forEach(function(d) {
+      dnsLines.push(esc(d.name) + " (" + esc(d.ip) + "): <b>" + (d.ok ? d.avgMs + " ms" : "Timeout") + "</b>");
+    });
+  }
+  if (m.wifi && (m.wifi.channel24 || m.wifi.channel5)) {
+    dnsLines.push("Wi-Fi Ch: <b>2.4G=" + esc(m.wifi.channel24 || "-") + " | 5G=" + esc(m.wifi.channel5 || "-") + "</b>");
+  }
+  cards.push("<div style='" + cardStyle + "'><div style='color:#fbbf24;font-weight:700;margin-bottom:4px'>🌐 Benchmark DNS</div>" + (dnsLines.join("<br>") || "-") + "</div>");
+
+  grid.innerHTML = cards.join("");
+
+  // Rekomendasi optimasi
+  const recs = Array.isArray(data.recommendations) ? data.recommendations : [];
+  if (recs.length > 0) {
+    recBox.innerHTML = "<div style='font-weight:700;color:#e2e8f0;margin-bottom:4px'>💡 Analisis &amp; Rekomendasi Optimasi:</div>" +
+      recs.map(function(t) { return "<div style='margin-bottom:3px'>" + esc(t) + "</div>"; }).join("");
+  } else {
+    recBox.innerHTML = "";
+  }
+
+  // Daftar perangkat
+  if (Array.isArray(m.clients) && m.clients.length > 0) {
+    clientsWrap.style.display = "block";
+    clientsList.innerHTML = m.clients.map(function(c) {
+      return "<tr style='border-bottom:1px solid #1e293b'><td style='padding:6px 8px'>" + esc(c.name || "Perangkat") + "</td><td style='padding:6px 8px'><code>" + esc(c.ip || "-") + "</code></td><td style='padding:6px 8px'><code>" + esc(c.mac || "-") + "</code></td></tr>";
+    }).join("");
+  } else {
+    clientsWrap.style.display = "none";
+  }
+}
+
+async function loadModemConfig() {
+  try {
+    const res = await api("/admin/api/modem");
+    const cfg = res.config || {};
+    if (document.getElementById("modemBrand")) document.getElementById("modemBrand").value = cfg.brand || "auto";
+    if (document.getElementById("modemHost")) document.getElementById("modemHost").value = cfg.host || "192.168.1.1";
+    if (document.getElementById("modemProto")) document.getElementById("modemProto").value = cfg.protocol || "http";
+    if (document.getElementById("modemPort")) document.getElementById("modemPort").value = cfg.port || "";
+    if (document.getElementById("modemUser")) document.getElementById("modemUser").value = cfg.username || "";
+    if (document.getElementById("modemPass") && cfg.hasPassword) {
+      document.getElementById("modemPass").placeholder = "●●●●●●●● (Tersimpan — kosongkan jika tidak diubah)";
+    }
+
+    if (!cfg.host) {
+      setModemBadge("⚪ Belum Dikonfigurasi", "#1e293b", "#94a3b8");
+    } else if (res.lastSnapshot) {
+      setModemBadge("📋 Snapshot Tersimpan (" + (res.lastSnapshot.healthScore ?? "-") + "/100)", "#1e3a5f", "#93c5fd");
+      renderModemTelemetry(res.lastSnapshot, true);
+    } else {
+      setModemBadge("⚙️ Siap Dipantau", "#1e3a5f", "#93c5fd");
+    }
+  } catch (e) {
+    setModemBadge("⚠️ Error", "#450a0a", "#fca5a5");
+  }
+}
+
+function getModemFormPayload() {
+  return {
+    brand: (document.getElementById("modemBrand")?.value || "auto").trim(),
+    host: (document.getElementById("modemHost")?.value || "").trim(),
+    protocol: (document.getElementById("modemProto")?.value || "http").trim(),
+    port: (document.getElementById("modemPort")?.value || "").trim(),
+    username: (document.getElementById("modemUser")?.value || "").trim(),
+    password: document.getElementById("modemPass")?.value || ""
+  };
+}
+
+async function saveAndProbeModem() {
+  const msg = document.getElementById("modemMsg");
+  const payload = getModemFormPayload();
+  if (!payload.host) {
+    msg.style.color = "#f87171";
+    msg.textContent = "Masukkan alamat IP modem lokal terlebih dahulu (misal 192.168.1.1).";
+    return;
+  }
+  msg.style.color = "#94a3b8";
+  msg.textContent = "Menyimpan kredensial aman ke D1 & menguji login ke modem lewat Termux...";
+  setModemBadge("⏳ Menguji Login...", "#422006", "#fef08a");
+  try {
+    const res = await api("/admin/api/modem", {
+      method: "POST",
+      body: JSON.stringify({ ...payload, testProbe: true })
+    });
+    if (document.getElementById("modemPass")) {
+      document.getElementById("modemPass").value = "";
+      document.getElementById("modemPass").placeholder = "●●●●●●●● (Tersimpan — kosongkan jika tidak diubah)";
+    }
+    const p = res.probe;
+    if (p && p.ok) {
+      if (p.detectedBrand && document.getElementById("modemBrand") && payload.brand === "auto") {
+        document.getElementById("modemBrand").value = p.detectedBrand;
+      }
+      setModemBadge(p.loginOk ? "🟢 Terhubung & Login OK" : "🟡 Modem Aktif (" + (p.detectedBrand || "universal") + ")", p.loginOk ? "#064e3b" : "#422006", p.loginOk ? "#6ee7b7" : "#fef08a");
+      msg.style.color = p.loginOk ? "#34d399" : "#fbbf24";
+      msg.textContent = "✅ Konfigurasi tersimpan! " + (p.modelGuess ? "[" + p.modelGuess + "] " : "") + (p.loginMessage || "");
+      await refreshModemStatus();
+    } else if (p && p.awayFromWifi) {
+      setModemBadge("📶 HP di Luar Wi-Fi", "#422006", "#fef08a");
+      msg.style.color = "#fbbf24";
+      msg.textContent = "✅ Konfigurasi tersimpan! Namun saat ini HP Termux sedang di luar Wi-Fi modem (" + (p.error || "") + "). Sambungkan HP ke Wi-Fi modem lalu klik Pantau & Diagnosa.";
+    } else {
+      setModemBadge("🟠 Tersimpan (Belum Terjangkau)", "#451a03", "#fdba74");
+      msg.style.color = "#fbbf24";
+      msg.textContent = "✅ Konfigurasi tersimpan, namun tes koneksi belum berhasil: " + (p?.error || res.warning || "Pastikan HP Termux terhubung ke Wi-Fi modem.");
+    }
+  } catch (e) {
+    setModemBadge("🔴 Error", "#450a0a", "#fca5a5");
+    msg.style.color = "#f87171";
+    msg.textContent = e.message;
+  }
+}
+
+async function autoDetectModem() {
+  const msg = document.getElementById("modemMsg");
+  msg.style.color = "#94a3b8";
+  msg.textContent = "Mendeteksi IP Gateway Wi-Fi lokal & merek modem otomatis dari HP Termux...";
+  setModemBadge("🔍 Mendeteksi...", "#1e3a5f", "#93c5fd");
+  try {
+    const res = await api("/admin/api/modem/probe", {
+      method: "POST",
+      body: JSON.stringify({ autoDetect: true })
+    });
+    if (res.ok) {
+      if (res.host && document.getElementById("modemHost")) document.getElementById("modemHost").value = res.host;
+      if (res.detectedBrand && document.getElementById("modemBrand")) document.getElementById("modemBrand").value = res.detectedBrand;
+      setModemBadge("🟢 Terdeteksi: " + (res.modelGuess || res.detectedBrand), "#064e3b", "#6ee7b7");
+      msg.style.color = "#34d399";
+      msg.textContent = "✅ Modem terdeteksi di " + res.baseUrl + " (" + (res.modelGuess || res.detectedBrand) + "). Masukkan username & password modem lalu klik Simpan & Tes Login.";
+    } else {
+      setModemBadge(res.awayFromWifi ? "📶 HP di Luar Wi-Fi" : "🟠 Tidak Terdeteksi", "#422006", "#fef08a");
+      msg.style.color = "#fbbf24";
+      msg.textContent = "⚠️ " + (res.error || "Gagal mendeteksi modem.");
+    }
+  } catch (e) {
+    setModemBadge("🔴 Error", "#450a0a", "#fca5a5");
+    msg.style.color = "#f87171";
+    msg.textContent = e.message;
+  }
+}
+
+async function refreshModemStatus() {
+  const msg = document.getElementById("modemMsg");
+  msg.style.color = "#94a3b8";
+  msg.textContent = "Mengambil status modem, redaman optik, perangkat aktif, & benchmark kecepatan/DNS...";
+  setModemBadge("⏳ Memantau...", "#1e3a5f", "#93c5fd");
+  try {
+    const res = await api("/admin/api/modem/status", { method: "POST", body: JSON.stringify({}) });
+    if (res.ok) {
+      setModemBadge("🟢 Online • Skor " + (res.healthScore ?? "-") + "/100", "#064e3b", "#6ee7b7");
+      msg.style.color = "#34d399";
+      msg.textContent = "✅ Pemantauan live berhasil (" + (res.loginOk ? "Login modem sukses" : "Mode pantau jaringan") + ").";
+      renderModemTelemetry(res, false);
+    } else {
+      setModemBadge(res.awayFromWifi ? "📶 HP di Luar Wi-Fi" : "🔴 Modem Tidak Terjangkau", "#422006", "#fef08a");
+      msg.style.color = "#fbbf24";
+      msg.textContent = "⚠️ " + (res.error || "Modem tidak dapat dijangkau saat ini.");
+      if (res.lastSnapshot) {
+        renderModemTelemetry(res.lastSnapshot, true);
+      }
+    }
+  } catch (e) {
+    setModemBadge("🔴 Error", "#450a0a", "#fca5a5");
+    msg.style.color = "#f87171";
+    msg.textContent = e.message;
+  }
+}
+
+async function applyModemChannel() {
+  const band = document.getElementById("modemOptBand")?.value || "2.4g";
+  const channel = document.getElementById("modemOptChannel")?.value || "Auto";
+  const msg = document.getElementById("modemMsg");
+  if (!confirm("Ubah Channel Wi-Fi " + (band === "5g" ? "5 GHz" : "2.4 GHz") + " ke Channel " + channel + "? Koneksi Wi-Fi mungkin terputus 3-5 detik saat menerapkan.")) return;
+  msg.style.color = "#94a3b8";
+  msg.textContent = "Menerapkan pengaturan Channel Wi-Fi ke modem...";
+  try {
+    const res = await api("/admin/api/modem/action", {
+      method: "POST",
+      body: JSON.stringify({ action: "set_channel", band, channel })
+    });
+    if (res.ok) {
+      msg.style.color = "#34d399";
+      msg.textContent = "✅ " + (res.message || "Channel Wi-Fi berhasil diperbarui!");
+    } else {
+      msg.style.color = "#fbbf24";
+      msg.textContent = "⚠️ " + (res.message || res.error || "Gagal mengubah channel Wi-Fi.");
+    }
+  } catch (e) {
+    msg.style.color = "#f87171";
+    msg.textContent = e.message;
+  }
+}
+
+async function rebootModem() {
+  const msg = document.getElementById("modemMsg");
+  if (!confirm("Yakin ingin ME-REBOOT modem Wi-Fi sekarang? Koneksi Wi-Fi akan terputus sekitar 1-2 menit sampai modem menyala kembali.")) return;
+  msg.style.color = "#94a3b8";
+  msg.textContent = "Mengirim perintah Reboot ke modem...";
+  try {
+    const res = await api("/admin/api/modem/action", {
+      method: "POST",
+      body: JSON.stringify({ action: "reboot" })
+    });
+    if (res.ok) {
+      setModemBadge("🔄 Sedang Reboot...", "#422006", "#fef08a");
+      msg.style.color = "#34d399";
+      msg.textContent = "✅ " + (res.message || "Perintah Reboot berhasil dikirim ke modem!");
+    } else {
+      msg.style.color = "#f87171";
+      msg.textContent = "⚠️ " + (res.message || res.error || "Gagal me-reboot modem.");
+    }
+  } catch (e) {
+    msg.style.color = "#f87171";
+    msg.textContent = e.message;
+  }
+}
+
 function startApp() {
   const p = document.getElementById("loginPassword");
   if (p) {
@@ -14007,6 +14472,214 @@ if (document.readyState === "loading") {
 </script>
 </body>
 </html>`;
+
+// --- MODEM WI-FI MONITOR & OPTIMIZER HELPERS ---
+const ALLOWED_MODEM_BRANDS = new Set([
+  "auto", "zte", "huawei_ont", "huawei_hilink", "fiberhome",
+  "mikrotik", "openwrt", "tplink", "tenda", "generic"
+]);
+
+async function getModemConfig(env) {
+  const def = { brand: "auto", host: "", protocol: "http", port: "", username: "", password: "" };
+  try {
+    if (!env.DB) return def;
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='modem_wifi_config'").first();
+    if (!row?.value) return def;
+    const parsed = JSON.parse(row.value);
+    return {
+      brand: ALLOWED_MODEM_BRANDS.has(parsed.brand) ? parsed.brand : "auto",
+      host: String(parsed.host || "").trim(),
+      protocol: parsed.protocol === "https" ? "https" : "http",
+      port: String(parsed.port || "").replace(/\D/g, "").slice(0, 5),
+      username: String(parsed.username || "").trim(),
+      password: String(parsed.password || "")
+    };
+  } catch {
+    return def;
+  }
+}
+
+function maskModemConfig(cfg) {
+  return {
+    brand: cfg.brand || "auto",
+    host: cfg.host || "",
+    protocol: cfg.protocol || "http",
+    port: cfg.port || "",
+    username: cfg.username || "",
+    hasPassword: Boolean(cfg.password)
+  };
+}
+
+async function setModemConfig(env, patch = {}) {
+  const prev = await getModemConfig(env);
+  let cleanHost = patch.host !== undefined ? String(patch.host || "").trim() : prev.host;
+  cleanHost = cleanHost.replace(/^https?:\/\//i, "").split("/")[0].trim();
+
+  let cleanProto = patch.protocol !== undefined ? String(patch.protocol || "http").toLowerCase() : prev.protocol;
+  cleanProto = cleanProto === "https" ? "https" : "http";
+
+  const cleanBrandRaw = patch.brand !== undefined ? String(patch.brand || "auto").toLowerCase() : prev.brand;
+  const cleanBrand = ALLOWED_MODEM_BRANDS.has(cleanBrandRaw) ? cleanBrandRaw : "auto";
+
+  const cleanPort = patch.port !== undefined
+    ? String(patch.port || "").replace(/\D/g, "").slice(0, 5)
+    : prev.port;
+
+  const cleanUser = patch.username !== undefined ? String(patch.username || "").trim() : prev.username;
+  let cleanPass = prev.password;
+  if (patch.clearPassword === true) {
+    cleanPass = "";
+  } else if (patch.password !== undefined && String(patch.password).length > 0) {
+    cleanPass = String(patch.password);
+  }
+
+  const next = {
+    brand: cleanBrand,
+    host: cleanHost,
+    protocol: cleanProto,
+    port: cleanPort,
+    username: cleanUser,
+    password: cleanPass
+  };
+
+  await env.DB.prepare(`
+    INSERT INTO settings(key, value) VALUES('modem_wifi_config', ?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+  `).bind(JSON.stringify(next)).run();
+
+  return next;
+}
+
+async function getModemLastSnapshot(env) {
+  try {
+    if (!env.DB) return null;
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='modem_wifi_last_snapshot'").first();
+    if (!row?.value) return null;
+    return JSON.parse(row.value);
+  } catch {
+    return null;
+  }
+}
+
+async function saveModemLastSnapshot(env, snap) {
+  try {
+    if (!env.DB || !snap) return;
+    const trimmed = {
+      ...snap,
+      modem: snap.modem
+        ? {
+            ...snap.modem,
+            clients: Array.isArray(snap.modem.clients) ? snap.modem.clients.slice(0, 60) : []
+          }
+        : undefined
+    };
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES('modem_wifi_last_snapshot', ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(JSON.stringify(trimmed)).run();
+  } catch {}
+}
+
+async function callGatewayModem(env, endpointPath, payload, timeoutMs = 24000) {
+  const { url, secret } = await getWaGatewayConfig(env);
+  if (!url) {
+    return {
+      ok: false,
+      gatewayOffline: true,
+      error: "URL Termux/WhatsApp Gateway belum diatur. Pastikan gateway di HP Termux sudah aktif & terhubung."
+    };
+  }
+  try {
+    const resp = await fetch(`${url}${endpointPath}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-gateway-secret": secret
+      },
+      body: JSON.stringify(payload || {}),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+
+    if (resp.status === 404) {
+      return {
+        ok: false,
+        gatewayOutdated: true,
+        error: "Gateway di HP Termux belum memakai versi terbaru (modul Modem belum terpasang). Perbarui gateway terlebih dahulu."
+      };
+    }
+
+    const rawText = await resp.text();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      return {
+        ok: false,
+        error: `Respon gateway tidak valid (HTTP ${resp.status}): ${rawText.slice(0, 140)}`
+      };
+    }
+    return parsed;
+  } catch (err) {
+    const msg = err?.name === "TimeoutError" || err?.name === "AbortError"
+      ? "Waktu tunggu gateway habis (HP Termux tidak merespons atau modem lokal sedang lambat)."
+      : `Tidak dapat menghubungi HP Termux Gateway: ${err.message}`;
+    return { ok: false, gatewayOffline: true, error: msg };
+  }
+}
+
+function formatModemTelegramReport(data, isSnapshot = false) {
+  const m = data?.modem || {};
+  const net = data?.network || {};
+  const checkedStr = data?.checkedAt
+    ? new Date(data.checkedAt).toLocaleString("id-ID", { timeZone: "Asia/Jakarta" })
+    : "-";
+
+  const lines = [];
+  lines.push(isSnapshot ? "📋 *STATUS MODEM WI-FI (SNAPSHOT TERAKHIR)*" : "📡 *MONITOR MODEM WI-FI (LIVE)*");
+  if (isSnapshot) {
+    lines.push("_HP Termux sedang di luar Wi-Fi modem. Menampilkan rekaman pemantauan terakhir._");
+  }
+  lines.push("");
+  lines.push(`• Perangkat: *${m.model || data?.activeBrand || "Modem Wi-Fi"}*`);
+  lines.push(`• Alamat: \`${data?.baseUrl || data?.host || "-"}\``);
+  lines.push(`• Login Modem: ${data?.loginOk ? "✅ Berhasil" : "👁️ Mode Pantau Jaringan"}`);
+  lines.push(`• Skor Koneksi: *${data?.healthScore ?? "-"}/100*`);
+  if (m.uptime) lines.push(`• Uptime: ${m.uptime}`);
+  if (typeof m.cpuPct === "number" || typeof m.memPct === "number") {
+    lines.push(`• CPU / RAM: ${m.cpuPct ?? "-"}% / ${m.memPct ?? "-"}%`);
+  }
+  if (m.optical && (m.optical.rxPowerDbm !== null && m.optical.rxPowerDbm !== undefined)) {
+    lines.push(`• Optik GPON: RX *${m.optical.rxPowerDbm} dBm*${m.optical.txPowerDbm != null ? ` | TX ${m.optical.txPowerDbm} dBm` : ""}${m.optical.tempC != null ? ` | ${m.optical.tempC}°C` : ""}`);
+  } else if (m.cellularSignal?.rsrp) {
+    lines.push(`• Sinyal 4G: RSRP *${m.cellularSignal.rsrp}*${m.cellularSignal.sinr ? ` | SINR ${m.cellularSignal.sinr}` : ""}`);
+  }
+  if (net.lanPing?.ok) {
+    lines.push(`• Ping Wi-Fi → Modem: *${net.lanPing.avgMs} ms* (jitter ${net.lanPing.jitterMs} ms)`);
+  }
+  if (net.internetPing?.ok) {
+    lines.push(`• Ping Internet: *${net.internetPing.avgMs} ms* (loss ${net.internetPing.lossPct}%)`);
+  }
+  if (typeof net.downloadMbps === "number") {
+    lines.push(`• Estimasi Speed: *${net.downloadMbps} Mbps*`);
+  }
+  if (net.fastestDns) {
+    lines.push(`• DNS Tercepat: \`${net.fastestDns}\``);
+  }
+  if (Array.isArray(m.clients) && m.clients.length > 0) {
+    lines.push(`• Perangkat Aktif: *${m.clients.length}* perangkat`);
+  }
+  lines.push(`• Diperiksa: ${checkedStr} WIB`);
+
+  const recs = Array.isArray(data?.recommendations) ? data.recommendations.slice(0, 4) : [];
+  if (recs.length > 0) {
+    lines.push("");
+    lines.push("💡 *Analisis & Rekomendasi:*");
+    for (const r of recs) lines.push(`- ${r}`);
+  }
+  lines.push("");
+  lines.push("Ketik `/modem reboot` untuk restart modem jarak jauh saat HP terhubung Wi-Fi.");
+  return lines.join("\n");
+}
 
 async function adminApi(request, env, pathname, url) {
   if (!(await adminAuthorized(request, env, url))) {
@@ -14072,6 +14745,95 @@ async function adminApi(request, env, pathname, url) {
       docAllowedNumbers,
       connectedPhone
     });
+  }
+
+  // --- API MONITOR & OPTIMASI MODEM WI-FI (UNIVERSAL SEMUA MEREK) ---
+  if (pathname === "/admin/api/modem" && request.method === "GET") {
+    const cfg = await getModemConfig(env);
+    const waConfig = await getWaGatewayConfig(env);
+    const lastSnapshot = await getModemLastSnapshot(env);
+    return json({
+      ok: true,
+      config: maskModemConfig(cfg),
+      gatewayConfigured: Boolean(waConfig.url),
+      lastSnapshot
+    });
+  }
+
+  if (pathname === "/admin/api/modem" && request.method === "POST") {
+    const body = await request.json();
+    const saved = await setModemConfig(env, body);
+    let probe = null;
+    if (body.testProbe) {
+      probe = await callGatewayModem(env, "/modem/probe", saved, 20000);
+    }
+    return json({
+      ok: true,
+      config: maskModemConfig(saved),
+      probe
+    });
+  }
+
+  if (pathname === "/admin/api/modem/probe" && request.method === "POST") {
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {}
+    const saved = await getModemConfig(env);
+    const payload = body.autoDetect
+      ? {
+          host: "",
+          brand: "auto",
+          protocol: body.protocol || "http",
+          port: body.port || ""
+        }
+      : {
+          brand: body.brand || saved.brand,
+          host: body.host || saved.host,
+          protocol: body.protocol || saved.protocol,
+          port: body.port !== undefined ? body.port : saved.port,
+          username: body.username !== undefined ? body.username : saved.username,
+          password: body.password ? body.password : saved.password
+        };
+    const result = await callGatewayModem(env, "/modem/probe", payload, 18000);
+    return json(result);
+  }
+
+  if (pathname === "/admin/api/modem/status" && request.method === "POST") {
+    const saved = await getModemConfig(env);
+    const lastSnapshot = await getModemLastSnapshot(env);
+    const result = await callGatewayModem(env, "/modem/status", saved, 25000);
+    if (result?.ok) {
+      await saveModemLastSnapshot(env, result);
+      return json(result);
+    }
+    return json({
+      ok: false,
+      awayFromWifi: Boolean(result?.awayFromWifi),
+      gatewayOffline: Boolean(result?.gatewayOffline),
+      gatewayOutdated: Boolean(result?.gatewayOutdated),
+      error: result?.error || "Modem tidak dapat dijangkau saat ini.",
+      lastSnapshot
+    });
+  }
+
+  if (pathname === "/admin/api/modem/action" && request.method === "POST") {
+    const body = await request.json();
+    const action = String(body.action || "").toLowerCase();
+    if (!["reboot", "set_channel", "dns_benchmark"].includes(action)) {
+      return json({ ok: false, error: `Aksi '${action}' tidak didukung.` }, 400);
+    }
+    const saved = await getModemConfig(env);
+    if (!saved.host && action !== "dns_benchmark") {
+      return json({ ok: false, error: "Simpan IP & kredensial login modem terlebih dahulu." }, 400);
+    }
+    const result = await callGatewayModem(env, "/modem/action", {
+      ...saved,
+      action,
+      band: body.band || "2.4g",
+      channel: body.channel || "Auto"
+    }, 22000);
+    return json(result);
   }
 
   // --- API GITHUB TOKEN ---
