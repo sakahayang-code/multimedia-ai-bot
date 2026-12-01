@@ -5205,10 +5205,10 @@ async function sendAdminWhatsAppMenu(env, chatId) {
 
     buttons = [
       ...actionRows,
-      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }],
-      [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
+      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔐 Izin Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "🔁 Restart Koneksi WA", callback_data: "wa_restart_session" }, { text: "🛠️ Perbaiki Sesi Pesan", callback_data: "wa_repair_session" }],
-      [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }, { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }],
+      [{ text: "🩺 Diagnostik & Log WA", callback_data: "wa_diag_check" }, { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }],
+      [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
     ];
   } else if (status.connected) {
@@ -8116,6 +8116,90 @@ async function handleCallbackQuery(env, query) {
         `⚠️ Belum dapat menghubungi gateway: ${e.message}\n\n` +
         "Pastikan Termux di HP Anda sedang aktif (jalankan `bash ~/wa-gateway/start.sh`).",
         { parse_mode: "Markdown" }
+      );
+    }
+    return;
+  }
+
+  // Diagnostik & Log Gateway WhatsApp (Admin Only)
+  if (data === "wa_diag_check") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id, "Mengambil diagnostik gateway...");
+    const config = await getWaGatewayConfig(env);
+    if (!config.url) {
+      await sendText(env, chatId, "URL gateway belum dikonfigurasi.");
+      return;
+    }
+    const baseUrl = config.url.replace(/\/+$/, "");
+    const headers = { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" };
+    try {
+      const [diagRes, logsRes] = await Promise.all([
+        fetch(`${baseUrl}/diag`, { headers, signal: AbortSignal.timeout(10000) }),
+        fetch(`${baseUrl}/logs`, { headers, signal: AbortSignal.timeout(10000) }).catch(() => null)
+      ]);
+      if (!diagRes.ok) {
+        const errBody = await diagRes.text().catch(() => "");
+        await sendText(env, chatId, `⚠️ Gagal ambil /diag (HTTP ${diagRes.status}): ${errBody.slice(0, 300)}`);
+        return;
+      }
+      const diag = await diagRes.json();
+      const lines = [
+        `🩺 DIAGNOSTIK GATEWAY WHATSAPP`,
+        `PID: ${diag.pid || "-"} | Uptime: ${diag.uptime || 0} detik`,
+        ``
+      ];
+      for (const s of (diag.sessions || [])) {
+        lines.push(`• ${s.name || s.id}: ${s.connected ? "TERHUBUNG" : "TERPUTUS"} (${s.status})`);
+        lines.push(`  HP: ${s.user?.phone || "-"} | Versi: ${s.waVersion || "-"} (${s.waVersionSource || "-"})`);
+        lines.push(`  WS: ${s.wsReadyState ?? "-"} | Ping: ${s.lastPongAgoSec ?? "-"}d lalu | Inbound: ${s.lastInboundAgoSec ?? "-"}d lalu`);
+        if (s.lastDisconnect) {
+          lines.push(`  Putus terakhir: ${s.lastDisconnect.message || "-"} (kode ${s.lastDisconnect.statusCode || "-"})`);
+        }
+      }
+      const evs = (diag.recentEvents || []).slice(-10);
+      lines.push(``);
+      lines.push(`📨 Event Terakhir (${evs.length}):`);
+      if (evs.length === 0) {
+        lines.push(`(Belum ada event pesan masuk sejak gateway restart)`);
+      } else {
+        for (const ev of evs) {
+          const t = (ev.time || "").slice(11, 19);
+          const extra = ev.err ? ` err=${ev.err}` : (ev.hasReply !== undefined ? ` reply=${ev.hasReply}` : (ev.text ? ` txt="${String(ev.text).slice(0, 30)}"` : (ev.messages ? ` msgs=${ev.messages.map(m => `${m.fromMe ? "me" : "in"}:${m.hasMessage ? (m.msgTypes?.[0] || "ok") : `stub${m.stubType}`}`).join(",")}` : "")));
+          lines.push(`${t} [${ev.session || "def"}] ${ev.step}${extra}`);
+        }
+      }
+      if (logsRes && logsRes.ok) {
+        const rawLog = await logsRes.text().catch(() => "");
+        const lastLogs = rawLog.trim().split("\n").slice(-8).map(l => l.slice(0, 140));
+        if (lastLogs.length > 0) {
+          lines.push(``);
+          lines.push(`📜 Log Terakhir:`);
+          lines.push(...lastLogs);
+        }
+      }
+      await sendText(env, chatId, lines.join("\n").slice(0, 3800), {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🔄 Muat Ulang Diagnostik", callback_data: "wa_diag_check" }],
+            [{ text: "🔁 Restart Koneksi WA", callback_data: "wa_restart_session" }, { text: "🛠️ Perbaiki Sesi", callback_data: "wa_repair_session" }],
+            [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+          ]
+        }
+      });
+    } catch (e) {
+      await sendText(env, chatId,
+        `⚠️ Gateway tidak dapat dijangkau (${e.message}).\n\nKemungkinan Termux atau Cloudflare Tunnel di HP sedang mati. Buka Termux lalu jalankan:\nbash ~/wa-gateway/start.sh`,
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "🔄 Coba Lagi", callback_data: "wa_diag_check" }],
+              [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+            ]
+          }
+        }
       );
     }
     return;

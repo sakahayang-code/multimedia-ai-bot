@@ -1019,6 +1019,7 @@ class WhatsAppSession {
       for (const file of files) {
         if (file === "creds.json") continue;
         if (
+          file.startsWith("session-") ||
           file.startsWith("sender-key-") ||
           file.startsWith("app-state-sync-key-")
         ) {
@@ -1358,6 +1359,7 @@ app.get("/logs", requireSecret, (req, res) => {
  * Diagnostik lengkap event WhatsApp & riwayat upsert
  */
 app.get("/diag", requireSecret, (req, res) => {
+  const now = Date.now();
   res.json({
     ok: true,
     pid: process.pid,
@@ -1372,6 +1374,10 @@ app.get("/diag", requireSecret, (req, res) => {
       hasSavedSession: s.hasSavedSession(),
       waVersion: s.waVersion ? s.waVersion.join(".") : null,
       waVersionSource: s.waVersionSource || null,
+      wsReadyState: s.getWsReadyState(),
+      missedPings: s.missedPings || 0,
+      lastPongAgoSec: s.lastPongAt ? Math.round((now - s.lastPongAt) / 1000) : null,
+      lastInboundAgoSec: s.lastInboundAt ? Math.round((now - s.lastInboundAt) / 1000) : null,
       lastDisconnect: s.lastDisconnect
     })),
     recentEvents: recentUpsertEvents.slice(-25)
