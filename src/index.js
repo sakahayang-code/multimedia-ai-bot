@@ -4916,7 +4916,451 @@ async function handleWhatsAppMessage(env, payload, origin) {
   }
 }
 
-async function handleWhatsAppWebhook(env, payload, origin) {
+// ==========================================
+// AI WHATSAPP RADAR & FILTER CERDAS -> TELEGRAM ADMIN
+// Memantau Chat Pribadi, Grup WA (@g.us), & Saluran (@newsletter),
+// menyaring informasi penting memakai Gemini AI, lalu mengirim alert + tombol balas langsung ke Telegram.
+// ==========================================
+
+let waRadarTableReady = false;
+async function ensureWaRadarTable(env) {
+  if (waRadarTableReady || !env.DB) return;
+  try {
+    await env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS wa_radar_alerts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT DEFAULT 'default',
+        source_type TEXT DEFAULT 'private',
+        chat_jid TEXT NOT NULL,
+        chat_name TEXT,
+        sender_name TEXT,
+        sender_phone TEXT,
+        urgency TEXT DEFAULT 'important',
+        category TEXT DEFAULT 'Umum',
+        summary TEXT,
+        original_text TEXT,
+        suggested_reply TEXT,
+        reason TEXT,
+        replied INTEGER DEFAULT 0,
+        created_at TEXT DEFAULT (datetime('now'))
+      )
+    `).run();
+    await env.DB.prepare(`
+      CREATE INDEX IF NOT EXISTS idx_wa_radar_created_at ON wa_radar_alerts(created_at DESC)
+    `).run();
+    waRadarTableReady = true;
+  } catch (e) {
+    console.error("ensureWaRadarTable warning:", e);
+  }
+}
+
+async function getWaRadarConfig(env) {
+  const def = {
+    enabled: true,
+    sources: { private: true, group: true, channel: true },
+    minUrgency: "important", // "critical" | "important" | "info"
+    customRules: "",
+    priorityKeywords: [],
+    vipChats: [],
+    mutedChats: [],
+    analyzeImages: true
+  };
+  try {
+    if (!env.DB) return def;
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='wa_radar_config'").first();
+    if (!row?.value) return def;
+    const parsed = JSON.parse(row.value);
+    return {
+      enabled: parsed.enabled !== false,
+      sources: {
+        private: parsed.sources?.private !== false,
+        group: parsed.sources?.group !== false,
+        channel: parsed.sources?.channel !== false
+      },
+      minUrgency: ["critical", "important", "info"].includes(parsed.minUrgency) ? parsed.minUrgency : "important",
+      customRules: String(parsed.customRules || "").trim().slice(0, 1200),
+      priorityKeywords: Array.isArray(parsed.priorityKeywords) ? parsed.priorityKeywords.map(s => String(s).trim()).filter(Boolean).slice(0, 40) : [],
+      vipChats: Array.isArray(parsed.vipChats) ? parsed.vipChats.filter(Boolean).slice(0, 50) : [],
+      mutedChats: Array.isArray(parsed.mutedChats) ? parsed.mutedChats.filter(Boolean).slice(0, 100) : [],
+      analyzeImages: parsed.analyzeImages !== false
+    };
+  } catch {
+    return def;
+  }
+}
+
+async function setWaRadarConfig(env, patch = {}) {
+  const prev = await getWaRadarConfig(env);
+  const next = {
+    enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : prev.enabled,
+    sources: {
+      private: patch.sources?.private !== undefined ? Boolean(patch.sources.private) : prev.sources.private,
+      group: patch.sources?.group !== undefined ? Boolean(patch.sources.group) : prev.sources.group,
+      channel: patch.sources?.channel !== undefined ? Boolean(patch.sources.channel) : prev.sources.channel
+    },
+    minUrgency: ["critical", "important", "info"].includes(patch.minUrgency) ? patch.minUrgency : prev.minUrgency,
+    customRules: patch.customRules !== undefined ? String(patch.customRules || "").trim().slice(0, 1200) : prev.customRules,
+    priorityKeywords: Array.isArray(patch.priorityKeywords)
+      ? patch.priorityKeywords.map(s => String(s).trim()).filter(Boolean).slice(0, 40)
+      : prev.priorityKeywords,
+    vipChats: Array.isArray(patch.vipChats) ? patch.vipChats.filter(Boolean).slice(0, 50) : prev.vipChats,
+    mutedChats: Array.isArray(patch.mutedChats) ? patch.mutedChats.filter(Boolean).slice(0, 100) : prev.mutedChats,
+    analyzeImages: patch.analyzeImages !== undefined ? Boolean(patch.analyzeImages) : prev.analyzeImages
+  };
+  await env.DB.prepare(`
+    INSERT INTO settings(key, value) VALUES('wa_radar_config', ?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+  `).bind(JSON.stringify(next)).run();
+  return next;
+}
+
+function escapeRadarMd(str) {
+  return String(str || "")
+    .replace(/([_*`\[\]])/g, "\\$1");
+}
+
+function matchesRadarChatEntry(list, jid, phone, chatName, senderName) {
+  if (!Array.isArray(list) || list.length === 0) return false;
+  const jidLow = String(jid || "").toLowerCase();
+  const phoneDigits = String(phone || "").replace(/\D/g, "");
+  const chatLow = String(chatName || "").toLowerCase();
+  const senderLow = String(senderName || "").toLowerCase();
+
+  for (const item of list) {
+    const raw = typeof item === "string" ? item : (item?.id || item?.jid || item?.label || "");
+    const val = String(raw || "").trim().toLowerCase();
+    if (!val) continue;
+    if (jidLow && (jidLow === val || jidLow.startsWith(val + "@"))) return true;
+    const valDigits = val.replace(/\D/g, "");
+    if (valDigits.length >= 8 && phoneDigits && (phoneDigits.endsWith(valDigits.slice(-9)) || valDigits.endsWith(phoneDigits.slice(-9)))) {
+      return true;
+    }
+    if (val.length >= 3 && ((chatLow && chatLow.includes(val)) || (senderLow && senderLow.includes(val)))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isTrivialWaNoise(text) {
+  const clean = String(text || "").trim();
+  if (!clean) return true;
+  if (/\b(urgent|mendesak|darurat|penting|tolong|transfer|bayar|tagihan|lunas|struk|invoice|order|pesan|beli|komplain|batal|error|down|mati|rusak|otp|verifikasi|bkn|cpns|pppk|rapat|meeting|deadline|jadwal|pengumuman|resmi|edaran|ujian|kecelakaan|sakit|rs|rumah sakit|polisi|pencurian|penipuan)\b/i.test(clean)) {
+    return false;
+  }
+  if (clean.length < 8 && !/[0-9?]|https?:\/\//i.test(clean)) return true;
+  if (/^(ok|oke|okay|okey|siap+|sip+|sipp+|y|ya|iya|yap|yup|nope|gak|nggak|engga|tidak|tdk|makasih|terima kasih|terimakasih|thx|thanks|tq|ty|sama[\s-]*sama|wkwk+|haha+|hehe+|hihi+|kwkw+|mantap+|keren+|jos+|gas+|lanjut+|amin+|aamiin+|alhamdulillah|allhamdulillah|insyaallah|masyaallah|waalaikumsalam|assalamualaikum|assalamu'alaikum|salam|halo|hallo|hai|hi|hey|pagi|selamat pagi|siang|selamat siang|sore|selamat sore|malam|selamat malam|p|pp|tes|test|testing|hadir|ikut|nyimak|izin nyimak|noted|baik|oke siap|siap laksanakan)(?:\s+(?:ya+|kak|min|pak|bu|mas|mbak|bang|bro|gan|bos|semua|banyak|bgt|banget))?[\s!.,?🙏👍👌😂🤣❤️🔥💯😊😁😅🎉👏]*$/i.test(clean)) {
+    return true;
+  }
+  return false;
+}
+
+async function sendWaDirectReply(env, sessionId, targetJid, text) {
+  const { url, secret } = await getWaGatewayConfig(env);
+  if (!url) {
+    return { ok: false, error: "URL WhatsApp Gateway belum diatur." };
+  }
+  try {
+    const resp = await fetch(`${url}/send`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-gateway-secret": secret
+      },
+      body: JSON.stringify({
+        session: sessionId || "default",
+        jid: targetJid,
+        text: String(text || "")
+      }),
+      signal: AbortSignal.timeout(22000)
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      return { ok: false, error: data.error || `Gateway HTTP ${resp.status}` };
+    }
+    return { ok: true, messageId: data.messageId, to: data.to || targetJid };
+  } catch (err) {
+    return { ok: false, error: `Gagal menghubungi gateway WhatsApp: ${err.message}` };
+  }
+}
+
+async function analyzeWaMessageForRadar(env, meta, cfg) {
+  const sourceDesc = meta.sourceType === "group"
+    ? `Grup WhatsApp "${meta.chatName || "Grup"}"`
+    : (meta.sourceType === "channel"
+      ? `Saluran/Channel WhatsApp "${meta.chatName || "Saluran"}"`
+      : `Chat Pribadi dari "${meta.senderName || meta.senderPhone || "Kontak"}"`);
+
+  const systemPrompt =
+    `Anda adalah AI Radar Intelijen & Penyaring Pesan WhatsApp untuk pemilik akun (Administrator).\n` +
+    `Tugas Anda: menilai apakah sebuah pesan WhatsApp yang masuk BENAR-BENAR PENTING dan layak diberitahukan ke Telegram pemilik akun, lalu meringkasnya secara padat dan akurat.\n\n` +
+    `KATEGORI PESAN PENTING (is_important = true):\n` +
+    `1. "critical" (🔴 MENDESAK): Darurat keluarga/kesehatan/keamanan, transaksi/transfer/tagihan bermasalah, komplain pelanggan marah/urgent, akun/server down, OTP/keamanan akun, deadline hari ini atau dalam hitungan jam, panggilan mendesak.\n` +
+    `2. "important" (🟠 PENTING): Pesanan/pembelian produk/jasa, pertanyaan bisnis/pelanggan serius, konfirmasi pembayaran, pengumuman resmi/instansi/BKN/CPNS/PPPK/kantor/sekolah, jadwal rapat/acara/deadline mendatang, dokumen penting, pesan personal bermakna dari kontak penting.\n` +
+    `3. "info" (🟡 INFO): Informasi bermanfaat namun tidak mendesak (update berita/saluran relevan, pengingat umum, tawaran kerja sama awal).\n` +
+    `4. "ignore" (⚪ ABAIKAN — is_important = false): Obrolan ringan/candaan grup, basa-basi, ucapan umum tanpa tindak lanjut, spam iklan/promosi massal tidak relevan, stiker/meme hiburan, pesan berantai hoax/forward tidak penting.\n\n` +
+    (cfg.customRules ? `ATURAN FILTER KHUSUS DARI PEMILIK AKUN (PRIORITAS TINGGI):\n${cfg.customRules}\n\n` : "") +
+    (meta.isVip ? `CATATAN: Pengirim/Grup ini termasuk DAFTAR VIP pemilik akun — nilai lebih teliti dan jangan abaikan jika ada permintaan/info.\n\n` : "") +
+    (meta.matchedKeywords?.length ? `CATATAN: Pesan cocok dengan kata kunci prioritas pemilik: ${meta.matchedKeywords.join(", ")}.\n\n` : "") +
+    `BALAS HANYA DENGAN JSON VALID TANPA MARKDOWN LAIN:\n` +
+    `{\n` +
+    `  "is_important": true atau false,\n` +
+    `  "urgency": "critical" | "important" | "info" | "ignore",\n` +
+    `  "category": "Keuangan/Transfer" | "Pesanan/Pelanggan" | "Pengumuman/Instansi" | "Jadwal/Deadline" | "Darurat/Keluarga" | "Keamanan/Teknis" | "Kerja/Koordinasi" | "Informasi",\n` +
+    `  "summary": "Intisari padat 1-2 kalimat bahasa Indonesia yang langsung pada inti informasi/angka/tanggal/tindakan",\n` +
+    `  "reason": "Alasan singkat (maks 1 kalimat) mengapa pesan ini penting atau diabaikan",\n` +
+    `  "suggested_reply": "Saran balasan sopan singkat siap kirim ke WhatsApp (KOSONGKAN '' jika sumber adalah Saluran/Channel satu arah atau pengumuman yang tidak perlu dibalas)"\n` +
+    `}`;
+
+  const promptLines = [
+    `Sumber: ${sourceDesc}`,
+    `Pengirim: ${meta.senderName || "-"}${meta.senderPhone ? ` (+${meta.senderPhone})` : ""}`,
+    meta.docName ? `Lampiran Dokumen: ${meta.docName}` : "",
+    meta.order ? `Pesanan Katalog: ${meta.order.orderTitle || ""} (${meta.order.itemCount || 1} item, Rp ${Number(meta.order.amount || 0).toLocaleString("id-ID")})` : "",
+    `Isi Pesan:\n${meta.text || (meta.hasImage ? "[Hanya gambar/poster tanpa caption — baca teks/isi gambar untuk menilai kepentingannya]" : "[Tanpa teks]")}`
+  ].filter(Boolean).join("\n");
+
+  let mediaOpt = null;
+  if (cfg.analyzeImages && meta.image?.base64 && !meta.image?.failed) {
+    try {
+      mediaOpt = {
+        bytes: base64ToUint8Array(meta.image.base64),
+        mimeType: meta.image.mimeType || "image/jpeg"
+      };
+    } catch {}
+  }
+
+  try {
+    const raw = await askGemini(env, {
+      prompt: promptLines,
+      systemPrompt,
+      media: mediaOpt
+    });
+    const parsed = extractJsonFromText(raw);
+    if (parsed && typeof parsed === "object") {
+      const urg = ["critical", "important", "info", "ignore"].includes(String(parsed.urgency || "").toLowerCase())
+        ? String(parsed.urgency).toLowerCase()
+        : (parsed.is_important ? "important" : "ignore");
+      return {
+        is_important: Boolean(parsed.is_important) && urg !== "ignore",
+        urgency: urg,
+        category: String(parsed.category || "Informasi").slice(0, 50),
+        summary: String(parsed.summary || "").trim().slice(0, 500),
+        reason: String(parsed.reason || "").trim().slice(0, 250),
+        suggested_reply: meta.sourceType === "channel" ? "" : String(parsed.suggested_reply || "").trim().slice(0, 500)
+      };
+    }
+  } catch (err) {
+    console.error("analyzeWaMessageForRadar error:", err);
+  }
+
+  if (meta.isVip || (meta.matchedKeywords && meta.matchedKeywords.length > 0) || meta.order) {
+    return {
+      is_important: true,
+      urgency: "important",
+      category: meta.order ? "Pesanan/Pelanggan" : "Prioritas",
+      summary: (meta.text || meta.order?.orderTitle || "Pesan baru dengan lampiran").slice(0, 220),
+      reason: meta.isVip ? "Pengirim/Grup VIP" : (meta.order ? "Pesanan katalog masuk" : `Cocok kata kunci: ${meta.matchedKeywords.join(", ")}`),
+      suggested_reply: ""
+    };
+  }
+  return null;
+}
+
+async function processWaRadarMessage(env, payload) {
+  try {
+    if (!payload || payload.fromMe) return null;
+    const cfg = await getWaRadarConfig(env);
+    if (!cfg.enabled) return null;
+
+    const sourceType = payload.sourceType || (String(payload.jid || "").endsWith("@g.us") ? "group" : (String(payload.jid || "").endsWith("@newsletter") ? "channel" : "private"));
+    if (!cfg.sources[sourceType]) return null;
+
+    const chatJid = String(payload.jid || payload.targetJid || "").trim();
+    if (!chatJid) return null;
+
+    const senderPhone = String(payload.senderPhone || payload.realPhone || payload.from || "").replace(/\D/g, "");
+    const senderName = String(payload.senderName || payload.name || senderPhone || "Pengguna WA").trim();
+    const chatName = String(payload.chatName || (sourceType === "private" ? senderName : chatJid.split("@")[0])).trim();
+    const text = String(payload.text || "").trim();
+    const hasImage = Boolean(payload.image?.base64 && !payload.image?.failed);
+
+    if (matchesRadarChatEntry(cfg.mutedChats, chatJid, senderPhone, chatName, senderName)) {
+      return null;
+    }
+
+    const isVip = matchesRadarChatEntry(cfg.vipChats, chatJid, senderPhone, chatName, senderName);
+    const lowText = text.toLowerCase();
+    const matchedKeywords = (cfg.priorityKeywords || []).filter(kw => kw && lowText.includes(kw.toLowerCase()));
+
+    if (!isVip && matchedKeywords.length === 0 && !payload.order && !(hasImage && cfg.analyzeImages) && !payload.docName) {
+      if (isTrivialWaNoise(text)) {
+        return null;
+      }
+    }
+
+    await ensureWaRadarTable(env);
+
+    if (text && env.DB) {
+      try {
+        const dup = await env.DB.prepare(`
+          SELECT id FROM wa_radar_alerts
+          WHERE chat_jid = ? AND original_text = ? AND created_at >= datetime('now', '-2 minutes')
+          LIMIT 1
+        `).bind(chatJid, text.slice(0, 1000)).first();
+        if (dup) return null;
+      } catch {}
+    }
+
+    const verdict = await analyzeWaMessageForRadar(env, {
+      sourceType,
+      chatJid,
+      chatName,
+      senderName,
+      senderPhone,
+      text,
+      docName: payload.docName || "",
+      order: payload.order || null,
+      hasImage,
+      image: payload.image || null,
+      isVip,
+      matchedKeywords
+    }, cfg);
+
+    if (!verdict || !verdict.is_important || verdict.urgency === "ignore") {
+      return null;
+    }
+
+    const rankMap = { ignore: 0, info: 1, important: 2, critical: 3 };
+    const msgRank = rankMap[verdict.urgency] || 0;
+    let minRank = rankMap[cfg.minUrgency] || 2;
+    if (isVip || matchedKeywords.length > 0) minRank = Math.min(minRank, 1);
+    if (msgRank < minRank) return null;
+
+    const sessionId = payload.session || "default";
+    const storedOriginal = (text || (hasImage ? "[Gambar/Poster]" : (payload.docName ? `[Dokumen: ${payload.docName}]` : "-"))).slice(0, 1000);
+    let alertId = 0;
+    try {
+      const ins = await env.DB.prepare(`
+        INSERT INTO wa_radar_alerts
+          (session_id, source_type, chat_jid, chat_name, sender_name, sender_phone, urgency, category, summary, original_text, suggested_reply, reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).bind(
+        sessionId,
+        sourceType,
+        chatJid,
+        chatName.slice(0, 120),
+        senderName.slice(0, 120),
+        senderPhone.slice(0, 32),
+        verdict.urgency,
+        verdict.category,
+        verdict.summary,
+        storedOriginal,
+        verdict.suggested_reply || "",
+        verdict.reason || ""
+      ).run();
+      alertId = Number(ins?.meta?.last_row_id || 0);
+    } catch (dbErr) {
+      console.error("Failed to insert wa_radar_alerts:", dbErr);
+    }
+
+    const urgBadge = verdict.urgency === "critical"
+      ? "🔴 *MENDESAK — RADAR WA*"
+      : (verdict.urgency === "important" ? "🟠 *INFO PENTING — RADAR WA*" : "🟡 *INFO — RADAR WA*");
+    const srcLine = sourceType === "group"
+      ? `👥 *Grup:* ${escapeRadarMd(chatName)}\n👤 *Pengirim:* ${escapeRadarMd(senderName)}${senderPhone ? ` (\`+${senderPhone}\`)` : ""}`
+      : (sourceType === "channel"
+        ? `📢 *Saluran WA:* ${escapeRadarMd(chatName)}`
+        : `💬 *Chat Pribadi:* ${escapeRadarMd(senderName)}${senderPhone ? ` (\`+${senderPhone}\`)` : ""}`);
+
+    const timeWib = new Date().toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit" });
+    const excerpt = storedOriginal.length > 420 ? `${storedOriginal.slice(0, 420)}...` : storedOriginal;
+
+    let alertMsg =
+      `${urgBadge}\n` +
+      `${srcLine}\n` +
+      `🏷️ *Kategori:* ${escapeRadarMd(verdict.category)}${isVip ? " ⭐ VIP" : ""} • 🕒 ${timeWib} WIB\n\n` +
+      `🧠 *Intisari AI:*\n${escapeRadarMd(verdict.summary || excerpt)}\n\n` +
+      `📝 *Kutipan Pesan:*\n_${escapeRadarMd(excerpt)}_`;
+
+    if (verdict.suggested_reply && sourceType !== "channel") {
+      alertMsg += `\n\n💡 *Saran Balasan AI:*\n\`${verdict.suggested_reply.replace(/`/g, "'")}\``;
+    }
+
+    const keyboard = [];
+    if (alertId > 0) {
+      if (sourceType !== "channel") {
+        const replyRow = [{ text: "✍️ Balas Langsung", callback_data: `radar_reply_${alertId}` }];
+        if (verdict.suggested_reply) {
+          replyRow.push({ text: "🤖 Kirim Saran AI", callback_data: `radar_send_ai_${alertId}` });
+        }
+        keyboard.push(replyRow);
+      }
+      keyboard.push([
+        { text: sourceType === "group" ? "🔕 Bisu Grup Ini" : (sourceType === "channel" ? "🔕 Bisu Saluran Ini" : "🔕 Bisu Chat Ini"), callback_data: `radar_mute_${alertId}` },
+        { text: "🎯 Menu Radar WA", callback_data: "menu_wa_radar" }
+      ]);
+    } else {
+      keyboard.push([{ text: "🎯 Menu Radar WA", callback_data: "menu_wa_radar" }]);
+    }
+
+    await broadcastToAdmins(env, alertMsg, {
+      parse_mode: "Markdown",
+      reply_markup: { inline_keyboard: keyboard }
+    });
+
+    return { ok: true, alertId, urgency: verdict.urgency };
+  } catch (err) {
+    console.error("processWaRadarMessage error:", err);
+    return null;
+  }
+}
+
+async function generateWaRadarDigest(env) {
+  await ensureWaRadarTable(env);
+  const rows = await env.DB.prepare(`
+    SELECT id, source_type, chat_name, sender_name, urgency, category, summary, original_text, replied, created_at
+    FROM wa_radar_alerts
+    WHERE created_at >= datetime('now', '-24 hours')
+    ORDER BY created_at DESC
+    LIMIT 35
+  `).all();
+  const list = rows?.results || [];
+  if (list.length === 0) {
+    return {
+      ok: true,
+      count: 0,
+      digest: "📋 *Ringkasan AI Radar WhatsApp (24 Jam Terakhir)*\n\nBelum ada pesan penting yang tercatat dalam 24 jam terakhir. Semua terpantau tenang! ✅"
+    };
+  }
+
+  const rawItems = list.map((a, i) =>
+    `${i + 1}. [${a.urgency.toUpperCase()} | ${a.source_type} | ${a.category}] ${a.chat_name} (${a.sender_name}): ${a.summary || a.original_text} (status: ${a.replied ? "sudah dibalas" : "belum dibalas"})`
+  ).join("\n");
+
+  try {
+    const aiDigest = await askGemini(env, {
+      prompt: `Berikut ${list.length} pesan penting WhatsApp dalam 24 jam terakhir:\n\n${rawItems}\n\nBuat Ringkasan Eksekutif (Executive Digest) yang terstruktur rapi dalam bahasa Indonesia:\n1. Kelompokkan berdasarkan prioritas (Mendesak / Penting / Info).\n2. Soroti hal yang masih memerlukan tindak lanjut atau balasan.\n3. Buat padat, jelas, dan mudah dipindai cepat di layar HP.`,
+      systemPrompt: "Anda adalah Sekretaris Eksekutif AI yang merangkum laporan intelijen pesan WhatsApp harian secara padat, akurat, dan terstruktur."
+    });
+    return {
+      ok: true,
+      count: list.length,
+      digest: `🧠 *Ringkasan AI Radar WhatsApp (24 Jam • ${list.length} Info Penting)*\n\n${aiDigest}`
+    };
+  } catch (e) {
+    const fallback = list.slice(0, 10).map((a, i) =>
+      `${i + 1}. ${a.urgency === "critical" ? "🔴" : (a.urgency === "important" ? "🟠" : "🟡")} *${escapeRadarMd(a.chat_name)}*: ${escapeRadarMd(a.summary || a.original_text)}`
+    ).join("\n");
+    return {
+      ok: true,
+      count: list.length,
+      digest: `📋 *Ringkasan Radar WhatsApp (24 Jam • ${list.length} Info)*\n\n${fallback}`
+    };
+  }
+}
+
+async function handleWhatsAppWebhook(env, payload, origin, ctx = null) {
   if (!payload || !payload.event) {
     return json({ ok: false, error: "Missing event in payload" }, 400);
   }
@@ -5084,7 +5528,34 @@ async function handleWhatsAppWebhook(env, payload, origin) {
     return json({ ok: true });
   }
 
+  // Event khusus AI Radar dari Grup WA (@g.us) & Saluran (@newsletter) — HANYA PANTAU, TANPA BALAS!
+  if (payload.event === "radar_message") {
+    const radarPromise = processWaRadarMessage(env, payload);
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(radarPromise);
+    } else {
+      await radarPromise;
+    }
+    return json({ ok: true, radar: true });
+  }
+
   if (payload.event === "message") {
+    // Jalankan AI Radar secara paralel & non-blocking untuk chat pribadi (kecuali self-chat fromMe)
+    if (!payload.fromMe) {
+      const radarPayload = {
+        ...payload,
+        sourceType: "private",
+        chatName: payload.name || payload.realPhone || payload.from,
+        senderName: payload.name || payload.realPhone || payload.from,
+        senderPhone: payload.realPhone || payload.from
+      };
+      const radarTask = processWaRadarMessage(env, radarPayload);
+      if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(radarTask);
+      } else {
+        radarTask.catch(() => {});
+      }
+    }
     const res = await handleWhatsAppMessage(env, payload, origin);
     if (!res) return json({ ok: true, reply: null });
     if (typeof res === "object" && res.file) {
@@ -5205,6 +5676,7 @@ async function sendAdminWhatsAppMenu(env, chatId) {
 
     buttons = [
       ...actionRows,
+      [{ text: "🎯 AI Radar & Filter WA", callback_data: "menu_wa_radar" }],
       [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔐 Izin Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "🔁 Restart Koneksi WA", callback_data: "wa_restart_session" }, { text: "🛠️ Perbaiki Sesi Pesan", callback_data: "wa_repair_session" }],
       [{ text: "🩺 Diagnostik & Log WA", callback_data: "wa_diag_check" }, { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }],
@@ -5227,6 +5699,7 @@ async function sendAdminWhatsAppMenu(env, chatId) {
         : "🤖 *Aturan Aktif:* Bot membalas semua pesan WhatsApp yang masuk menggunakan AI Gemini. Pengambilan berkas fisik dokumen dibatasi hanya bagi nomor yang diizinkan.");
 
     buttons = [
+      [{ text: "🎯 AI Radar & Filter WA", callback_data: "menu_wa_radar" }],
       [{ text: "📷 Scan QR Bot Kedua", callback_data: "wa_scan_qr_bot2" }],
       [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }],
       [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
@@ -6531,25 +7004,26 @@ async function sendAdminMenu(env, chatId) {
           ],
           [
             { text: "📱 Kelola WhatsApp", callback_data: "menu_whatsapp" },
-            { text: "📡 Modem Wi-Fi", callback_data: "menu_admin_modem" }
+            { text: "🎯 AI Radar WA", callback_data: "menu_wa_radar" }
           ],
           [
-            { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" },
-            { text: "💎 Kelola Harga Kuota", callback_data: "menu_manage_quota_prices" }
+            { text: "📡 Modem Wi-Fi", callback_data: "menu_admin_modem" },
+            { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" }
           ],
           [
-            { text: "📦 Produk Digital & File", callback_data: "menu_digital_products" },
-            { text: "🔑 Ganti API Key Gemini", callback_data: "edit_key" }
+            { text: "💎 Kelola Harga Kuota", callback_data: "menu_manage_quota_prices" },
+            { text: "📦 Produk Digital & File", callback_data: "menu_digital_products" }
           ],
           [
-            { text: "🔐 Sandi Dashboard", callback_data: "info_password" },
-            { text: "🤖 Pabrik Bot AI (Multi-Bot)", callback_data: "menu_bot_factory" }
+            { text: "🔑 Ganti API Key Gemini", callback_data: "edit_key" },
+            { text: "🔐 Sandi Dashboard", callback_data: "info_password" }
           ],
           [
-            { text: "📱 Rekening DANA (AI)", callback_data: "menu_admin_dana" },
-            { text: "💳 Pembayaran Multimediatama", callback_data: "menu_payment" }
+            { text: "🤖 Pabrik Bot AI (Multi-Bot)", callback_data: "menu_bot_factory" },
+            { text: "📱 Rekening DANA (AI)", callback_data: "menu_admin_dana" }
           ],
           [
+            { text: "💳 Pembayaran Multimediatama", callback_data: "menu_payment" },
             { text: "🔙 Kembali ke Menu Utama", callback_data: "menu_home" }
           ]
         ]
@@ -6752,6 +7226,116 @@ async function sendAdminModemChannelMenu(env, chatId) {
   );
 }
 
+async function sendAdminWaRadarMenu(env, chatId) {
+  await ensureWaRadarTable(env);
+  const cfg = await getWaRadarConfig(env);
+  const urls = await getAdminDashboardUrls(env);
+
+  let todayCount = 0;
+  let unrepliedCount = 0;
+  try {
+    const stat = await env.DB.prepare(`
+      SELECT
+        COUNT(*) AS total24,
+        SUM(CASE WHEN replied = 0 AND source_type != 'channel' THEN 1 ELSE 0 END) AS pending
+      FROM wa_radar_alerts
+      WHERE created_at >= datetime('now', '-24 hours')
+    `).first();
+    todayCount = Number(stat?.total24 || 0);
+    unrepliedCount = Number(stat?.pending || 0);
+  } catch {}
+
+  const urgLabel = cfg.minUrgency === "critical"
+    ? "🔴 Hanya Mendesak (Ketat)"
+    : (cfg.minUrgency === "info" ? "🟡 Semua Info + Penting + Mendesak" : "🟠 Penting & Mendesak (Seimbang)");
+
+  const text =
+    `🎯 *AI Radar & Filter Cerdas WhatsApp → Telegram*\n` +
+    `_Memantau semua sumber WhatsApp secara real-time, menyaring obrolan remeh dengan Gemini AI, & meneruskan informasi penting langsung ke Telegram Anda lengkap dengan tombol balas._\n\n` +
+    `• 📡 *Status Radar:* ${cfg.enabled ? "🟢 AKTIF" : "🔴 NONAKTIF"}\n` +
+    `• 📥 *Sumber Dipantau:* ` +
+      `Pribadi ${cfg.sources.private ? "✅" : "❌"} | ` +
+      `Grup ${cfg.sources.group ? "✅" : "❌"} | ` +
+      `Saluran ${cfg.sources.channel ? "✅" : "❌"}\n` +
+    `• 🎛️ *Sensitivitas AI:* ${urgLabel}\n` +
+    `• 🖼️ *Baca Gambar/Poster (Vision):* ${cfg.analyzeImages ? "✅ Aktif" : "⚪ Nonaktif"}\n` +
+    `• ⭐ *VIP:* \`${cfg.vipChats.length}\` | 🔑 *Kata Kunci:* \`${cfg.priorityKeywords.length}\` | 🔕 *Dibisukan:* \`${cfg.mutedChats.length}\`\n` +
+    `• 📊 *24 Jam Terakhir:* *${todayCount}* info penting (*${unrepliedCount}* belum dibalas)\n` +
+    (cfg.customRules ? `\n📝 *Kriteria AI Kustom:* _${escapeRadarMd(cfg.customRules.slice(0, 140))}${cfg.customRules.length > 140 ? "..." : ""}_\n` : "") +
+    `\n_Catatan: Grup & Saluran dipantau secara senyap (bot TIDAK membalas ke grup/saluran kecuali Anda klik tombol Balas Langsung)._`;
+
+  await sendText(env, chatId, text, {
+    parse_mode: "Markdown",
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: cfg.enabled ? "🔴 Matikan Radar" : "🟢 Aktifkan Radar", callback_data: "radar_toggle_enabled" },
+          { text: "🎛️ Ubah Sensitivitas", callback_data: "radar_cycle_urgency" }
+        ],
+        [
+          { text: `💬 Pribadi ${cfg.sources.private ? "✅" : "❌"}`, callback_data: "radar_toggle_src_private" },
+          { text: `👥 Grup ${cfg.sources.group ? "✅" : "❌"}`, callback_data: "radar_toggle_src_group" },
+          { text: `📢 Saluran ${cfg.sources.channel ? "✅" : "❌"}`, callback_data: "radar_toggle_src_channel" }
+        ],
+        [
+          { text: "📋 10 Info Penting Terakhir", callback_data: "radar_recent_logs" },
+          { text: "🧠 Ringkasan AI 24 Jam", callback_data: "radar_digest" }
+        ],
+        [
+          { text: "⚙️ Pengaturan Kriteria / VIP / Bisu", callback_data: "radar_settings_menu" }
+        ],
+        [
+          { text: "🖥️ Buka AI Radar di Web Dashboard", url: `${urls.baseUrl}#radarPanel` }
+        ],
+        [
+          { text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" },
+          { text: "👑 Panel Admin", callback_data: "menu_admin" }
+        ]
+      ]
+    }
+  });
+}
+
+async function sendAdminWaRadarSettingsMenu(env, chatId) {
+  const cfg = await getWaRadarConfig(env);
+  const kwText = cfg.priorityKeywords.length > 0 ? cfg.priorityKeywords.join(", ") : "Belum diatur (AI menilai otomatis semua topik)";
+  const vipText = cfg.vipChats.length > 0 ? cfg.vipChats.map(x => typeof x === "string" ? x : (x.label || x.id)).join(", ") : "Belum ada";
+  const muteText = cfg.mutedChats.length > 0 ? `${cfg.mutedChats.length} chat/grup dibisukan` : "Tidak ada";
+
+  const text =
+    `⚙️ *Pengaturan Filter Cerdas AI Radar WA*\n\n` +
+    `• 📝 *Kriteria AI Kustom:*\n  _${escapeRadarMd(cfg.customRules || "Default: semua yang dinilai penting/mendesak oleh AI")}_\n` +
+    `• 🔑 *Kata Kunci Prioritas:* \`${escapeRadarMd(kwText.slice(0, 180))}\`\n` +
+    `• ⭐ *Kontak / Grup VIP:* \`${escapeRadarMd(vipText.slice(0, 180))}\`\n` +
+    `• 🔕 *Daftar Bisu (Mute):* ${muteText}\n` +
+    `• 🖼️ *AI Vision Gambar/Poster:* ${cfg.analyzeImages ? "✅ Aktif" : "⚪ Nonaktif"}\n\n` +
+    `Pilih pengaturan yang ingin diubah atau uji filter AI secara langsung:`;
+
+  await sendText(env, chatId, text, {
+    parse_mode: "Markdown",
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: "📝 Atur Kriteria AI Kustom", callback_data: "radar_set_rules" },
+          { text: "🔑 Atur Kata Kunci", callback_data: "radar_set_keywords" }
+        ],
+        [
+          { text: "⭐ Atur Kontak/Grup VIP", callback_data: "radar_set_vip" },
+          { text: "🔕 Kelola Daftar Bisu", callback_data: "radar_manage_muted" }
+        ],
+        [
+          { text: `🖼️ Baca Gambar: ${cfg.analyzeImages ? "ON" : "OFF"}`, callback_data: "radar_toggle_images" },
+          { text: "🧪 Uji Simulasi Filter AI", callback_data: "radar_test_prompt" }
+        ],
+        [
+          { text: "🔙 Kembali ke Menu Radar", callback_data: "menu_wa_radar" },
+          { text: "👑 Panel Admin", callback_data: "menu_admin" }
+        ]
+      ]
+    }
+  });
+}
+
 async function sendAdminBotFactoryMenu(env, chatId) {
   const bots = await getManagedBots(env);
   let text =
@@ -6866,7 +7450,7 @@ async function sendGuideSubmenu(env, chatId, admin = false) {
     "• /reset - Menghapus konteks chat aktif saat ini\n" +
     "• /forget - Menghapus memori jangka panjang AI\n" +
     "• /help - Bantuan dan informasi umum" +
-    (admin ? "\n• /admin - Panel Administrator\n• /modem - Monitor & Pengaturan Modem Wi-Fi" : ""),
+    (admin ? "\n• /admin - Panel Administrator\n• /modem - Monitor & Pengaturan Modem Wi-Fi\n• /radar - AI Radar & Filter Cerdas WhatsApp" : ""),
     {
       reply_markup: { inline_keyboard: guideButtons }
     }
@@ -6900,6 +7484,9 @@ async function sendSettingsMenu(env, chatId, userId, admin = false) {
   if (admin) {
     settingsButtons.push([
       { text: "👑 Panel Administrator", callback_data: "menu_admin" },
+      { text: "🎯 AI Radar WA", callback_data: "menu_wa_radar" }
+    ]);
+    settingsButtons.push([
       { text: "📡 Modem Wi-Fi", callback_data: "menu_admin_modem" }
     ]);
   }
@@ -9450,6 +10037,348 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // --- SUBMENU & AKSI AI RADAR & FILTER CERDAS WHATSAPP -> TELEGRAM ---
+  if (data === "menu_wa_radar") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await sendAdminWaRadarMenu(env, chatId);
+    return;
+  }
+
+  if (data === "radar_settings_menu") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await sendAdminWaRadarSettingsMenu(env, chatId);
+    return;
+  }
+
+  if (data === "radar_toggle_enabled") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const cur = await getWaRadarConfig(env);
+    const next = await setWaRadarConfig(env, { enabled: !cur.enabled });
+    await answerCallback(env, query.id, `AI Radar WA ${next.enabled ? "Diaktifkan" : "Dimatikan"}`);
+    await sendAdminWaRadarMenu(env, chatId);
+    return;
+  }
+
+  if (data === "radar_cycle_urgency") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const cur = await getWaRadarConfig(env);
+    const order = ["important", "critical", "info"];
+    const nextUrg = order[(order.indexOf(cur.minUrgency) + 1) % order.length];
+    await setWaRadarConfig(env, { minUrgency: nextUrg });
+    const labelMap = { critical: "Hanya Mendesak", important: "Penting & Mendesak", info: "Semua Info" };
+    await answerCallback(env, query.id, `Sensitivitas: ${labelMap[nextUrg]}`);
+    await sendAdminWaRadarMenu(env, chatId);
+    return;
+  }
+
+  if (data.startsWith("radar_toggle_src_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const srcKey = data.slice("radar_toggle_src_".length);
+    if (["private", "group", "channel"].includes(srcKey)) {
+      const cur = await getWaRadarConfig(env);
+      const nextVal = !cur.sources[srcKey];
+      await setWaRadarConfig(env, { sources: { [srcKey]: nextVal } });
+      await answerCallback(env, query.id, `Sumber ${srcKey}: ${nextVal ? "Aktif" : "Nonaktif"}`);
+    } else {
+      await answerCallback(env, query.id);
+    }
+    await sendAdminWaRadarMenu(env, chatId);
+    return;
+  }
+
+  if (data === "radar_toggle_images") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const cur = await getWaRadarConfig(env);
+    const next = await setWaRadarConfig(env, { analyzeImages: !cur.analyzeImages });
+    await answerCallback(env, query.id, `Analisis Gambar Vision: ${next.analyzeImages ? "ON" : "OFF"}`);
+    await sendAdminWaRadarSettingsMenu(env, chatId);
+    return;
+  }
+
+  if (data === "radar_set_rules") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_radar_rules') ON CONFLICT(key) DO UPDATE SET value='awaiting_radar_rules'").bind(`admin_state_${userId}`).run();
+    await sendText(env, chatId,
+      "📝 *Atur Kriteria Filter AI Kustom*\n\n" +
+      "Tuliskan instruksi bebas apa saja yang wajib Anda ketahui dari WhatsApp.\n" +
+      "Contoh:\n`_Prioritaskan info BKN/CPNS, transfer pembayaran, komplain pelanggan, jadwal rapat, dan pesan keluarga. Abaikan info promo toko._`\n\n" +
+      "Ketik `hapus` untuk kembali ke filter otomatis default, atau `/cancel` untuk batal.",
+      { parse_mode: "Markdown" }
+    );
+    return;
+  }
+
+  if (data === "radar_set_keywords") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_radar_keywords') ON CONFLICT(key) DO UPDATE SET value='awaiting_radar_keywords'").bind(`admin_state_${userId}`).run();
+    await sendText(env, chatId,
+      "🔑 *Atur Kata Kunci Prioritas AI Radar*\n\n" +
+      "Pesan yang mengandung kata kunci ini akan selalu diperiksa prioritas oleh AI.\n" +
+      "Kirim daftar kata kunci dipisahkan koma (contoh: `BKN, transfer, rapat, urgent, invoice`).\n\n" +
+      "Ketik `hapus` untuk mengosongkan, atau `/cancel` untuk batal.",
+      { parse_mode: "Markdown" }
+    );
+    return;
+  }
+
+  if (data === "radar_set_vip") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_radar_vip') ON CONFLICT(key) DO UPDATE SET value='awaiting_radar_vip'").bind(`admin_state_${userId}`).run();
+    await sendText(env, chatId,
+      "⭐ *Atur Kontak / Grup VIP*\n\n" +
+      "Kirim nomor HP atau nama kontak/grup VIP dipisahkan koma (contoh: `085318766057, Grup Kantor, Ibu`).\n\n" +
+      "Ketik `hapus` untuk mengosongkan, atau `/cancel` untuk batal.",
+      { parse_mode: "Markdown" }
+    );
+    return;
+  }
+
+  if (data === "radar_manage_muted") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const cfg = await getWaRadarConfig(env);
+    if (!cfg.mutedChats || cfg.mutedChats.length === 0) {
+      await sendText(env, chatId, "🔕 Belum ada chat, grup, atau saluran WhatsApp yang dibisukan.", {
+        reply_markup: { inline_keyboard: [[{ text: "🔙 Pengaturan Radar", callback_data: "radar_settings_menu" }]] }
+      });
+      return;
+    }
+    const kb = cfg.mutedChats.slice(0, 15).map((item, idx) => {
+      const label = typeof item === "string" ? item : (item.label || item.id);
+      return [{ text: `🔔 Aktifkan Lagi: ${String(label).slice(0, 32)}`, callback_data: `radar_unmute_${idx}` }];
+    });
+    kb.push([{ text: "🔙 Kembali ke Pengaturan Radar", callback_data: "radar_settings_menu" }]);
+    await sendText(env, chatId,
+      `🔕 *Daftar Chat / Grup / Saluran Dibisukan (${cfg.mutedChats.length}):*\n\nKlik tombol di bawah untuk mengaktifkan kembali pemantauan:`,
+      { parse_mode: "Markdown", reply_markup: { inline_keyboard: kb } }
+    );
+    return;
+  }
+
+  if (data.startsWith("radar_unmute_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const idx = parseInt(data.slice("radar_unmute_".length), 10);
+    const cfg = await getWaRadarConfig(env);
+    if (!isNaN(idx) && idx >= 0 && idx < cfg.mutedChats.length) {
+      const removed = cfg.mutedChats.splice(idx, 1)[0];
+      await setWaRadarConfig(env, { mutedChats: cfg.mutedChats });
+      const label = typeof removed === "string" ? removed : (removed?.label || removed?.id || "Chat");
+      await answerCallback(env, query.id, `Diaktifkan kembali: ${label}`);
+    } else {
+      await answerCallback(env, query.id);
+    }
+    await sendAdminWaRadarSettingsMenu(env, chatId);
+    return;
+  }
+
+  if (data === "radar_test_prompt") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, 'awaiting_radar_test') ON CONFLICT(key) DO UPDATE SET value='awaiting_radar_test'").bind(`admin_state_${userId}`).run();
+    await sendText(env, chatId,
+      "🧪 *Uji Simulasi Filter AI Radar*\n\n" +
+      "Kirim contoh pesan WhatsApp apa saja (misal pengumuman grup, komplain, atau obrolan santai) untuk melihat bagaimana AI menilai urgensinya.\n\n" +
+      "Ketik `/cancel` untuk batal.",
+      { parse_mode: "Markdown" }
+    );
+    return;
+  }
+
+  if (data === "radar_recent_logs") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await ensureWaRadarTable(env);
+    const rows = await env.DB.prepare(`
+      SELECT id, source_type, chat_name, sender_name, urgency, category, summary, original_text, replied, created_at
+      FROM wa_radar_alerts
+      ORDER BY id DESC
+      LIMIT 10
+    `).all();
+    const list = rows?.results || [];
+    if (list.length === 0) {
+      await sendText(env, chatId, "📋 Belum ada informasi penting WhatsApp yang tertangkap AI Radar.", {
+        reply_markup: { inline_keyboard: [[{ text: "🔙 Menu Radar WA", callback_data: "menu_wa_radar" }]] }
+      });
+      return;
+    }
+    const lines = list.map((a, idx) => {
+      const icon = a.urgency === "critical" ? "🔴" : (a.urgency === "important" ? "🟠" : "🟡");
+      const src = a.source_type === "group" ? "👥" : (a.source_type === "channel" ? "📢" : "💬");
+      const status = a.replied ? "✅" : (a.source_type === "channel" ? "📢" : "⏳");
+      return `${idx + 1}. ${icon}${src} *${escapeRadarMd(a.chat_name || a.sender_name)}* [${escapeRadarMd(a.category)}] ${status}\n   _${escapeRadarMd((a.summary || a.original_text || "").slice(0, 120))}_`;
+    }).join("\n\n");
+
+    const replyBtns = list
+      .filter(a => a.source_type !== "channel")
+      .slice(0, 4)
+      .map(a => [{ text: `✍️ Balas #${a.id} (${(a.chat_name || a.sender_name || "WA").slice(0, 22)})`, callback_data: `radar_reply_${a.id}` }]);
+
+    await sendText(env, chatId,
+      `📋 *10 Info Penting WhatsApp Terakhir:*\n\n${lines}`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            ...replyBtns,
+            [{ text: "🧠 Ringkasan AI 24 Jam", callback_data: "radar_digest" }, { text: "🔄 Refresh", callback_data: "radar_recent_logs" }],
+            [{ text: "🔙 Kembali ke Menu Radar", callback_data: "menu_wa_radar" }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  if (data === "radar_digest") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id, "Menyusun ringkasan AI 24 jam...");
+    await sendText(env, chatId, "🧠 Menyusun Ringkasan Eksekutif AI dari seluruh pesan penting WhatsApp 24 jam terakhir...");
+    const result = await generateWaRadarDigest(env);
+    await sendText(env, chatId, result.digest, {
+      parse_mode: "Markdown",
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "📋 10 Info Terakhir", callback_data: "radar_recent_logs" }, { text: "🔙 Menu Radar WA", callback_data: "menu_wa_radar" }]
+        ]
+      }
+    });
+    return;
+  }
+
+  if (data.startsWith("radar_reply_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const alertId = parseInt(data.slice("radar_reply_".length), 10);
+    await ensureWaRadarTable(env);
+    const alert = alertId ? await env.DB.prepare("SELECT * FROM wa_radar_alerts WHERE id=?").bind(alertId).first() : null;
+    if (!alert) {
+      await answerCallback(env, query.id, "Data pesan tidak ditemukan", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    await env.DB.prepare("INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .bind(`admin_state_${userId}`, `awaiting_radar_reply_${alertId}`).run();
+
+    const targetDesc = alert.source_type === "group"
+      ? `Grup *${escapeRadarMd(alert.chat_name)}*`
+      : `*${escapeRadarMd(alert.sender_name || alert.chat_name)}*`;
+    await sendText(env, chatId,
+      `✍️ *Balas Langsung ke WhatsApp*\n\n` +
+      `• Tujuan: ${targetDesc}\n` +
+      `• Ringkasan: _${escapeRadarMd((alert.summary || alert.original_text || "").slice(0, 160))}_\n\n` +
+      `Silakan ketik pesan balasan Anda sekarang. Bot akan langsung mengirimkannya ke WhatsApp tujuan.\n\n` +
+      `Ketik /cancel untuk membatalkan.`,
+      { parse_mode: "Markdown" }
+    );
+    return;
+  }
+
+  if (data.startsWith("radar_send_ai_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const alertId = parseInt(data.slice("radar_send_ai_".length), 10);
+    await ensureWaRadarTable(env);
+    const alert = alertId ? await env.DB.prepare("SELECT * FROM wa_radar_alerts WHERE id=?").bind(alertId).first() : null;
+    if (!alert || !alert.suggested_reply) {
+      await answerCallback(env, query.id, "Saran balasan AI tidak tersedia", true);
+      return;
+    }
+    await answerCallback(env, query.id, "Mengirim balasan AI ke WhatsApp...");
+    const sendRes = await sendWaDirectReply(env, alert.session_id, alert.chat_jid, alert.suggested_reply);
+    if (sendRes.ok) {
+      await env.DB.prepare("UPDATE wa_radar_alerts SET replied=1 WHERE id=?").bind(alertId).run();
+      await sendText(env, chatId,
+        `✅ *Balasan Saran AI Terkirim ke WhatsApp!*\n\n` +
+        `• Tujuan: *${escapeRadarMd(alert.chat_name || alert.sender_name)}*\n` +
+        `• Pesan: _${escapeRadarMd(alert.suggested_reply)}_`,
+        { parse_mode: "Markdown" }
+      );
+    } else {
+      await sendText(env, chatId, `⚠️ Gagal mengirim balasan ke WhatsApp: ${sendRes.error}`);
+    }
+    return;
+  }
+
+  if (data.startsWith("radar_mute_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const alertId = parseInt(data.slice("radar_mute_".length), 10);
+    await ensureWaRadarTable(env);
+    const alert = alertId ? await env.DB.prepare("SELECT * FROM wa_radar_alerts WHERE id=?").bind(alertId).first() : null;
+    if (!alert) {
+      await answerCallback(env, query.id, "Data pesan tidak ditemukan", true);
+      return;
+    }
+    const cfg = await getWaRadarConfig(env);
+    const exists = cfg.mutedChats.some(x => (typeof x === "string" ? x : x?.id) === alert.chat_jid);
+    if (!exists) {
+      cfg.mutedChats.push({ id: alert.chat_jid, label: alert.chat_name || alert.sender_name || alert.chat_jid });
+      await setWaRadarConfig(env, { mutedChats: cfg.mutedChats });
+    }
+    await answerCallback(env, query.id, `Dibisukan: ${alert.chat_name || alert.sender_name}`);
+    await sendText(env, chatId,
+      `🔕 *${escapeRadarMd(alert.chat_name || alert.sender_name)}* telah dibisukan dari AI Radar.\n\nAnda dapat mengaktifkannya lagi kapan saja di *Menu Radar WA → Pengaturan → Kelola Daftar Bisu*.`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: [[{ text: "🔕 Kelola Daftar Bisu", callback_data: "radar_manage_muted" }, { text: "🎯 Menu Radar WA", callback_data: "menu_wa_radar" }]] }
+      }
+    );
+    return;
+  }
+
   // --- SUBMENU & AKSI PEMBAYARAN MULTIMEDIATAMA ---
   if (data === "menu_payment") {
     if (!admin) {
@@ -10818,6 +11747,138 @@ async function handleMessage(env, message) {
           }
         }
         await sendAdminModemSettingsMenu(env, chatId);
+        return;
+      }
+    }
+
+    if (adminState && adminState.startsWith("awaiting_radar_reply_")) {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (!text.startsWith("/cancel")) {
+        const alertId = parseInt(adminState.slice("awaiting_radar_reply_".length), 10);
+        await ensureWaRadarTable(env);
+        const alert = alertId ? await env.DB.prepare("SELECT * FROM wa_radar_alerts WHERE id=?").bind(alertId).first() : null;
+        if (!alert) {
+          await sendText(env, chatId, "⚠️ Data pesan WhatsApp asal tidak ditemukan.");
+          return;
+        }
+        const replyBody = text.trim();
+        if (!replyBody) {
+          await sendText(env, chatId, "❌ Balasan tidak boleh kosong.");
+          return;
+        }
+        await sendText(env, chatId, `📤 Mengirim balasan ke *${escapeRadarMd(alert.chat_name || alert.sender_name)}*...`, { parse_mode: "Markdown" });
+        const sendRes = await sendWaDirectReply(env, alert.session_id, alert.chat_jid, replyBody);
+        if (sendRes.ok) {
+          await env.DB.prepare("UPDATE wa_radar_alerts SET replied=1 WHERE id=?").bind(alertId).run();
+          await sendText(env, chatId,
+            `✅ *Balasan Berhasil Terkirim ke WhatsApp!*\n\n` +
+            `• Tujuan: *${escapeRadarMd(alert.chat_name || alert.sender_name)}*\n` +
+            `• Pesan: _${escapeRadarMd(replyBody)}_`,
+            {
+              parse_mode: "Markdown",
+              reply_markup: { inline_keyboard: [[{ text: "✍️ Balas Lagi", callback_data: `radar_reply_${alertId}` }, { text: "🎯 Menu Radar WA", callback_data: "menu_wa_radar" }]] }
+            }
+          );
+        } else {
+          await sendText(env, chatId, `⚠️ Gagal mengirim balasan ke WhatsApp: ${sendRes.error}`);
+        }
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_radar_rules") {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (!text.startsWith("/cancel")) {
+        const lower = text.trim().toLowerCase();
+        if (lower === "hapus" || lower === "reset" || lower === "-") {
+          await setWaRadarConfig(env, { customRules: "" });
+          await sendText(env, chatId, "✅ Kriteria AI kustom dihapus (kembali ke mode pintar otomatis).");
+        } else {
+          await setWaRadarConfig(env, { customRules: text.trim() });
+          await sendText(env, chatId, `✅ *Kriteria Filter AI Kustom Disimpan:*\n_${escapeRadarMd(text.trim())}_`, { parse_mode: "Markdown" });
+        }
+        await sendAdminWaRadarSettingsMenu(env, chatId);
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_radar_keywords") {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (!text.startsWith("/cancel")) {
+        const lower = text.trim().toLowerCase();
+        if (lower === "hapus" || lower === "reset" || lower === "-") {
+          await setWaRadarConfig(env, { priorityKeywords: [] });
+          await sendText(env, chatId, "✅ Kata kunci prioritas AI Radar dikosongkan.");
+        } else {
+          const list = text.split(/[,\n]+/).map(s => s.trim()).filter(Boolean);
+          await setWaRadarConfig(env, { priorityKeywords: list });
+          await sendText(env, chatId, `✅ *Kata Kunci Prioritas Disimpan (${list.length}):*\n\`${escapeRadarMd(list.join(", "))}\``, { parse_mode: "Markdown" });
+        }
+        await sendAdminWaRadarSettingsMenu(env, chatId);
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_radar_vip") {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (!text.startsWith("/cancel")) {
+        const lower = text.trim().toLowerCase();
+        if (lower === "hapus" || lower === "reset" || lower === "-") {
+          await setWaRadarConfig(env, { vipChats: [] });
+          await sendText(env, chatId, "✅ Daftar kontak/grup VIP dikosongkan.");
+        } else {
+          const list = text.split(/[,\n]+/).map(s => s.trim()).filter(Boolean);
+          await setWaRadarConfig(env, { vipChats: list });
+          await sendText(env, chatId, `✅ *Daftar VIP Disimpan (${list.length}):*\n\`${escapeRadarMd(list.join(", "))}\``, { parse_mode: "Markdown" });
+        }
+        await sendAdminWaRadarSettingsMenu(env, chatId);
+        return;
+      }
+    }
+
+    if (adminState === "awaiting_radar_test") {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      if (!text.startsWith("/cancel")) {
+        const cfg = await getWaRadarConfig(env);
+        const sample = text.trim();
+        await sendText(env, chatId, "🧪 Menguji contoh pesan melalui filter 2-lapis + Gemini AI...");
+        const noise = isTrivialWaNoise(sample);
+        if (noise) {
+          await sendText(env, chatId,
+            `🧪 *Hasil Simulasi AI Radar:*\n\n` +
+            `• Keputusan: ⚪ *DIABAIKAN (Pra-Filter Cepat)*\n` +
+            `• Alasan: Pesan terdeteksi obrolan pendek/basa-basi sehingga langsung disaring hemat kuota tanpa memanggil AI.`,
+            {
+              parse_mode: "Markdown",
+              reply_markup: { inline_keyboard: [[{ text: "🧪 Uji Pesan Lain", callback_data: "radar_test_prompt" }, { text: "🔙 Pengaturan Radar", callback_data: "radar_settings_menu" }]] }
+            }
+          );
+          return;
+        }
+        const v = await analyzeWaMessageForRadar(env, {
+          sourceType: "group",
+          chatName: "Grup Simulasi",
+          senderName: "Pengirim Simulasi",
+          senderPhone: "",
+          text: sample,
+          hasImage: false,
+          isVip: false,
+          matchedKeywords: (cfg.priorityKeywords || []).filter(kw => sample.toLowerCase().includes(kw.toLowerCase()))
+        }, cfg);
+
+        const badge = !v || !v.is_important ? "⚪ DIABAIKAN" : (v.urgency === "critical" ? "🔴 MENDESAK (LOLOS)" : (v.urgency === "important" ? "🟠 PENTING (LOLOS)" : "🟡 INFO"));
+        await sendText(env, chatId,
+          `🧪 *Hasil Simulasi AI Radar:*\n\n` +
+          `• Keputusan: *${badge}*\n` +
+          `• Kategori: *${escapeRadarMd(v?.category || "-")}*\n` +
+          `• Intisari AI: ${escapeRadarMd(v?.summary || "-")}\n` +
+          `• Alasan: _${escapeRadarMd(v?.reason || "-")}_` +
+          (v?.suggested_reply ? `\n• Saran Balasan: \`${v.suggested_reply.replace(/`/g, "'")}\`` : ""),
+          {
+            parse_mode: "Markdown",
+            reply_markup: { inline_keyboard: [[{ text: "🧪 Uji Pesan Lain", callback_data: "radar_test_prompt" }, { text: "🔙 Pengaturan Radar", callback_data: "radar_settings_menu" }]] }
+          }
+        );
         return;
       }
     }
@@ -12662,6 +13723,39 @@ async function handleMessage(env, message) {
     return;
   }
 
+  // Perintah AI Radar & Filter Cerdas WhatsApp (Admin)
+  if (text === "/radar" || text.startsWith("/radar ")) {
+    if (!admin) {
+      await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
+      return;
+    }
+    const sub = text.split(/\s+/)[1]?.toLowerCase() || "";
+    if (sub === "on" || sub === "aktif") {
+      await setWaRadarConfig(env, { enabled: true });
+      await sendText(env, chatId, "🟢 *AI Radar WhatsApp Diaktifkan!* Semua sumber terpilih kini dipantau cerdas oleh AI.", { parse_mode: "Markdown" });
+      await sendAdminWaRadarMenu(env, chatId);
+      return;
+    }
+    if (sub === "off" || sub === "mati") {
+      await setWaRadarConfig(env, { enabled: false });
+      await sendText(env, chatId, "🔴 *AI Radar WhatsApp Dimatikan sementara.*", { parse_mode: "Markdown" });
+      await sendAdminWaRadarMenu(env, chatId);
+      return;
+    }
+    if (sub === "setting" || sub === "settings" || sub === "pengaturan") {
+      await sendAdminWaRadarSettingsMenu(env, chatId);
+      return;
+    }
+    if (sub === "digest" || sub === "ringkasan") {
+      await sendText(env, chatId, "🧠 Menyusun Ringkasan Eksekutif AI 24 jam terakhir...");
+      const d = await generateWaRadarDigest(env);
+      await sendText(env, chatId, d.digest, { parse_mode: "Markdown" });
+      return;
+    }
+    await sendAdminWaRadarMenu(env, chatId);
+    return;
+  }
+
   if (text.startsWith("/setwaurl")) {
     if (!admin) {
       await sendText(env, chatId, `⚠️ Perintah ini khusus administrator.\nID Telegram Anda: \`${userId}\``);
@@ -13381,6 +14475,7 @@ html{scroll-behavior:smooth}
   </div>
 
   <nav class="quick-nav" aria-label="Menu Cepat Admin">
+    <a href="#radarPanel" class="nav-modem" style="background:#3b0764;border-color:#9333ea;color:#f3e8ff">🎯 AI Radar WA</a>
     <a href="#modemPanel" class="nav-modem">📡 Modem Wi-Fi &amp; Pengaturan</a>
     <a href="#waPanel">📱 WhatsApp Gateway</a>
     <a href="#webPanel">🌐 Website</a>
@@ -13682,6 +14777,95 @@ html{scroll-behavior:smooth}
     <p id="waMsg" class="muted" style="margin-top:8px"></p>
   </div>
 
+  <div class="panel" id="radarPanel">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
+      <div>
+        <h3 style="margin:0 0 4px">🎯 AI Radar &amp; Filter Cerdas WhatsApp → Telegram</h3>
+        <p class="muted" style="margin:0;font-size:13px">Pantau chat pribadi, grup WA, &amp; saluran secara real-time, saring info penting memakai Gemini AI, lalu kirim notifikasi + tombol balas langsung ke Telegram.</p>
+      </div>
+      <div id="radarStatusBadge" class="badge">Memuat...</div>
+    </div>
+
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:12px">
+      <div style="background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:10px 12px">
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;cursor:pointer">
+          <input id="radarEnabled" type="checkbox" style="width:auto;margin:0" /> Aktifkan AI Radar WA
+        </label>
+        <div class="muted" style="font-size:11.5px;margin-top:4px">Grup &amp; saluran dipantau senyap tanpa membalas otomatis.</div>
+      </div>
+      <div style="background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:10px 12px">
+        <div style="font-size:12px;font-weight:600;margin-bottom:6px">Sumber Dipantau:</div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;font-size:12.5px">
+          <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input id="radarSrcPrivate" type="checkbox" style="width:auto;margin:0" /> 💬 Pribadi</label>
+          <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input id="radarSrcGroup" type="checkbox" style="width:auto;margin:0" /> 👥 Grup</label>
+          <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input id="radarSrcChannel" type="checkbox" style="width:auto;margin:0" /> 📢 Saluran</label>
+        </div>
+      </div>
+      <div style="background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:10px 12px">
+        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:5px">Sensitivitas AI:</label>
+        <select id="radarMinUrgency" style="width:100%;padding:8px;border-radius:8px;border:1px solid #334155;background:#151e33;color:#e2e8f0;font-size:12.5px">
+          <option value="critical">🔴 Hanya Mendesak (Ketat)</option>
+          <option value="important">🟠 Penting &amp; Mendesak (Disarankan)</option>
+          <option value="info">🟡 Semua Info + Penting + Mendesak</option>
+        </select>
+      </div>
+      <div style="background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:10px 12px">
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;cursor:pointer">
+          <input id="radarAnalyzeImages" type="checkbox" style="width:auto;margin:0" /> 🖼️ Baca Gambar/Poster (Vision)
+        </label>
+        <div class="muted" style="font-size:11.5px;margin-top:4px">Ekstrak info pengumuman dari foto/poster WA.</div>
+      </div>
+    </div>
+
+    <div style="margin-bottom:10px">
+      <label style="display:block;margin-bottom:5px;font-size:12px;font-weight:600">Kriteria Filter AI Kustom (Opsional — tulis bebas bahasa sehari-hari):</label>
+      <textarea id="radarCustomRules" rows="2" placeholder="Kosongkan untuk filter otomatis pintar AI, atau isi misal: Prioritaskan info BKN, transfer pembayaran, komplain pelanggan, jadwal rapat, dan keluarga." style="margin:0"></textarea>
+    </div>
+
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-bottom:10px">
+      <div>
+        <label style="display:block;margin-bottom:5px;font-size:12px;font-weight:600">Kata Kunci Prioritas (pisah koma):</label>
+        <input id="radarKeywords" type="text" placeholder="Contoh: BKN, transfer, rapat, urgent" style="margin:0" />
+      </div>
+      <div>
+        <label style="display:block;margin-bottom:5px;font-size:12px;font-weight:600">Kontak / Grup VIP (pisah koma):</label>
+        <input id="radarVip" type="text" placeholder="Contoh: 085318766057, Grup Kantor" style="margin:0" />
+      </div>
+      <div>
+        <label style="display:block;margin-bottom:5px;font-size:12px;font-weight:600">Daftar Dibisukan / Mute (pisah koma):</label>
+        <input id="radarMuted" type="text" placeholder="Nama grup/nomor yang ingin diabaikan" style="margin:0" />
+      </div>
+    </div>
+
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+      <button onclick="saveRadarConfig()" style="flex:1;min-width:165px;background:#7c3aed">💾 Simpan Pengaturan Radar</button>
+      <button onclick="generateRadarDigestWeb()" style="flex:1;min-width:160px;background:#0284c7">🧠 Ringkasan AI 24 Jam</button>
+      <button onclick="loadRadarData()" style="flex:1;min-width:130px;background:#334155">🔄 Refresh Log</button>
+    </div>
+    <p id="radarMsg" class="muted" style="margin:6px 0 10px;font-size:13px"></p>
+
+    <div id="radarDigestBox" style="display:none;background:#0f172a;border:1px solid #4c1d95;border-radius:10px;padding:12px;margin-bottom:12px;font-size:13px;line-height:1.6;white-space:pre-wrap"></div>
+
+    <div style="margin-top:10px">
+      <div style="font-size:13px;font-weight:700;margin-bottom:8px;color:#c4b5fd">📋 Info Penting WhatsApp Terbaru (Terfilter AI):</div>
+      <div class="tablewrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:92px">Urgensi</th>
+              <th>Sumber &amp; Pengirim</th>
+              <th>Intisari AI &amp; Kutipan</th>
+              <th style="width:155px;text-align:center">Balas Langsung WA</th>
+            </tr>
+          </thead>
+          <tbody id="radarAlertsBody">
+            <tr><td colspan="4" class="muted" style="text-align:center;padding:12px">Memuat riwayat AI Radar...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
   <div class="panel" id="modemPanel">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
       <div>
@@ -13929,6 +15113,7 @@ function showDashboard(stats) {
   loadArchives();
   loadGhToken();
   loadWaConfig();
+  loadRadarData();
   loadModemConfig();
   loadBots();
   if (window.location.hash && window.location.hash.length > 1) {
@@ -15285,6 +16470,183 @@ async function resetModemConfig() {
   }
 }
 
+window._radarAlertsMap = {};
+
+async function loadRadarData() {
+  const badge = document.getElementById("radarStatusBadge");
+  const tbody = document.getElementById("radarAlertsBody");
+  try {
+    const res = await api("/admin/api/radar");
+    const cfg = res.config || {};
+    if (document.getElementById("radarEnabled")) document.getElementById("radarEnabled").checked = cfg.enabled !== false;
+    if (document.getElementById("radarSrcPrivate")) document.getElementById("radarSrcPrivate").checked = cfg.sources?.private !== false;
+    if (document.getElementById("radarSrcGroup")) document.getElementById("radarSrcGroup").checked = cfg.sources?.group !== false;
+    if (document.getElementById("radarSrcChannel")) document.getElementById("radarSrcChannel").checked = cfg.sources?.channel !== false;
+    if (document.getElementById("radarMinUrgency")) document.getElementById("radarMinUrgency").value = cfg.minUrgency || "important";
+    if (document.getElementById("radarAnalyzeImages")) document.getElementById("radarAnalyzeImages").checked = cfg.analyzeImages !== false;
+    if (document.getElementById("radarCustomRules")) document.getElementById("radarCustomRules").value = cfg.customRules || "";
+    if (document.getElementById("radarKeywords")) document.getElementById("radarKeywords").value = (cfg.priorityKeywords || []).join(", ");
+    if (document.getElementById("radarVip")) {
+      document.getElementById("radarVip").value = (cfg.vipChats || []).map(function(x) { return typeof x === "string" ? x : (x.label || x.id || ""); }).filter(Boolean).join(", ");
+    }
+    if (document.getElementById("radarMuted")) {
+      document.getElementById("radarMuted").value = (cfg.mutedChats || []).map(function(x) { return typeof x === "string" ? x : (x.id || x.label || ""); }).filter(Boolean).join(", ");
+    }
+
+    if (badge) {
+      if (cfg.enabled !== false) {
+        badge.style.background = "#064e3b";
+        badge.style.color = "#6ee7b7";
+        badge.textContent = "🟢 Radar Aktif (" + (res.todayCount || 0) + " alert/24j)";
+      } else {
+        badge.style.background = "#450a0a";
+        badge.style.color = "#fca5a5";
+        badge.textContent = "🔴 Radar Nonaktif";
+      }
+    }
+
+    const alerts = Array.isArray(res.alerts) ? res.alerts : [];
+    window._radarAlertsMap = {};
+    if (!tbody) return;
+    if (alerts.length === 0) {
+      tbody.innerHTML = "<tr><td colspan='4' class='muted' style='text-align:center;padding:14px'>Belum ada informasi penting WhatsApp yang tercatat. AI Radar sedang memantau secara real-time.</td></tr>";
+      return;
+    }
+
+    tbody.innerHTML = alerts.map(function(a) {
+      window._radarAlertsMap[a.id] = a;
+      const urgColor = a.urgency === "critical" ? "#dc2626" : (a.urgency === "important" ? "#d97706" : "#0284c7");
+      const urgText = a.urgency === "critical" ? "🔴 MENDESAK" : (a.urgency === "important" ? "🟠 PENTING" : "🟡 INFO");
+      const srcIcon = a.source_type === "group" ? "👥 Grup" : (a.source_type === "channel" ? "📢 Saluran" : "💬 Pribadi");
+      const timeStr = a.created_at ? new Date(a.created_at + "Z").toLocaleString("id-ID") : "-";
+      const replyHtml = a.source_type === "channel"
+        ? "<span class='muted' style='font-size:11px'>Saluran 1 arah</span>"
+        : "<div style='display:flex;flex-direction:column;gap:5px'>" +
+            "<button onclick='replyRadarAlertWeb(" + a.id + ")' style='margin:0;padding:6px 8px;font-size:11.5px;background:#2563eb'>✍️ Balas WA</button>" +
+            (a.suggested_reply ? "<button onclick='sendRadarAiReplyWeb(" + a.id + ")' style='margin:0;padding:6px 8px;font-size:11.5px;background:#059669'>🤖 Kirim Saran AI</button>" : "") +
+            (a.replied ? "<span style='font-size:11px;color:#34d399'>✅ Sudah dibalas</span>" : "") +
+          "</div>";
+
+      return "<tr>" +
+        "<td><span class='badge' style='background:" + urgColor + ";color:#fff'>" + urgText + "</span><div class='muted' style='font-size:11px;margin-top:4px'>" + esc(a.category || "Info") + "</div></td>" +
+        "<td><div style='font-weight:700'>" + srcIcon + ": " + esc(a.chat_name || "-") + "</div><div class='muted' style='font-size:11.5px'>" + esc(a.sender_name || "-") + (a.sender_phone ? " (+" + esc(a.sender_phone) + ")" : "") + "</div><div class='muted' style='font-size:11px'>" + esc(timeStr) + "</div></td>" +
+        "<td><div style='font-weight:600;color:#f1f5f9;margin-bottom:4px'>" + esc(a.summary || "-") + "</div><div class='muted' style='font-size:12px;font-style:italic'>&ldquo;" + esc((a.original_text || "").slice(0, 180)) + "&rdquo;</div>" + (a.suggested_reply ? "<div style='font-size:11.5px;color:#93c5fd;margin-top:4px'>💡 Saran AI: " + esc(a.suggested_reply) + "</div>" : "") + "</td>" +
+        "<td style='text-align:center'>" + replyHtml + "</td>" +
+      "</tr>";
+    }).join("");
+  } catch (e) {
+    if (badge) {
+      badge.style.background = "#450a0a";
+      badge.style.color = "#fca5a5";
+      badge.textContent = "⚠️ Error";
+    }
+  }
+}
+
+async function saveRadarConfig() {
+  const msg = document.getElementById("radarMsg");
+  msg.style.color = "#94a3b8";
+  msg.textContent = "Menyimpan pengaturan AI Radar WA...";
+  try {
+    const parseList = function(id) {
+      return (document.getElementById(id)?.value || "").split(/[,\\n]+/).map(function(s) { return s.trim(); }).filter(Boolean);
+    };
+    const payload = {
+      enabled: Boolean(document.getElementById("radarEnabled")?.checked),
+      sources: {
+        private: Boolean(document.getElementById("radarSrcPrivate")?.checked),
+        group: Boolean(document.getElementById("radarSrcGroup")?.checked),
+        channel: Boolean(document.getElementById("radarSrcChannel")?.checked)
+      },
+      minUrgency: document.getElementById("radarMinUrgency")?.value || "important",
+      analyzeImages: Boolean(document.getElementById("radarAnalyzeImages")?.checked),
+      customRules: (document.getElementById("radarCustomRules")?.value || "").trim(),
+      priorityKeywords: parseList("radarKeywords"),
+      vipChats: parseList("radarVip"),
+      mutedChats: parseList("radarMuted")
+    };
+    await api("/admin/api/radar", { method: "POST", body: JSON.stringify(payload) });
+    msg.style.color = "#34d399";
+    msg.textContent = "✅ Pengaturan AI Radar WhatsApp berhasil disimpan & langsung aktif!";
+    await loadRadarData();
+  } catch (e) {
+    msg.style.color = "#f87171";
+    msg.textContent = e.message;
+  }
+}
+
+async function replyRadarAlertWeb(alertId) {
+  const a = window._radarAlertsMap[alertId];
+  if (!a) return;
+  const text = prompt("Balas langsung ke WhatsApp (" + (a.chat_name || a.sender_name) + "):\\n\\nPesan masuk: " + (a.summary || a.original_text || ""), a.suggested_reply || "");
+  if (!text || !text.trim()) return;
+  const msg = document.getElementById("radarMsg");
+  msg.style.color = "#94a3b8";
+  msg.textContent = "Mengirim balasan ke WhatsApp...";
+  try {
+    const res = await api("/admin/api/radar/reply", {
+      method: "POST",
+      body: JSON.stringify({ alertId: alertId, text: text.trim() })
+    });
+    if (res.ok) {
+      msg.style.color = "#34d399";
+      msg.textContent = "✅ Balasan berhasil dikirim ke WhatsApp (" + (a.chat_name || a.sender_name) + ")!";
+      await loadRadarData();
+    } else {
+      msg.style.color = "#f87171";
+      msg.textContent = "⚠️ " + (res.error || "Gagal mengirim balasan.");
+    }
+  } catch (e) {
+    msg.style.color = "#f87171";
+    msg.textContent = e.message;
+  }
+}
+
+async function sendRadarAiReplyWeb(alertId) {
+  const a = window._radarAlertsMap[alertId];
+  if (!a || !a.suggested_reply) return;
+  if (!confirm("Kirim Saran Balasan AI berikut ke " + (a.chat_name || a.sender_name) + "?\\n\\n'" + a.suggested_reply + "'")) return;
+  const msg = document.getElementById("radarMsg");
+  msg.style.color = "#94a3b8";
+  msg.textContent = "Mengirim balasan Saran AI ke WhatsApp...";
+  try {
+    const res = await api("/admin/api/radar/reply", {
+      method: "POST",
+      body: JSON.stringify({ alertId: alertId, text: a.suggested_reply })
+    });
+    if (res.ok) {
+      msg.style.color = "#34d399";
+      msg.textContent = "✅ Balasan Saran AI terkirim ke " + (a.chat_name || a.sender_name) + "!";
+      await loadRadarData();
+    } else {
+      msg.style.color = "#f87171";
+      msg.textContent = "⚠️ " + (res.error || "Gagal mengirim balasan.");
+    }
+  } catch (e) {
+    msg.style.color = "#f87171";
+    msg.textContent = e.message;
+  }
+}
+
+async function generateRadarDigestWeb() {
+  const msg = document.getElementById("radarMsg");
+  const box = document.getElementById("radarDigestBox");
+  msg.style.color = "#94a3b8";
+  msg.textContent = "Menyusun Ringkasan Eksekutif AI dari info penting WA 24 jam terakhir...";
+  try {
+    const res = await api("/admin/api/radar/digest", { method: "POST", body: JSON.stringify({}) });
+    if (res.ok && box) {
+      box.style.display = "block";
+      box.textContent = res.digest || "Tidak ada data.";
+      msg.style.color = "#34d399";
+      msg.textContent = "✅ Ringkasan AI 24 jam siap (" + (res.count || 0) + " info penting).";
+    }
+  } catch (e) {
+    msg.style.color = "#f87171";
+    msg.textContent = e.message;
+  }
+}
+
 function startApp() {
   const p = document.getElementById("loginPassword");
   if (p) {
@@ -15669,6 +17031,62 @@ async function adminApi(request, env, pathname, url) {
       band: body.band || "2.4g",
       channel: body.channel || "Auto"
     }, 22000);
+    return json(result);
+  }
+
+  // --- API AI RADAR & FILTER CERDAS WHATSAPP ---
+  if (pathname === "/admin/api/radar" && request.method === "GET") {
+    await ensureWaRadarTable(env);
+    const config = await getWaRadarConfig(env);
+    let alerts = [];
+    let todayCount = 0;
+    try {
+      const rows = await env.DB.prepare(`
+        SELECT id, session_id, source_type, chat_jid, chat_name, sender_name, sender_phone,
+               urgency, category, summary, original_text, suggested_reply, reason, replied, created_at
+        FROM wa_radar_alerts
+        ORDER BY id DESC
+        LIMIT 25
+      `).all();
+      alerts = rows?.results || [];
+      const stat = await env.DB.prepare(`
+        SELECT COUNT(*) AS c FROM wa_radar_alerts WHERE created_at >= datetime('now', '-24 hours')
+      `).first();
+      todayCount = Number(stat?.c || 0);
+    } catch {}
+    return json({ ok: true, config, alerts, todayCount });
+  }
+
+  if (pathname === "/admin/api/radar" && request.method === "POST") {
+    const body = await request.json();
+    const saved = await setWaRadarConfig(env, body);
+    return json({ ok: true, config: saved });
+  }
+
+  if (pathname === "/admin/api/radar/reply" && request.method === "POST") {
+    const body = await request.json();
+    const alertId = parseInt(body.alertId, 10);
+    const replyText = String(body.text || "").trim();
+    if (!alertId || !replyText) {
+      return json({ ok: false, error: "ID pesan dan isi balasan wajib diisi." }, 400);
+    }
+    await ensureWaRadarTable(env);
+    const alert = await env.DB.prepare("SELECT * FROM wa_radar_alerts WHERE id=?").bind(alertId).first();
+    if (!alert) {
+      return json({ ok: false, error: "Data pesan asal tidak ditemukan." }, 404);
+    }
+    if (alert.source_type === "channel") {
+      return json({ ok: false, error: "Saluran WhatsApp bersifat satu arah dan tidak dapat dibalas." }, 400);
+    }
+    const sendRes = await sendWaDirectReply(env, alert.session_id, alert.chat_jid, replyText);
+    if (sendRes.ok) {
+      await env.DB.prepare("UPDATE wa_radar_alerts SET replied=1 WHERE id=?").bind(alertId).run();
+    }
+    return json(sendRes);
+  }
+
+  if (pathname === "/admin/api/radar/digest" && request.method === "POST") {
+    const result = await generateWaRadarDigest(env);
     return json(result);
   }
 
@@ -16299,7 +17717,7 @@ async function registerTelegramBotCommands(env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
       await autoFixPendingQuotaTransactions(env);
       await registerTelegramBotCommands(env);
@@ -16381,7 +17799,7 @@ export default {
       }
       try {
         const payload = await request.json();
-        const res = await handleWhatsAppWebhook(env, payload, url.origin);
+        const res = await handleWhatsAppWebhook(env, payload, url.origin, ctx);
         if (res instanceof Response) return res;
         return json(res || { ok: true });
       } catch (e) {

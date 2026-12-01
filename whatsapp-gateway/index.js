@@ -54,6 +54,29 @@ function saveMessageToCache(keyId, message) {
 const phoneToLid = new Map();
 const lidToPhone = new Map();
 
+// Cache nama grup WhatsApp (TTL 30 menit) untuk AI Radar pemantauan pasif
+const groupMetaCache = new Map();
+async function resolveGroupName(sock, groupJid) {
+  if (!groupJid) return "Grup WhatsApp";
+  const cached = groupMetaCache.get(groupJid);
+  if (cached && (Date.now() - cached.fetchedAt) < 30 * 60 * 1000) {
+    return cached.subject;
+  }
+  try {
+    if (sock && typeof sock.groupMetadata === "function") {
+      const meta = await withTimeout(sock.groupMetadata(groupJid), 5000, "groupMetadata");
+      const subject = (meta?.subject || "").trim() || groupJid.split("@")[0];
+      groupMetaCache.set(groupJid, { subject, fetchedAt: Date.now() });
+      if (groupMetaCache.size > 500) {
+        const first = groupMetaCache.keys().next().value;
+        groupMetaCache.delete(first);
+      }
+      return subject;
+    }
+  } catch {}
+  return cached?.subject || groupJid.split("@")[0];
+}
+
 // In-memory retry counter cache (diperlukan Baileys untuk menangani retry receipt enkripsi E2EE)
 const retryCounterMap = new Map();
 const msgRetryCounterCache = {
@@ -712,8 +735,104 @@ class WhatsAppSession {
             }
           }
           const jid = m.key?.remoteJid;
-          if (!jid || jid.endsWith("@g.us") || jid.endsWith("@broadcast") || jid.endsWith("@newsletter")) {
-            recordUpsert({ session: this.id, step: "skipped_group_or_channel", jid });
+          if (!jid || jid.endsWith("@broadcast")) {
+            recordUpsert({ session: this.id, step: "skipped_broadcast", jid });
+            continue;
+          }
+
+          // Mode Pantau Pasif (AI Radar) untuk Grup WhatsApp (@g.us) & Saluran (@newsletter):
+          // HANYA membaca & meneruskan ke Worker untuk disaring AI -> Telegram Admin, TIDAK PERNAH membalas di grup/saluran!
+          if (jid.endsWith("@g.us") || jid.endsWith("@newsletter")) {
+            if (!m.message) continue;
+            let gRaw = m.message;
+            while (
+              gRaw?.ephemeralMessage?.message ||
+              gRaw?.viewOnceMessage?.message ||
+              gRaw?.viewOnceMessageV2?.message ||
+              gRaw?.viewOnceMessageV2Extension?.message ||
+              gRaw?.documentWithCaptionMessage?.message
+            ) {
+              gRaw =
+                gRaw.ephemeralMessage?.message ||
+                gRaw.viewOnceMessage?.message ||
+                gRaw.viewOnceMessageV2?.message ||
+                gRaw.viewOnceMessageV2Extension?.message ||
+                gRaw.documentWithCaptionMessage?.message;
+            }
+            const gDocName = gRaw?.documentMessage?.fileName || "";
+            const gText =
+              gRaw?.conversation ||
+              gRaw?.extendedTextMessage?.text ||
+              gRaw?.imageMessage?.caption ||
+              gRaw?.videoMessage?.caption ||
+              gRaw?.documentMessage?.caption ||
+              (gDocName ? `[Dokumen: ${gDocName}]` : "") ||
+              "";
+            const gIsImage = Boolean(gRaw?.imageMessage);
+            const gMediaType = gIsImage ? "image" : (gRaw?.documentMessage ? "document" : (gRaw?.videoMessage ? "video" : (gRaw?.audioMessage ? "audio" : "text")));
+
+            // Abaikan stiker/reaksi kosong tanpa teks & tanpa gambar/dokumen
+            if (!gText.trim() && !gIsImage && !gDocName) continue;
+            if (m.key?.id && !markMessageProcessed(m.key.id)) continue;
+
+            const sourceType = jid.endsWith("@g.us") ? "group" : "channel";
+            const participantJid = m.key?.participant || m.participant || "";
+            const partAlt = m.key?.participantAlt || "";
+            let senderPhone = "";
+            if (partAlt.includes("@s.whatsapp.net")) senderPhone = partAlt.split("@")[0].split(":")[0];
+            else if (participantJid.includes("@s.whatsapp.net")) senderPhone = participantJid.split("@")[0].split(":")[0];
+            else if (participantJid) senderPhone = participantJid.split("@")[0].split(":")[0];
+
+            const senderName = m.pushName || senderPhone || (sourceType === "channel" ? "Admin Saluran" : "Anggota Grup");
+            const chatName = sourceType === "group"
+              ? await resolveGroupName(this.sock, jid)
+              : (m.pushName || jid.split("@")[0] || "Saluran WhatsApp");
+
+            let radarImage = null;
+            if (gIsImage && typeof downloadMediaMessage === "function") {
+              const fileLen = Number(gRaw.imageMessage?.fileLength || 0);
+              if (!fileLen || fileLen <= 2.5 * 1024 * 1024) {
+                try {
+                  const buf = await withTimeout(
+                    downloadMediaMessage(
+                      { key: m.key, message: gRaw },
+                      "buffer",
+                      {},
+                      {
+                        logger,
+                        reuploadRequest: this.sock?.updateMediaMessage ? this.sock.updateMediaMessage.bind(this.sock) : undefined
+                      }
+                    ),
+                    10000,
+                    "RadarImageDownload"
+                  );
+                  if (buf && buf.length > 0 && buf.length <= 2.5 * 1024 * 1024) {
+                    radarImage = {
+                      base64: buf.toString("base64"),
+                      mimeType: gRaw.imageMessage?.mimetype || "image/jpeg"
+                    };
+                  }
+                } catch {}
+              }
+            }
+
+            recordUpsert({ session: this.id, step: "radar_forwarded", sourceType, jid, chatName, sender: senderName });
+            notifyWorker({
+              event: "radar_message",
+              session: this.id,
+              sessionName: this.name,
+              sourceType,
+              jid,
+              chatName,
+              senderJid: participantJid || undefined,
+              senderPhone: senderPhone || undefined,
+              senderName,
+              text: gText,
+              mediaType: gMediaType,
+              docName: gDocName || undefined,
+              image: radarImage || undefined,
+              timestamp: m.messageTimestamp
+            }).catch(() => {});
             continue;
           }
 
@@ -942,6 +1061,8 @@ class WhatsAppSession {
             event: "message",
             session: this.id,
             sessionName: this.name,
+            sourceType: "private",
+            fromMe: Boolean(m.key?.fromMe),
             botPhone: this.connectedUser?.phone,
             from: phone,
             realPhone: realPhone || undefined,
@@ -950,6 +1071,7 @@ class WhatsAppSession {
             targetJid,
             name: pushName,
             text: messageText,
+            docName: rawMsg?.documentMessage?.fileName || undefined,
             image: imagePayload || undefined,
             order: orderData || undefined,
             timestamp: m.messageTimestamp
@@ -1441,9 +1563,9 @@ app.post("/send", requireSecret, async (req, res) => {
   }
 
   try {
-    const result = await sess.sock.sendMessage(targetJid, { text: String(text) });
+    const result = await sess.sendMessageSafe(targetJid, { text: String(text) }, 25000);
     if (result?.key?.id && result.message) saveMessageToCache(result.key.id, result.message);
-    res.json({ ok: true, session: sess.id, messageId: result.key.id, to: targetJid });
+    res.json({ ok: true, session: sess.id, messageId: result?.key?.id, to: targetJid });
   } catch (err) {
     logger.error({ session: sess.id, err: err.message, targetJid }, "Gagal mengirim pesan via API /send");
     res.status(500).json({ ok: false, error: err.message });
