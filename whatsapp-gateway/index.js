@@ -102,6 +102,83 @@ async function notifyWorker(eventData) {
   return null;
 }
 
+// ==========================================
+// RESOLUSI VERSI WHATSAPP WEB LIVE (ANTI 405)
+// ==========================================
+// Meta menolak versi WhatsApp Web yang sudah usang dengan HTTP 405 (Connection Failure).
+// fetchLatestBaileysVersion() di Baileys 6.7 sering mengembalikan versi lama dari repo GitHub,
+// sedangkan fetchLatestWaWebVersion() di Baileys 6.7 masih memakai endpoint /check-update yang usang.
+// Oleh karena itu kita ambil client_revision langsung dari web.whatsapp.com/sw.js (dengan fallback Worker proxy).
+const FALLBACK_WA_VERSION = [2, 3000, 1056643362];
+const MIN_VALID_WA_REVISION = 1050000000;
+const WA_VERSION_CACHE_MS = 30 * 60 * 1000;
+let waVersionCache = null;
+let lastGoodWaVersion = null;
+
+async function resolveLatestWaWebVersion(forceRefresh = false) {
+  if (!forceRefresh && waVersionCache && (Date.now() - waVersionCache.fetchedAt) < WA_VERSION_CACHE_MS) {
+    return waVersionCache;
+  }
+
+  // 1. Ambil langsung client_revision live dari web.whatsapp.com/sw.js
+  try {
+    const resp = await fetch("https://web.whatsapp.com/sw.js", {
+      method: "GET",
+      headers: {
+        "sec-fetch-site": "none",
+        "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+      },
+      signal: AbortSignal.timeout(8000)
+    });
+    if (resp.ok) {
+      const text = await resp.text();
+      const match = text.match(/\\?"client_revision\\?":\s*(\d+)/);
+      const rev = match?.[1] ? parseInt(match[1], 10) : 0;
+      if (rev >= MIN_VALID_WA_REVISION) {
+        waVersionCache = { version: [2, 3000, rev], source: "wa_web_sw_js", fetchedAt: Date.now() };
+        return waVersionCache;
+      }
+    }
+  } catch (err) {
+    logger.warn({ err: err.message }, "Gagal ambil client_revision langsung dari web.whatsapp.com/sw.js");
+  }
+
+  // 2. Fallback melalui Cloudflare Worker proxy (/wa/wa-version) agar kebal kendala jaringan operator seluler
+  try {
+    const workerBase = WORKER_WEBHOOK_URL.replace(/\/whatsapp\/webhook.*$/, "");
+    const resp = await fetch(`${workerBase}/wa/wa-version`, {
+      method: "GET",
+      signal: AbortSignal.timeout(8000)
+    });
+    if (resp.ok) {
+      const data = await resp.json().catch(() => null);
+      if (Array.isArray(data?.version) && data.version.length === 3 && Number(data.version[2]) >= MIN_VALID_WA_REVISION) {
+        waVersionCache = {
+          version: data.version.map(Number),
+          source: data.source || "worker_proxy",
+          fetchedAt: Date.now()
+        };
+        return waVersionCache;
+      }
+    }
+  } catch (err) {
+    logger.warn({ err: err.message }, "Gagal ambil versi WA Web dari Worker proxy");
+  }
+
+  // 3. Fallback ke fetchLatestBaileysVersion hanya jika isLatest true dan revisinya cukup baru
+  try {
+    const bRes = await fetchLatestBaileysVersion();
+    if (bRes?.isLatest && Array.isArray(bRes.version) && Number(bRes.version[2]) >= MIN_VALID_WA_REVISION) {
+      waVersionCache = { version: bRes.version.map(Number), source: "baileys_repo", fetchedAt: Date.now() };
+      return waVersionCache;
+    }
+  } catch {}
+
+  // 4. Gunakan versi terakhir yang terbukti berhasil, atau fallback terverifikasi terbaru
+  const fallbackVer = lastGoodWaVersion || FALLBACK_WA_VERSION;
+  return { version: fallbackVer, source: lastGoodWaVersion ? "last_good" : "verified_fallback", fetchedAt: Date.now() };
+}
+
 /**
  * Kelas Pengelola Sesi Akun WhatsApp
  */
@@ -124,6 +201,9 @@ class WhatsAppSession {
     this.lastDisconnect = null;
     this.lastStartAt = 0;
     this.lastQrAt = 0;
+    this.waVersion = null;
+    this.waVersionSource = null;
+    this.consecutive405 = 0;
 
     if (!fs.existsSync(this.dir)) {
       fs.mkdirSync(this.dir, { recursive: true });
@@ -227,8 +307,11 @@ class WhatsAppSession {
 
     try {
       const { state, saveCreds } = await useMultiFileAuthState(this.dir);
-      const { version, isLatest } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1015901307], isLatest: true }));
-      logger.info({ session: this.id, name: this.name, version, isLatest }, `[${this.name}] Memulai sesi Baileys`);
+      const { version, source } = await resolveLatestWaWebVersion(this.consecutive405 > 0);
+      if (myToken !== this.sockToken) return; // dibatalkan karena sudah ada start() yang lebih baru
+      this.waVersion = version;
+      this.waVersionSource = source;
+      logger.info({ session: this.id, name: this.name, version, source }, `[${this.name}] Memulai sesi Baileys`);
 
       // Browser signature standar resmi (Ubuntu Chrome) agar WhatsApp tidak memutus linked device
       const browserSig = (typeof Browsers !== "undefined" && Browsers.ubuntu)
@@ -278,6 +361,9 @@ class WhatsAppSession {
           this.lastQrAt = Date.now();
           this.currentQr = qr;
           this.connectionStatus = "waiting_qr";
+          this.consecutive405 = 0;
+          this.lastDisconnect = null;
+          if (this.waVersion) lastGoodWaVersion = this.waVersion;
           try {
             this.currentQrBuffer = await qrcode.toBuffer(qr, {
               type: "png",
@@ -285,7 +371,7 @@ class WhatsAppSession {
               width: 380,
               color: { dark: "#000000", light: "#ffffff" }
             });
-            logger.info({ session: this.id, name: this.name }, `[${this.name}] QR Code baru berhasil digenerate, siap discan`);
+            logger.info({ session: this.id, name: this.name, version: this.waVersion }, `[${this.name}] QR Code baru berhasil digenerate, siap discan`);
           } catch (qrErr) {
             logger.error({ session: this.id, qrErr: qrErr.message }, `[${this.name}] Gagal membuat buffer QR`);
           }
@@ -302,7 +388,15 @@ class WhatsAppSession {
           this.connectionStatus = "disconnected";
 
           this.lastDisconnect = { statusCode: statusCode || null, message: errMessage, at: new Date().toISOString() };
-          logger.warn({ session: this.id, statusCode, errMessage, isSaved, wasConnected }, `[${this.name}] Koneksi tertutup`);
+          logger.warn({ session: this.id, statusCode, errMessage, isSaved, wasConnected, waVersion: this.waVersion }, `[${this.name}] Koneksi tertutup`);
+
+          // Jika ditolak dengan 405 / 428, buang cache versi WA Web agar percobaan berikutnya mengambil revisi live terbaru
+          if (statusCode === 405 || statusCode === 428) {
+            waVersionCache = null;
+            this.consecutive405 = (this.consecutive405 || 0) + 1;
+          } else {
+            this.consecutive405 = 0;
+          }
 
           if (wasConnected && statusCode !== 515 && statusCode !== DisconnectReason.restartRequired) {
             await notifyWorker({
@@ -359,7 +453,9 @@ class WhatsAppSession {
             // UNTUK SEMUA STATUS LAINNYA (408 Timeout, 428 Connection Closed, 503, ETIMEDOUT, ECONNRESET, dll):
             // JANGAN PERNAH MENGHAPUS SESI! SELALU OTOMATIS RECONNECT!
             this.logoutAttempts = 0;
-            const delay = Math.min(25000, 3000 + Math.floor(Math.random() * 2000));
+            const delay = statusCode === 405
+              ? Math.min(30000, 4000 * Math.max(1, this.consecutive405))
+              : Math.min(25000, 3000 + Math.floor(Math.random() * 2000));
             logger.info({ session: this.id, delay: Math.round(delay/1000) }, `[${this.name}] Koneksi terputus sementara (${statusCode || errMessage}). Memulihkan sesi dalam ${Math.round(delay/1000)} detik...`);
             this.reconnectTimer = setTimeout(() => this.start(), delay);
             return;
@@ -379,13 +475,19 @@ class WhatsAppSession {
           }
 
           // 4. Kasus default
-          this.reconnectTimer = setTimeout(() => this.start(), 4000);
+          const defaultDelay = statusCode === 405
+            ? Math.min(30000, 4000 * Math.max(1, this.consecutive405))
+            : 4000;
+          this.reconnectTimer = setTimeout(() => this.start(), defaultDelay);
         } else if (connection === "open") {
           this.isConnected = true;
           this.currentQr = null;
           this.currentQrBuffer = null;
           this.connectionStatus = "connected";
           this.logoutAttempts = 0;
+          this.consecutive405 = 0;
+          this.lastDisconnect = null;
+          if (this.waVersion) lastGoodWaVersion = this.waVersion;
 
           // Aktifkan presence keep-alive otomatis
           this.startKeepAlive();
@@ -910,7 +1012,11 @@ app.get("/status", requireSecret, (req, res) => {
       status: s.connectionStatus,
       connected: s.isConnected,
       user: s.connectedUser,
-      hasQr: Boolean(s.currentQr)
+      hasQr: Boolean(s.currentQr),
+      hasSavedSession: s.hasSavedSession(),
+      waVersion: s.waVersion ? s.waVersion.join(".") : null,
+      waVersionSource: s.waVersionSource || null,
+      lastDisconnect: s.lastDisconnect
     });
   }
 
@@ -920,7 +1026,11 @@ app.get("/status", requireSecret, (req, res) => {
     status: s.connectionStatus,
     connected: s.isConnected,
     user: s.connectedUser,
-    hasQr: Boolean(s.currentQr)
+    hasQr: Boolean(s.currentQr),
+    hasSavedSession: s.hasSavedSession(),
+    waVersion: s.waVersion ? s.waVersion.join(".") : null,
+    waVersionSource: s.waVersionSource || null,
+    lastDisconnect: s.lastDisconnect
   }));
 
   const def = sessions.get("default");
@@ -962,8 +1072,8 @@ app.get("/qr.png", requireSecret, async (req, res) => {
       logger.warn({ session: sess.id, stuckMs }, `[${sess.name}] Tidak ada QR >25 detik, memulai ulang sesi...`);
       sess.start();
     }
-    // Tunggu hingga ~8 detik agar QR sempat muncul
-    for (let i = 0; i < 16 && !sess.currentQr && !sess.isConnected; i++) {
+    // Tunggu hingga ~6 detik agar QR sempat muncul (aman di bawah batas timeout Worker 16 detik)
+    for (let i = 0; i < 12 && !sess.currentQr && !sess.isConnected; i++) {
       await new Promise(r => setTimeout(r, 500));
     }
     if (sess.isConnected) {
@@ -977,11 +1087,12 @@ app.get("/qr.png", requireSecret, async (req, res) => {
 
   if (!sess.currentQrBuffer) {
     const ld = sess.lastDisconnect;
+    const verInfo = sess.waVersion ? `\nVersi protokol: ${sess.waVersion.join(".")} (${sess.waVersionSource || "auto"})` : "";
     const detail = ld ? `\nPenyebab terakhir: ${ld.message || "tidak diketahui"}${ld.statusCode ? ` (kode ${ld.statusCode})` : ""}` : "";
     const savedHint = sess.hasSavedSession()
-      ? "\nSesi lama masih tersimpan di HP & sedang dipulihkan. Jika sebelumnya sudah terhubung, tidak perlu scan QR; klik Refresh Status."
+      ? "\nSesi lama masih tersimpan di HP & sedang dipulihkan. Jika sebelumnya sudah terhubung, tunggu 5-10 detik lalu klik Refresh Status — atau klik Reset Sesi jika ingin scan QR baru."
       : "";
-    return res.status(404).send(`QR Code untuk ${sess.name} sedang dibuat (status: ${sess.connectionStatus}). Klik tombol Coba Lagi dalam beberapa detik.${detail}${savedHint}`);
+    return res.status(404).send(`QR Code untuk ${sess.name} sedang dibuat (status: ${sess.connectionStatus}). Klik tombol Coba Lagi dalam beberapa detik.${verInfo}${detail}${savedHint}`);
   }
 
   res.setHeader("Content-Type", "image/png");
@@ -1075,6 +1186,8 @@ app.get("/diag", requireSecret, (req, res) => {
       status: s.connectionStatus,
       hasQr: Boolean(s.currentQr),
       hasSavedSession: s.hasSavedSession(),
+      waVersion: s.waVersion ? s.waVersion.join(".") : null,
+      waVersionSource: s.waVersionSource || null,
       lastDisconnect: s.lastDisconnect
     })),
     recentEvents: recentUpsertEvents.slice(-25)

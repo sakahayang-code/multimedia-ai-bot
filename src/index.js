@@ -4792,12 +4792,26 @@ async function sendAdminWhatsAppMenu(env, chatId) {
         );
         actionRows.push([{ text: `🔌 Logout ${sName}`, callback_data: `wa_disconnect_${sId}` }]);
       } else {
+        const ld = s.lastDisconnect;
+        const statusLabel = s.hasSavedSession
+          ? (s.status === "connecting" ? "🟡 *MENYAMBUNG ULANG*" : "🟠 *TERPUTUS (SESI TERSIMPAN)*")
+          : "🟡 *MENUNGGU SCAN QR*";
+        const reasonNote = ld?.statusCode
+          ? `Terputus (kode ${ld.statusCode})`
+          : (s.hasSavedSession ? "Memulihkan sesi tersimpan" : "Belum terhubung");
         sessionDetails.push(
           `🤖 *${i + 1}. ${sName}* (\`${sId}\`)\n` +
-          `• Status: 🟡 *MENUNGGU SCAN QR*\n` +
-          `• Keterangan: Belum terhubung`
+          `• Status: ${statusLabel}\n` +
+          `• Keterangan: ${reasonNote}`
         );
-        actionRows.push([{ text: `📷 Scan QR ${sName}`, callback_data: `wa_scan_qr_${sId}` }]);
+        if (s.hasSavedSession) {
+          actionRows.push([
+            { text: `📷 Scan QR ${sName}`, callback_data: `wa_scan_qr_${sId}` },
+            { text: `🔌 Reset ${sName}`, callback_data: `wa_disconnect_${sId}` }
+          ]);
+        } else {
+          actionRows.push([{ text: `📷 Scan QR ${sName}`, callback_data: `wa_scan_qr_${sId}` }]);
+        }
       }
     }
 
@@ -7014,7 +7028,7 @@ async function handleCallbackQuery(env, query) {
     try {
       const res = await fetch(`${url}/qr.png?session=${sessId}`, {
         headers: { "x-gateway-secret": secret },
-        signal: AbortSignal.timeout(10000)
+        signal: AbortSignal.timeout(16000)
       });
 
       if (res.ok && (res.headers.get("content-type") || "").includes("image")) {
@@ -7022,9 +7036,9 @@ async function handleCallbackQuery(env, query) {
         await sendPhoto(env, chatId, qrBytes,
           `📷 *Scan QR Code WhatsApp (${sessionLabel})*\n\n` +
           "1. Buka aplikasi WhatsApp di HP yang ingin dijadikan bot.\n" +
-          "2. Masuk ke **Menu (Titik 3) > Perangkat Tertaut > Tautkan Perangkat**.\n" +
+          "2. Masuk ke *Menu (Titik 3) > Perangkat Tertaut > Tautkan Perangkat*.\n" +
           "3. Arahkan kamera HP ke gambar QR Code di atas.\n\n" +
-          "⏱️ *QR Code berlaku selama ~30-60 detik.* Jika habis waktu, klik tombol **🔄 Minta QR Baru** di bawah.",
+          "⏱️ *QR Code berlaku selama ~30-60 detik.* Jika habis waktu, klik tombol *🔄 Minta QR Baru* di bawah.",
           {
             parse_mode: "Markdown",
             reply_markup: {
@@ -7039,13 +7053,16 @@ async function handleCallbackQuery(env, query) {
         return;
       }
 
-      const errText = await res.text();
+      const rawErrText = await res.text();
+      const safeErrText = (rawErrText || "Sedang menginisialisasi sesi WhatsApp. Silakan klik tombol di bawah untuk mencoba lagi dalam 5-10 detik.").replace(/[_*`\[]/g, "\\$&");
       await sendText(env, chatId,
-        `⚠️ *QR Code ${sessionLabel} Belum Tersedia*\n\n${errText || "Sedang menginisialisasi sesi WhatsApp. Silakan klik tombol di bawah untuk mencoba lagi dalam 5-10 detik."}`,
+        `⚠️ *QR Code ${sessionLabel} Belum Tersedia*\n\n${safeErrText}`,
         {
+          parse_mode: "Markdown",
           reply_markup: {
             inline_keyboard: [
               [{ text: "🔄 Coba Lagi", callback_data: `wa_scan_qr_${sessId}` }],
+              [{ text: "🔌 Reset Sesi & Buat QR Baru", callback_data: `wa_disconnect_${sessId}` }],
               [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
             ]
           }
@@ -7098,6 +7115,7 @@ async function handleCallbackQuery(env, query) {
         `🔌 *Koneksi ${sessionLabel} Berhasil Diputuskan*\n\n` +
         (d.message || "Sesi autentikasi telah dihapus. Anda dapat scan QR baru kapan saja untuk menghubungkan kembali."),
         {
+          parse_mode: "Markdown",
           reply_markup: {
             inline_keyboard: [
               [{ text: `📷 Scan QR ${sessionLabel}`, callback_data: `wa_scan_qr_${sessId}` }],
@@ -7617,7 +7635,18 @@ async function handleCallbackQuery(env, query) {
       });
       const resJson = await resp.json();
       if (resJson.ok) {
-        await sendText(env, chatId, "✅ *Gateway WhatsApp Berhasil Diperbarui!*\n\nGateway di Termux telah mengunduh kode terbaru dan sedang memulai ulang proses.");
+        await sendText(env, chatId,
+          "✅ *Gateway WhatsApp Berhasil Diperbarui!*\n\nGateway di Termux telah mengunduh kode terbaru dan sedang memulai ulang proses.",
+          {
+            parse_mode: "Markdown",
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }],
+                [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+              ]
+            }
+          }
+        );
       } else {
         await sendText(env, chatId, `⚠️ Gateway merespons: ${resJson.error || "Gagal memperbarui"}`);
       }
@@ -7625,7 +7654,8 @@ async function handleCallbackQuery(env, query) {
       await sendText(env, chatId,
         `⚠️ Belum dapat memperbarui otomatis via remote: ${e.message}\n\n` +
         "Silakan jalankan perintah ini di Termux HP Anda untuk memperbarui:\n" +
-        "`cd ~/wa-gateway && curl -sL https://multimedia-ai-bot.info-sakahayang.workers.dev/wa/files/index.js -o index.js && bash start.sh`"
+        "`cd ~/wa-gateway && curl -sL https://multimedia-ai-bot.info-sakahayang.workers.dev/wa/files/index.js -o index.js && bash start.sh`",
+        { parse_mode: "Markdown" }
       );
     }
     return;
@@ -7654,7 +7684,8 @@ async function handleCallbackQuery(env, query) {
           "🛠️ *Sesi Enkripsi WhatsApp Berhasil Disegarkan!*\n\n" +
           "✅ File session ratchet korup telah dibersihkan secara aman.\n" +
           "🔒 Kredensial login WhatsApp Anda tetap aman & utuh (tidak perlu scan QR ulang).\n\n" +
-          "Silakan coba tes kirim pesan lagi di WhatsApp sekarang."
+          "Silakan coba tes kirim pesan lagi di WhatsApp sekarang.",
+          { parse_mode: "Markdown" }
         );
       } else {
         await sendText(env, chatId, `⚠️ Gateway merespons: ${resJson.error || "Gagal memperbaiki sesi"}`);
@@ -14664,13 +14695,45 @@ export default {
       return json({ ok: false, error: "File content unavailable" }, 404);
     }
     if (url.pathname === "/wa/files/package.json" && request.method === "GET") {
-      return new Response(atob(WA_PACKAGE_BASE64), {
+      const bytes = Uint8Array.from(atob(WA_PACKAGE_BASE64), c => c.charCodeAt(0));
+      return new Response(bytes, {
         headers: { "content-type": "application/json; charset=utf-8" }
       });
     }
     if (url.pathname === "/wa/files/index.js" && request.method === "GET") {
-      return new Response(atob(WA_INDEX_BASE64), {
+      const bytes = Uint8Array.from(atob(WA_INDEX_BASE64), c => c.charCodeAt(0));
+      return new Response(bytes, {
         headers: { "content-type": "application/javascript; charset=utf-8" }
+      });
+    }
+    if (url.pathname === "/wa/wa-version" && request.method === "GET") {
+      try {
+        const swRes = await fetch("https://web.whatsapp.com/sw.js", {
+          method: "GET",
+          headers: {
+            "sec-fetch-site": "none",
+            "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          },
+          signal: AbortSignal.timeout(8000)
+        });
+        if (swRes.ok) {
+          const text = await swRes.text();
+          const m = text.match(/\\?"client_revision\\?":\s*(\d+)/);
+          const rev = m?.[1] ? parseInt(m[1], 10) : 0;
+          if (rev >= 1050000000) {
+            return new Response(JSON.stringify({ ok: true, version: [2, 3000, rev], source: "worker_sw_js" }), {
+              headers: {
+                "content-type": "application/json; charset=utf-8",
+                "cache-control": "public, max-age=600"
+              }
+            });
+          }
+        }
+      } catch (e) {
+        console.warn("Gagal mengambil client_revision WA Web di Worker:", e);
+      }
+      return new Response(JSON.stringify({ ok: true, version: [2, 3000, 1056643362], source: "worker_fallback" }), {
+        headers: { "content-type": "application/json; charset=utf-8" }
       });
     }
     if (url.pathname === "/wa/trigger-update") {
