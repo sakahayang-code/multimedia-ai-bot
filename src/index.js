@@ -11165,7 +11165,7 @@ async function handleCallbackQuery(env, query) {
         kb.unshift([{ text: "🎞️ Install FFmpeg di Termux Sekarang", callback_data: "cctv_install_ffmpeg" }]);
       }
       await sendText(env, chatId,
-        `⚠️ *Gagal Mengambil Foto dari ${escapeRadarMd(cam.name)}*\n\n${snap?.error || "Gateway/kamera tidak merespons."}`,
+        `⚠️ *Gagal Mengambil Foto dari ${escapeRadarMd(cam.name)}*\n\n${escapeRadarMd(snap?.error || "Gateway/kamera tidak merespons.")}`,
         { parse_mode: "Markdown", reply_markup: { inline_keyboard: kb } }
       );
       return;
@@ -11234,7 +11234,7 @@ async function handleCallbackQuery(env, query) {
         kb.unshift([{ text: "🎞️ Install FFmpeg di Termux", callback_data: "cctv_install_ffmpeg" }]);
       }
       await sendText(env, chatId,
-        `⚠️ *Gagal Merekam Klip dari ${escapeRadarMd(cam.name)}*\n\n${clip?.error || "Kamera tidak merespons."}`,
+        `⚠️ *Gagal Merekam Klip dari ${escapeRadarMd(cam.name)}*\n\n${escapeRadarMd(clip?.error || "Kamera tidak merespons.")}`,
         { parse_mode: "Markdown", reply_markup: { inline_keyboard: kb } }
       );
       return;

@@ -3358,7 +3358,7 @@ const CCTV_BRAND_PROFILES = {
     label: "Universal / NVR / DVR",
     onvifPorts: [80, 8080, 2020, 8899, 8000],
     httpSnapshots: ["/snapshot.jpg", "/snap.jpg", "/shot.jpg", "/cgi-bin/snapshot.cgi?channel=1", "/ISAPI/Streaming/channels/101/picture", "/jpg/image.jpg"],
-    rtspPaths: ["/stream1", "/Streaming/Channels/101", "/cam/realmonitor?channel=1&subtype=0", "/live/ch00_1", "/h264_stream", "/live", "/onvif1", "/11"]
+    rtspPaths: ["/stream1", "/stream2", "/live/ch00_1", "/live/ch00_0", "/Streaming/Channels/101", "/cam/realmonitor?channel=1&subtype=0", "/onvif1", "/h264_stream", "/live", "/11", "/0"]
   }
 };
 
@@ -3414,7 +3414,7 @@ function buildCameraCandidates(cam) {
       }
     }
   }
-  return { camKey, host, user, pass, httpUrls: httpUrls.slice(0, 10), rtspUrls: rtspUrls.slice(0, 10) };
+  return { camKey, host, user, pass, httpUrls: httpUrls.slice(0, 10), rtspUrls: rtspUrls.slice(0, 12) };
 }
 
 function runFfmpegToBuffer(args, opts = {}) {
@@ -3458,7 +3458,11 @@ function runFfmpegToBuffer(args, opts = {}) {
       if (code === 0 && outBuf.length > 0) {
         return resolve(outBuf);
       }
-      const errText = Buffer.concat(errChunks).toString("utf8").trim().slice(-240);
+      const errText = Buffer.concat(errChunks)
+        .toString("utf8")
+        .replace(/rtsps?:\/\/[^@\s]+@/gi, "rtsp://***@")
+        .trim()
+        .slice(-240);
       reject(new Error(errText || `ffmpeg exited with code ${code}`));
     });
     if (opts.stdinBuffer && proc.stdin) {
@@ -3470,11 +3474,10 @@ function runFfmpegToBuffer(args, opts = {}) {
 
 async function grabRtspSnapshotFfmpeg(rtspUrl, opts = {}) {
   const maxWidth = Number(opts.maxWidth || 1280);
-  const args = [
+  const buildArgs = (transport) => [
     "-hide_banner",
     "-loglevel", "error",
-    "-rtsp_transport", "tcp",
-    "-rw_timeout", "7000000",
+    ...(transport ? ["-rtsp_transport", transport] : []),
     "-i", rtspUrl,
     "-frames:v", "1",
     "-q:v", String(opts.quality || 4),
@@ -3483,9 +3486,22 @@ async function grabRtspSnapshotFfmpeg(rtspUrl, opts = {}) {
     "-vcodec", "mjpeg",
     "pipe:1"
   ];
-  const buf = await runFfmpegToBuffer(args, { timeoutMs: opts.timeoutMs || 13000, maxBytes: 4 * 1024 * 1024 });
-  if (!isJpegBuffer(buf)) throw new Error("Frame RTSP bukan gambar JPEG valid");
-  return buf;
+  const timeoutMs = Number(opts.timeoutMs || 10000);
+  try {
+    const buf = await runFfmpegToBuffer(buildArgs("tcp"), { timeoutMs, maxBytes: 4 * 1024 * 1024 });
+    if (isJpegBuffer(buf)) return buf;
+  } catch (tcpErr) {
+    const msg = String(tcpErr?.message || "");
+    // Jika 401/403/404, tidak perlu coba UDP karena bukan masalah transport
+    if (/401|403|404|Unauthorized|Not Found|Connection refused|No route/i.test(msg)) {
+      throw tcpErr;
+    }
+    // Fallback otomatis ke UDP untuk kamera RTSP tertentu yang menolak TCP interleaved
+    const buf = await runFfmpegToBuffer(buildArgs("udp"), { timeoutMs: Math.min(timeoutMs, 8000), maxBytes: 4 * 1024 * 1024 });
+    if (isJpegBuffer(buf)) return buf;
+    throw tcpErr;
+  }
+  throw new Error("Frame RTSP bukan gambar JPEG valid");
 }
 
 async function recordRtspClipFfmpeg(sourceUrl, durationSec = 8) {
@@ -3494,11 +3510,11 @@ async function recordRtspClipFfmpeg(sourceUrl, durationSec = 8) {
   const sec = Math.max(3, Math.min(15, Number(durationSec) || 8));
   const tmpFile = path.join(os.tmpdir(), `cctv_clip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.mp4`);
   const isRtsp = /^rtsps?:\/\//i.test(sourceUrl);
-  const inputArgs = isRtsp
-    ? ["-rtsp_transport", "tcp", "-rw_timeout", "8000000", "-i", sourceUrl]
-    : ["-i", sourceUrl];
 
-  const runToFile = (codecArgs) => new Promise((resolve, reject) => {
+  const runToFile = (codecArgs, transport = "tcp") => new Promise((resolve, reject) => {
+    const inputArgs = isRtsp
+      ? ["-rtsp_transport", transport, "-i", sourceUrl]
+      : ["-i", sourceUrl];
     const args = [
       "-y",
       "-hide_banner",
@@ -3535,16 +3551,24 @@ async function recordRtspClipFfmpeg(sourceUrl, durationSec = 8) {
       if (code === 0 && fs.existsSync(tmpFile) && fs.statSync(tmpFile).size > 2048) {
         return resolve();
       }
-      const errTxt = Buffer.concat(errChunks).toString("utf8").trim().slice(-240);
+      const errTxt = Buffer.concat(errChunks)
+        .toString("utf8")
+        .replace(/rtsps?:\/\/[^@\s]+@/gi, "rtsp://***@")
+        .trim()
+        .slice(-240);
       reject(new Error(errTxt || `ffmpeg clip exit ${code}`));
     });
   });
 
   try {
     try {
-      await runToFile(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-vf", "scale='min(720,iw)':-2"]);
-    } catch {
-      await runToFile(["-c:v", "copy"]);
+      await runToFile(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-vf", "scale='min(720,iw)':-2"], "tcp");
+    } catch (e1) {
+      try {
+        await runToFile(["-c:v", "copy"], "tcp");
+      } catch {
+        await runToFile(["-c:v", "copy"], "udp");
+      }
     }
     const stat = fs.statSync(tmpFile);
     if (stat.size > 12 * 1024 * 1024) {
@@ -3564,7 +3588,7 @@ async function captureCctvSnapshot(cam, opts = {}) {
   // 1. Coba HTTP Snapshot langsung (paling cepat, 0 beban CPU, tidak butuh ffmpeg)
   for (const url of httpUrls) {
     try {
-      const res = await cctvHttpWithAuth(url, user, pass, { timeoutMs: 4500, maxBytes: 4 * 1024 * 1024 });
+      const res = await cctvHttpWithAuth(url, user, pass, { timeoutMs: 4000, maxBytes: 4 * 1024 * 1024 });
       if (res.status === 200 && (isJpegBuffer(res.buffer) || isPngBuffer(res.buffer))) {
         const mimeType = isPngBuffer(res.buffer) ? "image/png" : "image/jpeg";
         cctvWorkingUrls.set(camKey, { type: "http", url, at: Date.now() });
@@ -3591,7 +3615,7 @@ async function captureCctvSnapshot(cam, opts = {}) {
     try {
       const onvif = await discoverOnvifCamera(host, cam.onvifPort, user, pass);
       if (onvif?.snapshotUri && isAllowedCctvUrl(onvif.snapshotUri)) {
-        const res = await cctvHttpWithAuth(onvif.snapshotUri, user, pass, { timeoutMs: 5000, maxBytes: 4 * 1024 * 1024 });
+        const res = await cctvHttpWithAuth(onvif.snapshotUri, user, pass, { timeoutMs: 4500, maxBytes: 4 * 1024 * 1024 });
         if (res.status === 200 && (isJpegBuffer(res.buffer) || isPngBuffer(res.buffer))) {
           const mimeType = isPngBuffer(res.buffer) ? "image/png" : "image/jpeg";
           cctvWorkingUrls.set(camKey, { type: "http", url: onvif.snapshotUri, at: Date.now() });
@@ -3619,12 +3643,13 @@ async function captureCctvSnapshot(cam, opts = {}) {
         ok: false,
         ffmpegMissing: true,
         ffmpegAvailable: false,
-        error: "Kamera RTSP membutuhkan paket `ffmpeg` di Termux. Klik tombol Install FFmpeg atau jalankan di Termux: pkg install ffmpeg -y"
+        error: "Kamera RTSP membutuhkan paket ffmpeg di Termux. Klik tombol Install FFmpeg atau jalankan di Termux: pkg install ffmpeg -y"
       };
     }
-    for (const rUrl of allRtsp.slice(0, 6)) {
+    const perPathTimeout = allRtsp.length > 2 ? 7000 : 12000;
+    for (const rUrl of allRtsp.slice(0, 10)) {
       try {
-        const buf = await grabRtspSnapshotFfmpeg(rUrl, opts);
+        const buf = await grabRtspSnapshotFfmpeg(rUrl, { ...opts, timeoutMs: opts.timeoutMs || perPathTimeout });
         cctvWorkingUrls.set(camKey, { type: "rtsp", url: rUrl, at: Date.now() });
         return {
           ok: true,
@@ -3640,7 +3665,7 @@ async function captureCctvSnapshot(cam, opts = {}) {
           return {
             ok: false,
             ffmpegAvailable: true,
-            error: "Login RTSP ditolak (401 Unauthorized). Periksa Username/Password akun kamera (mis. Camera Account di aplikasi Tapo/Hikvision)."
+            error: "Login RTSP ditolak (401 Unauthorized). Periksa Username/Password akun kamera (mis. Camera Account di aplikasi Tapo/Hikvision/V380)."
           };
         }
       }
