@@ -1329,6 +1329,16 @@ async function getWaGatewayStatus(env) {
   }
 }
 
+async function recordLastAdminChatId(env, chatId) {
+  try {
+    if (!env.DB || !chatId) return;
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES('last_admin_chat_id', ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(String(chatId).trim()).run();
+  } catch {}
+}
+
 async function broadcastToAdmins(env, text, extra = {}) {
   const adminIds = (env.ADMIN_TELEGRAM_IDS || "").split(",").map(x => x.trim()).filter(Boolean);
   try {
@@ -1344,30 +1354,50 @@ async function broadcastToAdmins(env, text, extra = {}) {
     const extraAdmins = await env.DB.prepare("SELECT value FROM settings WHERE key IN ('last_admin_chat_id', 'admin_chat_id')").all();
     if (extraAdmins?.results) {
       for (const row of extraAdmins.results) {
-        if (row.value && !adminIds.includes(String(row.value).trim())) {
-          adminIds.push(String(row.value).trim());
+        const val = String(row.value || "").trim();
+        if (val && !adminIds.includes(val)) {
+          adminIds.push(val);
         }
       }
     }
   } catch {}
 
-  // Fallback: Jika belum ada admin yang tercatat di variabel/settings, kirim ke Telegram user terbaru
+  if (Array.isArray(extra.extraChatIds)) {
+    for (const cid of extra.extraChatIds) {
+      const val = String(cid || "").trim();
+      if (val && !adminIds.includes(val)) adminIds.push(val);
+    }
+  }
+
+  // Fallback: Jika belum ada admin yang tercatat di variabel/settings, kirim ke Telegram user utama terbaru
   if (adminIds.length === 0) {
     try {
-      const latestUser = await env.DB.prepare("SELECT id FROM users ORDER BY updated_at DESC LIMIT 1").first();
-      if (latestUser?.id) {
-        adminIds.push(String(latestUser.id).trim());
+      const latestUser = await env.DB.prepare(
+        "SELECT telegram_id FROM users WHERE telegram_id NOT LIKE '%:%' ORDER BY last_seen DESC LIMIT 1"
+      ).first();
+      if (latestUser?.telegram_id) {
+        adminIds.push(String(latestUser.telegram_id).trim());
       }
     } catch {}
   }
 
+  const sendExtra = { ...extra };
+  delete sendExtra.extraChatIds;
+  // Pastikan notifikasi Telegram default SELALU menyala (bunyi/getar/popup), kecuali eksplisit diset true
+  if (sendExtra.disable_notification === undefined) {
+    sendExtra.disable_notification = false;
+  }
+
+  const deliveredMessages = [];
   for (const aId of adminIds) {
     try {
-      await sendText(env, aId, text, extra);
+      const res = await sendText(env, aId, text, sendExtra);
+      deliveredMessages.push({ chatId: aId, messageId: res?.message_id || null });
     } catch (e) {
       console.error(`Failed to broadcast to admin ${aId}:`, e);
     }
   }
+  return { sentCount: deliveredMessages.length, targets: adminIds, deliveredMessages };
 }
 
 // Helper pengiriman pesan proaktif ke WhatsApp
@@ -4959,6 +4989,8 @@ async function getWaRadarConfig(env) {
     enabled: true,
     sources: { private: true, group: true, channel: true },
     minUrgency: "important", // "critical" | "important" | "info"
+    notifyMode: "loud", // "loud" (bunyi + pin kritis) | "alarm" (2x ping + pin kritis) | "normal" (bunyi standar)
+    notifyChatIds: [],
     customRules: "",
     priorityKeywords: [],
     vipChats: [],
@@ -4978,6 +5010,8 @@ async function getWaRadarConfig(env) {
         channel: parsed.sources?.channel !== false
       },
       minUrgency: ["critical", "important", "info"].includes(parsed.minUrgency) ? parsed.minUrgency : "important",
+      notifyMode: ["loud", "alarm", "normal"].includes(parsed.notifyMode) ? parsed.notifyMode : "loud",
+      notifyChatIds: Array.isArray(parsed.notifyChatIds) ? parsed.notifyChatIds.map(s => String(s).trim()).filter(Boolean).slice(0, 10) : [],
       customRules: String(parsed.customRules || "").trim().slice(0, 1200),
       priorityKeywords: Array.isArray(parsed.priorityKeywords) ? parsed.priorityKeywords.map(s => String(s).trim()).filter(Boolean).slice(0, 40) : [],
       vipChats: Array.isArray(parsed.vipChats) ? parsed.vipChats.filter(Boolean).slice(0, 50) : [],
@@ -4999,6 +5033,10 @@ async function setWaRadarConfig(env, patch = {}) {
       channel: patch.sources?.channel !== undefined ? Boolean(patch.sources.channel) : prev.sources.channel
     },
     minUrgency: ["critical", "important", "info"].includes(patch.minUrgency) ? patch.minUrgency : prev.minUrgency,
+    notifyMode: ["loud", "alarm", "normal"].includes(patch.notifyMode) ? patch.notifyMode : prev.notifyMode,
+    notifyChatIds: Array.isArray(patch.notifyChatIds)
+      ? patch.notifyChatIds.map(s => String(s).trim()).filter(Boolean).slice(0, 10)
+      : prev.notifyChatIds,
     customRules: patch.customRules !== undefined ? String(patch.customRules || "").trim().slice(0, 1200) : prev.customRules,
     priorityKeywords: Array.isArray(patch.priorityKeywords)
       ? patch.priorityKeywords.map(s => String(s).trim()).filter(Boolean).slice(0, 40)
@@ -5304,16 +5342,70 @@ async function processWaRadarMessage(env, payload) {
       keyboard.push([{ text: "🎯 Menu Radar WA", callback_data: "menu_wa_radar" }]);
     }
 
-    await broadcastToAdmins(env, alertMsg, {
+    // Kirim notifikasi Telegram MENYALA (disable_notification: false -> bunyi + getar + popup banner)
+    const delivery = await broadcastToAdmins(env, alertMsg, {
       parse_mode: "Markdown",
+      disable_notification: false,
+      extraChatIds: cfg.notifyChatIds || [],
       reply_markup: { inline_keyboard: keyboard }
     });
 
-    return { ok: true, alertId, urgency: verdict.urgency };
+    // Untuk pesan MENDESAK (critical) pada mode "loud" / "alarm": Pin otomatis agar tidak terlewat
+    if (verdict.urgency === "critical" && (cfg.notifyMode === "loud" || cfg.notifyMode === "alarm") && delivery?.deliveredMessages?.length) {
+      for (const dm of delivery.deliveredMessages) {
+        if (dm.messageId) {
+          try {
+            await telegram(env, "pinChatMessage", {
+              chat_id: dm.chatId,
+              message_id: dm.messageId,
+              disable_notification: false
+            });
+          } catch {}
+        }
+      }
+    }
+
+    // Pada mode "alarm": kirim 1 ping pengingat berbunyi tambahan 1.8 detik kemudian untuk pesan MENDESAK
+    if (verdict.urgency === "critical" && cfg.notifyMode === "alarm") {
+      try {
+        await new Promise(r => setTimeout(r, 1800));
+        await broadcastToAdmins(env,
+          `🚨 *ALARM MENDESAK WHATSAPP!*\nSegera periksa pesan penting di atas dari *${escapeRadarMd(chatName || senderName)}* (${escapeRadarMd(verdict.category)}).`,
+          { parse_mode: "Markdown", disable_notification: false, extraChatIds: cfg.notifyChatIds || [] }
+        );
+      } catch {}
+    }
+
+    return { ok: true, alertId, urgency: verdict.urgency, notifiedCount: delivery?.sentCount || 0 };
   } catch (err) {
     console.error("processWaRadarMessage error:", err);
     return null;
   }
+}
+
+async function sendRadarTestNotification(env, triggerChatId = null) {
+  if (triggerChatId) await recordLastAdminChatId(env, triggerChatId);
+  const cfg = await getWaRadarConfig(env);
+  const modeLabel = cfg.notifyMode === "alarm"
+    ? "🚨 Alarm Kuat (2x Ping + Pin Kritis)"
+    : (cfg.notifyMode === "normal" ? "🔔 Bunyi Standar" : "🔔 Bunyi + Pin Kritis");
+  const timeWib = new Date().toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const delivery = await broadcastToAdmins(env,
+    `🔔 *TES NOTIFIKASI AI RADAR WHATSAPP*\n\n` +
+    `✅ Notifikasi push Telegram aktif & menyala pada pukul *${timeWib} WIB*!\n` +
+    `• Mode Notifikasi: *${modeLabel}*\n` +
+    `• Sumber Dipantau: Pribadi ${cfg.sources.private ? "✅" : "❌"} | Grup ${cfg.sources.group ? "✅" : "❌"} | Saluran ${cfg.sources.channel ? "✅" : "❌"}\n\n` +
+    `💡 _Agar suara & pop-up selalu muncul di HP Anda: pastikan chat bot ini di Telegram tidak dalam mode Bisu (Unmute) dan aktifkan notifikasi prioritas tinggi di pengaturan Telegram HP._`,
+    {
+      parse_mode: "Markdown",
+      disable_notification: false,
+      extraChatIds: cfg.notifyChatIds || [],
+      reply_markup: {
+        inline_keyboard: [[{ text: "🎯 Menu AI Radar WA", callback_data: "menu_wa_radar" }]]
+      }
+    }
+  );
+  return delivery;
 }
 
 async function generateWaRadarDigest(env) {
@@ -7248,11 +7340,15 @@ async function sendAdminWaRadarMenu(env, chatId) {
   const urgLabel = cfg.minUrgency === "critical"
     ? "🔴 Hanya Mendesak (Ketat)"
     : (cfg.minUrgency === "info" ? "🟡 Semua Info + Penting + Mendesak" : "🟠 Penting & Mendesak (Seimbang)");
+  const notifyLabel = cfg.notifyMode === "alarm"
+    ? "🚨 Alarm Kuat (Bunyi 2x + Pin Kritis)"
+    : (cfg.notifyMode === "normal" ? "🔔 Bunyi Standar" : "🔔 Bunyi + Pin Kritis (Aktif)");
 
   const text =
     `🎯 *AI Radar & Filter Cerdas WhatsApp → Telegram*\n` +
-    `_Memantau semua sumber WhatsApp secara real-time, menyaring obrolan remeh dengan Gemini AI, & meneruskan informasi penting langsung ke Telegram Anda lengkap dengan tombol balas._\n\n` +
+    `_Memantau semua sumber WhatsApp secara real-time, menyaring obrolan remeh dengan Gemini AI, & menyalakan notifikasi Telegram langsung saat ada pesan penting._\n\n` +
     `• 📡 *Status Radar:* ${cfg.enabled ? "🟢 AKTIF" : "🔴 NONAKTIF"}\n` +
+    `• 🔔 *Notifikasi Telegram:* ${notifyLabel}\n` +
     `• 📥 *Sumber Dipantau:* ` +
       `Pribadi ${cfg.sources.private ? "✅" : "❌"} | ` +
       `Grup ${cfg.sources.group ? "✅" : "❌"} | ` +
@@ -7271,6 +7367,10 @@ async function sendAdminWaRadarMenu(env, chatId) {
         [
           { text: cfg.enabled ? "🔴 Matikan Radar" : "🟢 Aktifkan Radar", callback_data: "radar_toggle_enabled" },
           { text: "🎛️ Ubah Sensitivitas", callback_data: "radar_cycle_urgency" }
+        ],
+        [
+          { text: "🔔 Mode Notifikasi", callback_data: "radar_cycle_notify_mode" },
+          { text: "🔔 Tes Notifikasi Bunyi", callback_data: "radar_test_notify" }
         ],
         [
           { text: `💬 Pribadi ${cfg.sources.private ? "✅" : "❌"}`, callback_data: "radar_toggle_src_private" },
@@ -7516,6 +7616,7 @@ async function handleCallbackQuery(env, query) {
   const rawUserId = String(query.from.id);
   const userId = env.BOT_ID && env.BOT_ID !== "main" ? `${env.BOT_ID}:${rawUserId}` : rawUserId;
   const admin = !env.IS_CHILD_BOT && (isAdmin(env, rawUserId) || (await isUserAdmin(env, rawUserId)));
+  if (admin && chatId) await recordLastAdminChatId(env, chatId);
   const data = query.data;
 
   // --- SUBMENU: PABRIK BOT AI (MULTI-BOT) ---
@@ -10085,6 +10186,35 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  if (data === "radar_cycle_notify_mode") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const cur = await getWaRadarConfig(env);
+    const order = ["loud", "alarm", "normal"];
+    const nextMode = order[(order.indexOf(cur.notifyMode) + 1) % order.length];
+    await setWaRadarConfig(env, { notifyMode: nextMode });
+    const labelMap = {
+      loud: "🔔 Bunyi + Pin Kritis",
+      alarm: "🚨 Alarm Kuat (2x Ping + Pin)",
+      normal: "🔔 Bunyi Standar"
+    };
+    await answerCallback(env, query.id, `Mode Notifikasi: ${labelMap[nextMode]}`);
+    await sendAdminWaRadarMenu(env, chatId);
+    return;
+  }
+
+  if (data === "radar_test_notify") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id, "Mengirim tes notifikasi bunyi...");
+    await sendRadarTestNotification(env, chatId);
+    return;
+  }
+
   if (data.startsWith("radar_toggle_src_")) {
     if (!admin) {
       await answerCallback(env, query.id, "Khusus administrator!", true);
@@ -10790,6 +10920,7 @@ async function handleMessage(env, message) {
   const userId = env.BOT_ID && env.BOT_ID !== "main" ? `${env.BOT_ID}:${rawUserId}` : rawUserId;
   const user = await ensureUser(env, { ...message.from, id: userId });
   const admin = !env.IS_CHILD_BOT && (isAdmin(env, rawUserId) || (await isUserAdmin(env, rawUserId)));
+  if (admin && chatId) await recordLastAdminChatId(env, chatId);
   const text = (message.text || "").trim();
 
   // Handle pengiriman lokasi GPS untuk penentuan zona waktu otomatis
@@ -14810,6 +14941,14 @@ html{scroll-behavior:smooth}
         </select>
       </div>
       <div style="background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:10px 12px">
+        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:5px">🔔 Notifikasi Telegram:</label>
+        <select id="radarNotifyMode" style="width:100%;padding:8px;border-radius:8px;border:1px solid #334155;background:#151e33;color:#e2e8f0;font-size:12.5px">
+          <option value="loud">🔔 Bunyi + Pin Kritis (Aktif)</option>
+          <option value="alarm">🚨 Alarm Kuat (2x Ping + Pin)</option>
+          <option value="normal">🔔 Bunyi Standar</option>
+        </select>
+      </div>
+      <div style="background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:10px 12px">
         <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;cursor:pointer">
           <input id="radarAnalyzeImages" type="checkbox" style="width:auto;margin:0" /> 🖼️ Baca Gambar/Poster (Vision)
         </label>
@@ -14838,9 +14977,10 @@ html{scroll-behavior:smooth}
     </div>
 
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
-      <button onclick="saveRadarConfig()" style="flex:1;min-width:165px;background:#7c3aed">💾 Simpan Pengaturan Radar</button>
-      <button onclick="generateRadarDigestWeb()" style="flex:1;min-width:160px;background:#0284c7">🧠 Ringkasan AI 24 Jam</button>
-      <button onclick="loadRadarData()" style="flex:1;min-width:130px;background:#334155">🔄 Refresh Log</button>
+      <button onclick="saveRadarConfig()" style="flex:1;min-width:160px;background:#7c3aed">💾 Simpan Pengaturan Radar</button>
+      <button onclick="testRadarNotifyWeb()" style="flex:1;min-width:160px;background:#059669">🔔 Tes Notifikasi Telegram</button>
+      <button onclick="generateRadarDigestWeb()" style="flex:1;min-width:155px;background:#0284c7">🧠 Ringkasan AI 24 Jam</button>
+      <button onclick="loadRadarData()" style="flex:1;min-width:120px;background:#334155">🔄 Refresh Log</button>
     </div>
     <p id="radarMsg" class="muted" style="margin:6px 0 10px;font-size:13px"></p>
 
@@ -16483,6 +16623,7 @@ async function loadRadarData() {
     if (document.getElementById("radarSrcGroup")) document.getElementById("radarSrcGroup").checked = cfg.sources?.group !== false;
     if (document.getElementById("radarSrcChannel")) document.getElementById("radarSrcChannel").checked = cfg.sources?.channel !== false;
     if (document.getElementById("radarMinUrgency")) document.getElementById("radarMinUrgency").value = cfg.minUrgency || "important";
+    if (document.getElementById("radarNotifyMode")) document.getElementById("radarNotifyMode").value = cfg.notifyMode || "loud";
     if (document.getElementById("radarAnalyzeImages")) document.getElementById("radarAnalyzeImages").checked = cfg.analyzeImages !== false;
     if (document.getElementById("radarCustomRules")) document.getElementById("radarCustomRules").value = cfg.customRules || "";
     if (document.getElementById("radarKeywords")) document.getElementById("radarKeywords").value = (cfg.priorityKeywords || []).join(", ");
@@ -16559,6 +16700,7 @@ async function saveRadarConfig() {
         channel: Boolean(document.getElementById("radarSrcChannel")?.checked)
       },
       minUrgency: document.getElementById("radarMinUrgency")?.value || "important",
+      notifyMode: document.getElementById("radarNotifyMode")?.value || "loud",
       analyzeImages: Boolean(document.getElementById("radarAnalyzeImages")?.checked),
       customRules: (document.getElementById("radarCustomRules")?.value || "").trim(),
       priorityKeywords: parseList("radarKeywords"),
@@ -16640,6 +16782,25 @@ async function generateRadarDigestWeb() {
       box.textContent = res.digest || "Tidak ada data.";
       msg.style.color = "#34d399";
       msg.textContent = "✅ Ringkasan AI 24 jam siap (" + (res.count || 0) + " info penting).";
+    }
+  } catch (e) {
+    msg.style.color = "#f87171";
+    msg.textContent = e.message;
+  }
+}
+
+async function testRadarNotifyWeb() {
+  const msg = document.getElementById("radarMsg");
+  msg.style.color = "#94a3b8";
+  msg.textContent = "Mengirim tes notifikasi push berbunyi ke Telegram Admin...";
+  try {
+    const res = await api("/admin/api/radar/test-notify", { method: "POST", body: JSON.stringify({}) });
+    if (res.ok && res.sentCount > 0) {
+      msg.style.color = "#34d399";
+      msg.textContent = "✅ Tes notifikasi berbunyi berhasil dikirim ke " + res.sentCount + " akun Telegram Admin! Periksa notifikasi HP Anda.";
+    } else {
+      msg.style.color = "#fbbf24";
+      msg.textContent = "⚠️ Belum ada penerima Telegram Admin yang merespons. Buka bot Telegram lalu ketik /radar agar ID chat Anda otomatis tercatat.";
     }
   } catch (e) {
     msg.style.color = "#f87171";
@@ -17088,6 +17249,11 @@ async function adminApi(request, env, pathname, url) {
   if (pathname === "/admin/api/radar/digest" && request.method === "POST") {
     const result = await generateWaRadarDigest(env);
     return json(result);
+  }
+
+  if (pathname === "/admin/api/radar/test-notify" && request.method === "POST") {
+    const delivery = await sendRadarTestNotification(env);
+    return json({ ok: true, sentCount: delivery?.sentCount || 0, targets: delivery?.targets?.length || 0 });
   }
 
   // --- API GITHUB TOKEN ---
