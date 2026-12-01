@@ -5770,6 +5770,22 @@ async function handleWhatsAppWebhook(env, payload, origin, ctx = null) {
     return json({ ok: true });
   }
 
+  // Auto-pull konfigurasi Patroli CCTV dari D1 saat Termux startup / restart / reconnect
+  if (payload.event === "get_cctv_patrol") {
+    const cfg = await getCctvConfig(env);
+    return json({
+      ok: true,
+      config: {
+        patrolEnabled: cfg.patrolEnabled,
+        patrolIntervalSec: cfg.patrolIntervalSec,
+        sensitivity: cfg.sensitivity,
+        cooldownSec: cfg.cooldownSec,
+        mutedUntil: cfg.mutedUntil || 0,
+        cameras: cfg.cameras || []
+      }
+    });
+  }
+
   // Event deteksi gerak CCTV lokal dari jembatan Termux -> verifikasi Gemini Vision -> Alarm Telegram
   if (payload.event === "cctv_motion") {
     const motionPromise = processCctvMotionEvent(env, payload);

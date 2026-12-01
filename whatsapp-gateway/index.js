@@ -4132,19 +4132,57 @@ async function runCctvPatrolTick() {
   }
 }
 
-function applyCctvPatrolConfig(cfg = {}) {
+const CCTV_PATROL_CACHE_PATH = path.join(__dirname, "cctv_patrol_cache.json");
+let cctvPatrolConfigHash = "";
+let cctvPatrolSyncedAt = 0;
+let cctvPatrolPullInFlight = false;
+
+function normalizePatrolConfig(cfg = {}) {
+  return {
+    patrolEnabled: Boolean(cfg.patrolEnabled),
+    patrolIntervalSec: Math.max(20, Math.min(300, Number(cfg.patrolIntervalSec || 45))),
+    sensitivity: ["low", "medium", "high"].includes(cfg.sensitivity) ? cfg.sensitivity : "medium",
+    cooldownSec: Math.max(30, Math.min(1800, Number(cfg.cooldownSec || 120))),
+    mutedUntil: Number(cfg.mutedUntil || 0),
+    cameras: Array.isArray(cfg.cameras) ? cfg.cameras : []
+  };
+}
+
+function computePatrolConfigHash(cfg = {}) {
+  try {
+    return crypto.createHash("sha256").update(JSON.stringify(normalizePatrolConfig(cfg))).digest("hex");
+  } catch {
+    return "";
+  }
+}
+
+function applyCctvPatrolConfig(cfg = {}, persist = true) {
+  const normalized = normalizePatrolConfig(cfg);
+  const newHash = computePatrolConfigHash(normalized);
+  const shouldRunTimer = normalized.patrolEnabled && normalized.cameras.length > 0;
+  if (newHash && newHash === cctvPatrolConfigHash && (shouldRunTimer ? Boolean(cctvPatrolState.timer) : !cctvPatrolState.timer)) {
+    return false; // konfigurasi identik & timer sudah sesuai, jangan reset baseline frame
+  }
+  cctvPatrolConfigHash = newHash;
+
   if (cctvPatrolState.timer) {
     clearInterval(cctvPatrolState.timer);
     cctvPatrolState.timer = null;
   }
-  cctvPatrolState.enabled = Boolean(cfg.patrolEnabled);
-  cctvPatrolState.intervalSec = Math.max(20, Math.min(300, Number(cfg.patrolIntervalSec || 45)));
-  cctvPatrolState.sensitivity = ["low", "medium", "high"].includes(cfg.sensitivity) ? cfg.sensitivity : "medium";
-  cctvPatrolState.cooldownSec = Math.max(30, Math.min(1800, Number(cfg.cooldownSec || 120)));
-  cctvPatrolState.mutedUntil = Number(cfg.mutedUntil || 0);
-  cctvPatrolState.cameras = Array.isArray(cfg.cameras) ? cfg.cameras : [];
+  cctvPatrolState.enabled = normalized.patrolEnabled;
+  cctvPatrolState.intervalSec = normalized.patrolIntervalSec;
+  cctvPatrolState.sensitivity = normalized.sensitivity;
+  cctvPatrolState.cooldownSec = normalized.cooldownSec;
+  cctvPatrolState.mutedUntil = normalized.mutedUntil;
+  cctvPatrolState.cameras = normalized.cameras;
 
-  if (cctvPatrolState.enabled && cctvPatrolState.cameras.length > 0) {
+  if (persist) {
+    try {
+      fs.writeFileSync(CCTV_PATROL_CACHE_PATH, JSON.stringify(normalized), { encoding: "utf8", mode: 0o600 });
+    } catch {}
+  }
+
+  if (shouldRunTimer) {
     cctvPatrolState.timer = setInterval(() => {
       runCctvPatrolTick().catch(() => {});
     }, cctvPatrolState.intervalSec * 1000);
@@ -4152,7 +4190,48 @@ function applyCctvPatrolConfig(cfg = {}) {
     setTimeout(() => { runCctvPatrolTick().catch(() => {}); }, 4000);
     logger.info({ cameras: cctvPatrolState.cameras.length, intervalSec: cctvPatrolState.intervalSec, sensitivity: cctvPatrolState.sensitivity }, "📹 [CCTV Patrol] Mode Patroli Gerak AI AKTIF");
   } else {
+    cctvPatrolState.prevFrames.clear();
     logger.info("📹 [CCTV Patrol] Mode Patroli Gerak nonaktif");
+  }
+  return true;
+}
+
+function loadLocalCctvPatrolCache() {
+  try {
+    if (!fs.existsSync(CCTV_PATROL_CACHE_PATH)) return false;
+    const raw = fs.readFileSync(CCTV_PATROL_CACHE_PATH, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      applyCctvPatrolConfig(parsed, false);
+      logger.info({ enabled: Boolean(parsed.patrolEnabled), cameras: (parsed.cameras || []).length }, "📹 [CCTV Patrol] Konfigurasi lokal dimuat otomatis saat startup");
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+async function pullCctvPatrolConfigFromWorker() {
+  if (cctvPatrolPullInFlight) return false;
+  cctvPatrolPullInFlight = true;
+  try {
+    const res = await notifyWorker({ event: "get_cctv_patrol" });
+    if (res?.ok && res?.config) {
+      const firstSync = !cctvPatrolSyncedAt;
+      cctvPatrolSyncedAt = Date.now();
+      const changed = applyCctvPatrolConfig(res.config, true);
+      if (firstSync || changed) {
+        logger.info({ enabled: Boolean(res.config.patrolEnabled), cameras: (res.config.cameras || []).length, changed }, "📹 [CCTV Patrol] Auto-pull konfigurasi dari Cloudflare D1 berhasil");
+      } else {
+        logger.debug({ enabled: Boolean(res.config.patrolEnabled), cameras: (res.config.cameras || []).length }, "CCTV patrol auto-pull: konfigurasi identik");
+      }
+      return true;
+    }
+    return false;
+  } catch (err) {
+    logger.debug({ err: err?.message }, "CCTV patrol auto-pull warning");
+    return false;
+  } finally {
+    cctvPatrolPullInFlight = false;
   }
 }
 
@@ -4172,7 +4251,8 @@ app.get("/cctv/info", requireSecret, (req, res) => {
       cameraCount: cctvPatrolState.cameras.length,
       lastTickAt: cctvPatrolState.lastTickAt,
       lastMotionAt: cctvPatrolState.lastMotionAt,
-      lastScores: cctvPatrolState.lastScores
+      lastScores: cctvPatrolState.lastScores,
+      syncedFromWorkerAt: cctvPatrolSyncedAt ? new Date(cctvPatrolSyncedAt).toISOString() : null
     }
   });
 });
@@ -4292,14 +4372,16 @@ app.post("/cctv/ptz", requireSecret, async (req, res) => {
 
 app.post("/cctv/patrol/sync", requireSecret, (req, res) => {
   try {
-    applyCctvPatrolConfig(req.body || {});
+    applyCctvPatrolConfig(req.body || {}, true);
+    cctvPatrolSyncedAt = Date.now();
     res.json({
       ok: true,
       enabled: cctvPatrolState.enabled,
       intervalSec: cctvPatrolState.intervalSec,
       sensitivity: cctvPatrolState.sensitivity,
       cameraCount: cctvPatrolState.cameras.length,
-      ffmpegAvailable: Boolean(findFfmpegBinary())
+      ffmpegAvailable: Boolean(findFfmpegBinary()),
+      syncedFromWorkerAt: new Date(cctvPatrolSyncedAt).toISOString()
     });
   } catch (err) {
     res.json({ ok: false, error: err.message });
@@ -4348,7 +4430,14 @@ app.listen(PORT, () => {
     s.start();
   }
 
-  // Global Watchdog setiap 60 detik: tangkap sesi macet/zombie & jaga ukuran file log tetap ramping
+  // Lapisan 1: Muat cache Patroli CCTV lokal seketika saat startup (0 detik recovery setelah restart/update)
+  loadLocalCctvPatrolCache();
+  // Lapisan 2: Auto-pull konfigurasi Patroli CCTV terbaru dari Cloudflare D1 setelah 4 detik
+  setTimeout(() => {
+    pullCctvPatrolConfigFromWorker().catch(() => {});
+  }, 4000);
+
+  // Global Watchdog setiap 60 detik: tangkap sesi macet/zombie, sinkronkan Patroli CCTV & jaga ukuran file log tetap ramping
   setInterval(() => {
     const now = Date.now();
     for (const s of sessions.values()) {
@@ -4371,6 +4460,11 @@ app.listen(PORT, () => {
       } catch (wErr) {
         logger.debug({ session: s.id, err: wErr.message }, "Watchdog tick warning");
       }
+    }
+
+    // Auto-pull konfigurasi Patroli CCTV dari Cloudflare D1 (retry tiap 60d jika belum tersinkron, lalu refresh tiap 10 menit)
+    if (!cctvPatrolSyncedAt || (now - cctvPatrolSyncedAt) >= 10 * 60 * 1000) {
+      pullCctvPatrolConfigFromWorker().catch(() => {});
     }
 
     // Potong otomatis gateway.log jika melebihi 2 MB agar penyimpanan HP tidak penuh
