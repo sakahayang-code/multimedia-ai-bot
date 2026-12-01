@@ -120,6 +120,10 @@ class WhatsAppSession {
     this.keepAliveTimer = null;
     this.backupTimer = null;
     this.logoutAttempts = 0;
+    this.sockToken = 0;
+    this.lastDisconnect = null;
+    this.lastStartAt = 0;
+    this.lastQrAt = 0;
 
     if (!fs.existsSync(this.dir)) {
       fs.mkdirSync(this.dir, { recursive: true });
@@ -194,6 +198,15 @@ class WhatsAppSession {
       this.reconnectTimer = null;
     }
 
+    // Tutup socket lama agar tidak ada dua koneksi bersaing (penyebab QR tidak pernah muncul)
+    const myToken = ++this.sockToken;
+    this.lastStartAt = Date.now();
+    if (this.sock) {
+      try { this.sock.end(new Error("Replaced by new socket")); } catch {}
+      this.sock = null;
+    }
+    this.connectionStatus = "connecting";
+
     // 1. Jika folder lokal kosong/hilang, coba restore otomatis dari backup Cloudflare D1
     if (!this.hasSavedSession()) {
       try {
@@ -258,9 +271,11 @@ class WhatsAppSession {
       });
 
       this.sock.ev.on("connection.update", async (update) => {
+        if (myToken !== this.sockToken) return; // abaikan event dari socket lama
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
+          this.lastQrAt = Date.now();
           this.currentQr = qr;
           this.connectionStatus = "waiting_qr";
           try {
@@ -286,6 +301,7 @@ class WhatsAppSession {
           this.connectedUser = null;
           this.connectionStatus = "disconnected";
 
+          this.lastDisconnect = { statusCode: statusCode || null, message: errMessage, at: new Date().toISOString() };
           logger.warn({ session: this.id, statusCode, errMessage, isSaved, wasConnected }, `[${this.name}] Koneksi tertutup`);
 
           if (wasConnected && statusCode !== 515 && statusCode !== DisconnectReason.restartRequired) {
@@ -728,6 +744,7 @@ class WhatsAppSession {
 
     } catch (err) {
       logger.error({ session: this.id, err: err.message }, `[${this.name}] Gagal menghubungkan Baileys`);
+      this.lastDisconnect = { statusCode: null, message: err.message, at: new Date().toISOString() };
       this.reconnectTimer = setTimeout(() => this.start(), 7000);
     }
   }
@@ -936,15 +953,35 @@ app.get("/qr.png", requireSecret, async (req, res) => {
     return res.status(400).send(`${sess.name} sudah terhubung (+${sess.connectedUser?.phone}). Tidak memerlukan scan QR.`);
   }
 
-  if (!sess.currentQrBuffer) {
-    if (sess.currentQr) {
-      sess.currentQrBuffer = await qrcode.toBuffer(sess.currentQr, { type: "png", margin: 2, width: 380 });
-    } else {
-      if (!sess.sock || sess.connectionStatus === "disconnected") {
-        sess.start();
-      }
-      return res.status(404).send(`QR Code untuk ${sess.name} sedang dibuat. Silakan klik tombol Minta QR lagi dalam beberapa detik.`);
+  // Pastikan sesi benar-benar berjalan; jika macet >25 detik tanpa QR, mulai ulang bersih
+  const stuckMs = Date.now() - (sess.lastStartAt || 0);
+  if (!sess.currentQr && !sess.currentQrBuffer) {
+    if (!sess.sock || sess.connectionStatus === "disconnected" || sess.connectionStatus === "initializing") {
+      sess.start();
+    } else if (stuckMs > 25000 && !sess.hasSavedSession()) {
+      logger.warn({ session: sess.id, stuckMs }, `[${sess.name}] Tidak ada QR >25 detik, memulai ulang sesi...`);
+      sess.start();
     }
+    // Tunggu hingga ~8 detik agar QR sempat muncul
+    for (let i = 0; i < 16 && !sess.currentQr && !sess.isConnected; i++) {
+      await new Promise(r => setTimeout(r, 500));
+    }
+    if (sess.isConnected) {
+      return res.status(400).send(`${sess.name} sudah terhubung (+${sess.connectedUser?.phone}). Tidak memerlukan scan QR.`);
+    }
+  }
+
+  if (!sess.currentQrBuffer && sess.currentQr) {
+    sess.currentQrBuffer = await qrcode.toBuffer(sess.currentQr, { type: "png", margin: 2, width: 380 });
+  }
+
+  if (!sess.currentQrBuffer) {
+    const ld = sess.lastDisconnect;
+    const detail = ld ? `\nPenyebab terakhir: ${ld.message || "tidak diketahui"}${ld.statusCode ? ` (kode ${ld.statusCode})` : ""}` : "";
+    const savedHint = sess.hasSavedSession()
+      ? "\nSesi lama masih tersimpan di HP & sedang dipulihkan. Jika sebelumnya sudah terhubung, tidak perlu scan QR; klik Refresh Status."
+      : "";
+    return res.status(404).send(`QR Code untuk ${sess.name} sedang dibuat (status: ${sess.connectionStatus}). Klik tombol Coba Lagi dalam beberapa detik.${detail}${savedHint}`);
   }
 
   res.setHeader("Content-Type", "image/png");
@@ -1035,7 +1072,10 @@ app.get("/diag", requireSecret, (req, res) => {
       name: s.name,
       connected: s.isConnected,
       user: s.connectedUser,
-      status: s.connectionStatus
+      status: s.connectionStatus,
+      hasQr: Boolean(s.currentQr),
+      hasSavedSession: s.hasSavedSession(),
+      lastDisconnect: s.lastDisconnect
     })),
     recentEvents: recentUpsertEvents.slice(-25)
   });
