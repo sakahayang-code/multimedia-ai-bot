@@ -2085,49 +2085,361 @@ function extractJsonFromText(rawText) {
   return null;
 }
 
+function normalizeReceiptMaskChars(s) {
+  return String(s || "").replace(/[•·●○#]/g, "*");
+}
+
+function matchMaskedDanaNumber(extractedNumber, targetNumber) {
+  const normTarget = String(targetNumber || "").replace(/\D/g, "");
+  if (normTarget.length < 9) return { matched: false, strength: "none", reason: "invalid_target" };
+  const t0 = normTarget.startsWith("62") ? "0" + normTarget.slice(2) : (normTarget.startsWith("0") ? normTarget : "0" + normTarget);
+  const t62 = "62" + t0.slice(1);
+  const tNo0 = t0.slice(1);
+
+  const raw = String(extractedNumber || "").trim();
+  if (!raw) return { matched: false, strength: "none", reason: "empty" };
+
+  // Tolak eksplisit jika nomor tujuan berlabel e-wallet selain DANA
+  if (/\b(ovo|gopay|go-pay|shopeepay|spay|linkaja|isaku|sakuku|astrapay)\b/i.test(raw)) {
+    return { matched: false, strength: "none", reason: "other_ewallet" };
+  }
+
+  // Hapus label awalan seperti "Dana:", "VA DANA", "No. HP:", dll.
+  let cleaned = raw.replace(/^(?:(?:top\s*up|topup|e-?wallet|dompet\s*digital|akun|rekening|rek\.?|va|virtual\s*account|dana|dnid|no\.?|nomor|hp|telp|phone|id)[\s:\-\/]*)+/i, "");
+  cleaned = normalizeReceiptMaskChars(cleaned).replace(/[xX]/g, "*").replace(/[^0-9*]/g, "");
+
+  if (!cleaned) return { matched: false, strength: "none", reason: "no_digits" };
+
+  // Kasus 1: Tanpa sensor (angka penuh) -> HARUS cocok penuh dengan nomor HP DANA atau VA Top-Up DANA (3-6 digit kode bank + nomor HP penuh)
+  if (!cleaned.includes("*")) {
+    if (cleaned === t0 || cleaned === t62 || cleaned === tNo0) {
+      return { matched: true, strength: "exact", reason: "exact_phone" };
+    }
+    for (const cand of [t0, tNo0, t62]) {
+      if (cleaned.endsWith(cand)) {
+        const prefixLen = cleaned.length - cand.length;
+        if (prefixLen >= 3 && prefixLen <= 6) {
+          return { matched: true, strength: "exact", reason: "exact_va_dana" };
+        }
+      }
+    }
+    return { matched: false, strength: "none", reason: "unmasked_mismatch" };
+  }
+
+  // Kasus 2: Nomor tersensor (misal SeaBank "0853*****057", DANA "0853****6057", VA "3901****6057")
+  const visibleDigits = cleaned.replace(/\*/g, "");
+  if (visibleDigits.length < 4) {
+    return { matched: false, strength: "none", reason: "too_few_visible_digits" };
+  }
+
+  const checkPositional = (pattern, cand) => {
+    if (pattern.length !== cand.length) return false;
+    for (let i = 0; i < pattern.length; i++) {
+      if (pattern[i] !== "*" && pattern[i] !== cand[i]) return false;
+    }
+    return true;
+  };
+
+  // 2a. Cocokkan posisi & panjang persis (misal 0853*****057 == 085318766057)
+  for (const cand of [t0, t62, tNo0]) {
+    if (checkPositional(cleaned, cand)) {
+      const m = cleaned.match(/^(\d*)\*+(\d*)$/);
+      const pref = m ? m[1] : "";
+      const suff = m ? m[2] : "";
+      if ((pref.length >= 3 && suff.length >= 3) || suff.length >= 4 || pref.length >= 6) {
+        return { matched: true, strength: "masked", reason: "masked_positional" };
+      }
+    }
+  }
+
+  // 2b. Cocokkan pola sensor panjang fleksibel (misal 0853****6057 atau ********6057)
+  const parts = cleaned.match(/^(\d*)\*+(\d*)$/);
+  if (parts) {
+    const pref = parts[1];
+    const suff = parts[2];
+    for (const cand of [t0, t62, tNo0]) {
+      const regex = new RegExp("^" + cleaned.replace(/\*+/g, "\\d+") + "$");
+      if (regex.test(cand)) {
+        if (pref.length >= 3 && suff.length >= 3) {
+          return { matched: true, strength: "masked", reason: "masked_prefix_suffix" };
+        }
+        if (pref.length === 0 && suff.length >= 4 && cand.endsWith(suff)) {
+          return { matched: true, strength: "masked", reason: "masked_suffix4" };
+        }
+      }
+    }
+    // 2c. VA Top-Up DANA tersensor (misal 3901****6057, 89508*****6057, 39010853****057)
+    const knownVaPrefixes = ["3901", "88810", "89508", "8810", "8528", "8059", "9003", "4009", "85280", "059"];
+    for (const vp of knownVaPrefixes) {
+      if (pref.startsWith(vp)) {
+        const restPref = pref.slice(vp.length);
+        for (const cand of [t0, tNo0, t62]) {
+          const prefOk = !restPref || cand.startsWith(restPref);
+          const suffOk = (restPref.length >= 3 ? suff.length >= 3 : suff.length >= 4) && cand.endsWith(suff);
+          if (prefOk && suffOk) {
+            return { matched: true, strength: "masked", reason: "masked_va_dana" };
+          }
+        }
+      }
+    }
+  }
+
+  return { matched: false, strength: "none", reason: "masked_mismatch" };
+}
+
+function scoreReceiptNameToken(rawToken, targetWord, isFirstWord, receiptHasXMask) {
+  const tw = targetWord.toLowerCase();
+  const tok = normalizeReceiptMaskChars(rawToken).toLowerCase().trim();
+  if (!tok) return "none";
+
+  // 1. Sensor bintang (*) seperti "Muhdir A***", "Muh*** Abd*****"
+  if (tok.includes("*")) {
+    const parts = tok.split(/\*+/);
+    const pref = (parts[0] || "").replace(/[^a-z]/g, "");
+    const suff = parts.length > 1 ? (parts[parts.length - 1] || "").replace(/[^a-z]/g, "") : "";
+    if (!pref && !suff) return "none";
+    if (pref.length + suff.length > tw.length) return "none";
+    if (pref && !tw.startsWith(pref)) return "none";
+    if (suff && !tw.endsWith(suff)) return "none";
+    if (pref.length >= 3) return "masked_exact";
+    if (pref.length >= 1) return isFirstWord && pref.length < 2 ? "masked_initial" : (pref.length >= 2 ? "masked_short" : "masked_initial");
+    return "none";
+  }
+
+  // 2. Sensor huruf 'x' ala SeaBank/Bank (misal "Muhxxx", "Abdxxxxxx", "Ax")
+  const alphaOnly = tok.replace(/[^a-z]/g, "");
+  if (/x{2,}$/.test(alphaOnly) || (receiptHasXMask && alphaOnly.length === 2 && alphaOnly.endsWith("x"))) {
+    const pref = alphaOnly.replace(/x+$/, "");
+    if (!pref) return "none";
+    if (!tw.startsWith(pref)) return "none";
+    if (alphaOnly.length < tw.length - 2 || alphaOnly.length > tw.length + 3) {
+      if (!(alphaOnly.length === 2 && !isFirstWord)) return "none";
+    }
+    if (pref.length >= 3) return "masked_exact";
+    if (pref.length >= 2) return "masked_short";
+    return "masked_initial";
+  }
+
+  // 3. Singkatan dengan titik (misal "A." untuk nama belakang)
+  if (tok.endsWith(".") && !isFirstWord) {
+    const clean = tok.replace(/[^a-z]/g, "");
+    if (clean.length >= 1 && tw.startsWith(clean)) return "masked_initial";
+    return "none";
+  }
+
+  // 4. Kata tanpa sensor -> HARUS cocok persis (atau terpotong kolom >=5 huruf, atau inisial 1 huruf untuk nama belakang)
+  if (alphaOnly === tw) return "exact";
+  if (alphaOnly.length >= 5 && tw.startsWith(alphaOnly)) return "exact";
+  if (!isFirstWord && alphaOnly.length === 1 && tw.startsWith(alphaOnly)) return "masked_initial";
+  return "none";
+}
+
+function matchMaskedDanaName(extractedName, targetName) {
+  const targetTokens = String(targetName || "").toLowerCase().replace(/[^a-z\s]/g, " ").trim().split(/\s+/).filter(w => w.length >= 2);
+  if (targetTokens.length === 0) return { matched: false, strength: "none", reason: "invalid_target_name" };
+
+  const rawTokens = normalizeReceiptMaskChars(String(extractedName || "")).toLowerCase().replace(/[^a-z0-9*.\s]/g, " ").trim().split(/\s+/).filter(Boolean);
+  if (rawTokens.length === 0) return { matched: false, strength: "none", reason: "empty_name" };
+
+  // Hapus awalan saluran DANA resmi di bank/e-wallet (misal "Dnid Muhxxx Abdxxxxxx")
+  const leadingPrefixes = new Set(["dnid", "dana", "danaid", "topup", "top", "up", "ewallet", "wallet", "dompet", "digital", "id", "va", "ke", "to", "penerima", "tujuan", "akun"]);
+  let startIdx = 0;
+  while (startIdx < rawTokens.length && leadingPrefixes.has(rawTokens[startIdx].replace(/[^a-z]/g, ""))) {
+    startIdx++;
+  }
+  const nameTokens = rawTokens.slice(startIdx);
+  if (nameTokens.length === 0) return { matched: false, strength: "none", reason: "only_prefix" };
+
+  const receiptHasXMask = nameTokens.some(t => /[a-z]x{2,}$/.test(t.replace(/[^a-z]/g, "")));
+
+  if (targetTokens.length === 1) {
+    const sc = scoreReceiptNameToken(nameTokens[0], targetTokens[0], true, receiptHasXMask);
+    if (sc === "exact") return { matched: true, strength: "full", reason: "single_exact" };
+    if (sc === "masked_exact") return { matched: true, strength: "masked_strong", reason: "single_masked" };
+    return { matched: false, strength: "none", reason: "single_mismatch" };
+  }
+
+  const firstScore = scoreReceiptNameToken(nameTokens[0], targetTokens[0], true, receiptHasXMask);
+  const secondScore = nameTokens.length >= 2 ? scoreReceiptNameToken(nameTokens[1], targetTokens[1], false, receiptHasXMask) : "none";
+
+  if (firstScore === "exact" && secondScore !== "none") {
+    return { matched: true, strength: "full", reason: "full_name_match" };
+  }
+  if ((firstScore === "masked_exact" || firstScore === "exact") && (secondScore === "masked_exact" || secondScore === "exact")) {
+    return { matched: true, strength: "masked_strong", reason: "masked_two_words_strong" };
+  }
+  if (firstScore === "masked_short" && (secondScore === "masked_exact" || secondScore === "masked_short" || secondScore === "exact")) {
+    return { matched: true, strength: "masked_strong", reason: "masked_two_words_short" };
+  }
+  if (nameTokens.length === 1 && firstScore === "exact") {
+    return { matched: true, strength: "single_word_only", reason: "single_first_exact" };
+  }
+
+  return { matched: false, strength: "none", reason: `mismatch(${firstScore},${secondScore})` };
+}
+
+function isDanaChannelValid(analysis) {
+  if (!analysis || analysis.is_dana_destination !== true) return false;
+  const combined = `${analysis.recipient_name || ""} ${analysis.recipient_number || ""} ${analysis.payment_method || ""}`.toLowerCase();
+  // Tolak keras jika mengarah ke e-wallet selain DANA
+  if (/\b(ovo|gopay|go-pay|shopeepay|spay|linkaja|isaku|sakuku|astrapay)\b/i.test(combined)) {
+    return false;
+  }
+  // Wajib ada indikator saluran DANA / e-wallet / DNID / kode VA DANA
+  const hasDanaCue =
+    /\b(dana|dnid|e-?wallet|dompet\s*digital|top\s*up)\b/i.test(combined) ||
+    /\b(3901|88810|89508|8810|8528|8059|9003)\d{3,}/.test(combined.replace(/\s+/g, ""));
+  return hasDanaCue;
+}
+
+function verifyDanaRecipientStrict(analysis, danaConfig) {
+  const numRes = matchMaskedDanaNumber(analysis?.recipient_number, danaConfig?.number);
+  const nameRes = matchMaskedDanaName(analysis?.recipient_name, danaConfig?.name);
+  const channelOk = isDanaChannelValid(analysis);
+
+  if (!channelOk) {
+    return { ok: false, reason: "channel_not_dana", numRes, nameRes };
+  }
+
+  const hasExtractedNum = String(analysis?.recipient_number || "").replace(/[^0-9*•·●○#xX]/g, "").length >= 3;
+  const hasExtractedName = String(analysis?.recipient_name || "").replace(/[^a-zA-Z]/g, "").length >= 2;
+
+  if (hasExtractedNum) {
+    // Jika nomor tertera pada struk, nomor WAJIB cocok ketat dengan nomor DANA resmi bot
+    if (!numRes.matched) {
+      return { ok: false, reason: `number_${numRes.reason}`, numRes, nameRes };
+    }
+    // Jika nama juga tertera pada struk, nama WAJIB ikut cocok ketat
+    if (hasExtractedName) {
+      if (!nameRes.matched) {
+        return { ok: false, reason: `name_${nameRes.reason}`, numRes, nameRes };
+      }
+      return { ok: true, reason: "number_and_name_matched", numRes, nameRes };
+    }
+    // Jika struk VA murni tanpa nama sama sekali, hanya izinkan bila nomor penuh (tanpa sensor)
+    if (numRes.strength === "exact") {
+      return { ok: true, reason: "exact_number_no_name", numRes, nameRes };
+    }
+    return { ok: false, reason: "masked_number_without_name", numRes, nameRes };
+  }
+
+  // Jika nomor tidak dicantumkan sama sekali di struk, wajib nama penuh cocok & AI mengonfirmasi cocok
+  if (nameRes.strength === "full" && analysis?.recipient_match === true) {
+    return { ok: true, reason: "full_name_without_number", numRes, nameRes };
+  }
+  return { ok: false, reason: "missing_number_weak_name", numRes, nameRes };
+}
+
 function isDanaRecipientMatch(extractedName, extractedNumber, targetName, targetNumber, paymentMethod = "") {
-  const normTargetNum = (targetNumber || "").replace(/\D/g, "");
-  const targetSuffix = normTargetNum.slice(-4); // e.g. "6057"
-  const normExtractedNum = (extractedNumber || "").replace(/[^0-9*]/g, "");
+  return verifyDanaRecipientStrict(
+    {
+      recipient_name: extractedName,
+      recipient_number: extractedNumber,
+      payment_method: paymentMethod,
+      is_dana_destination: true,
+      recipient_match: true
+    },
+    { name: targetName, number: targetNumber }
+  ).ok;
+}
 
-  const normTargetName = (targetName || "").toLowerCase().replace(/[^a-z0-9]/g, " ").trim();
-  const normExtractedName = (extractedName || "").toLowerCase().replace(/[^a-z0-9]/g, " ").trim();
+function isValidReferenceIdStrict(rawRef) {
+  const cleanRef = String(rawRef || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+  if (!cleanRef || cleanRef.length < 6) return { ok: false, cleanRef };
+  const invalidExact = new Set(["UNKNOWN", "NONE", "NULL", "NA", "TIDAKADA", "TEST", "TESTING", "DUMMY", "123456", "1234567", "12345678", "123456789", "0123456789"]);
+  if (invalidExact.has(cleanRef) || cleanRef.startsWith("REFUNKNOWN")) return { ok: false, cleanRef };
+  if (/^([0-9A-Z])\1{5,}$/.test(cleanRef)) return { ok: false, cleanRef };
+  return { ok: true, cleanRef };
+}
 
-  // 1. Deteksi rekening bank reguler (NON-DANA)
-  // Jika nomor rekening tujuan berupa rekening bank non-DANA (misal BJB 00123... / 8+ digit angka yang bukan 6057)
-  if (normExtractedNum) {
-    const rawDigits = normExtractedNum.replace(/\*/g, "");
-    if (rawDigits.length >= 8 && !rawDigits.endsWith(targetSuffix) && !rawDigits.includes(normTargetNum)) {
-      return false;
+function isReceiptDateTodayStrict(dateStr, timeZone = "Asia/Jakarta") {
+  const raw = String(dateStr || "").trim();
+  if (!raw) return { ok: false, parsed: false, reason: "empty_date" };
+
+  const fmt = new Intl.DateTimeFormat("en-GB", { timeZone, day: "2-digit", month: "2-digit", year: "numeric" });
+  const parts = fmt.formatToParts(new Date());
+  const todayDay = parseInt(parts.find(p => p.type === "day").value, 10);
+  const todayMonth = parseInt(parts.find(p => p.type === "month").value, 10);
+  const todayYear = parseInt(parts.find(p => p.type === "year").value, 10);
+
+  const monthMap = {
+    jan: 1, januari: 1, january: 1,
+    feb: 2, februari: 2, february: 2, peb: 2, pebruari: 2,
+    mar: 3, maret: 3, march: 3,
+    apr: 4, april: 4,
+    mei: 5, may: 5,
+    jun: 6, juni: 6, june: 6,
+    jul: 7, juli: 7, july: 7,
+    agu: 8, agt: 8, aug: 8, agustus: 8, august: 8,
+    sep: 9, sept: 9, september: 9,
+    okt: 10, oct: 10, oktober: 10, october: 10,
+    nov: 11, nop: 11, november: 11, nopember: 11,
+    des: 12, dec: 12, desember: 12, december: 12
+  };
+
+  const lower = raw.toLowerCase();
+  let d = null, m = null, y = null;
+
+  let match = lower.match(/\b(\d{1,2})\s+([a-z]{3,10})\.?\s*,?\s*(\d{2,4})\b/);
+  if (match && monthMap[match[2]]) {
+    d = parseInt(match[1], 10);
+    m = monthMap[match[2]];
+    y = parseInt(match[3], 10);
+    if (y < 100) y += 2000;
+  }
+  if (!d) {
+    match = lower.match(/\b([a-z]{3,10})\.?\s+(\d{1,2}),?\s+(\d{2,4})\b/);
+    if (match && monthMap[match[1]]) {
+      m = monthMap[match[1]];
+      d = parseInt(match[2], 10);
+      y = parseInt(match[3], 10);
+      if (y < 100) y += 2000;
+    }
+  }
+  if (!d) {
+    match = lower.match(/\b(20\d{2})[-\/](\d{1,2})[-\/](\d{1,2})\b/);
+    if (match) {
+      y = parseInt(match[1], 10);
+      m = parseInt(match[2], 10);
+      d = parseInt(match[3], 10);
+    }
+  }
+  if (!d) {
+    match = lower.match(/\b(\d{1,2})[-\/](\d{1,2})[-\/](20\d{2}|\d{2})\b/);
+    if (match) {
+      d = parseInt(match[1], 10);
+      m = parseInt(match[2], 10);
+      y = parseInt(match[3], 10);
+      if (y < 100) y += 2000;
     }
   }
 
-  // 2. Validasi Nama Penerima:
-  // Untuk "Muhdir Abdillah", harus ada kata "muhdir" DAN ("abdillah" ATAU sensor "a***" / "abdi" / "a." / "a")
-  let nameMatches = false;
-  if (normExtractedName) {
-    const words = normTargetName.split(/\s+/).filter(w => w.length >= 3);
-    const firstName = words[0] || "muhdir";
-    const lastName = words[1] || "abdillah";
-
-    const hasFirst = normExtractedName.includes(firstName);
-    const hasLast =
-      normExtractedName.includes(lastName) ||
-      normExtractedName.includes("abdi") ||
-      normExtractedName.includes(" a ") ||
-      normExtractedName.includes(" a*") ||
-      normExtractedName.includes(" a.") ||
-      normExtractedName.endsWith(" a") ||
-      normExtractedName.endsWith(" a*");
-
-    if (hasFirst && hasLast) {
-      nameMatches = true;
-    } else if (hasFirst && !normExtractedName.includes(" ")) {
-      nameMatches = true;
-    }
+  if (d && m && y) {
+    return {
+      ok: d === todayDay && m === todayMonth && y === todayYear,
+      parsed: true,
+      extracted: `${d}/${m}/${y}`,
+      today: `${todayDay}/${todayMonth}/${todayYear}`
+    };
   }
+  return { ok: false, parsed: false, reason: "unparseable_date" };
+}
 
-  return nameMatches;
+function matchReceiptAmountStrict(analysis, expectedAmt) {
+  const target = Math.round(Number(expectedAmt) || 0);
+  const rawAmt = Math.round(Number(analysis?.amount) || 0);
+  const adminFee = Math.round(Number(analysis?.admin_fee) || 0);
+
+  if (target <= 0 || rawAmt < 1000) return { ok: false, amount: rawAmt };
+  // Cocok persis atau kelebihan kecil <= Rp 100 (TIDAK boleh kurang bayar sama sekali)
+  if (rawAmt >= target && rawAmt <= target + 100) {
+    return { ok: true, amount: rawAmt };
+  }
+  // Jika AI tidak sengaja memasukkan Jumlah Total (Jumlah Transfer + Biaya Admin) ke field amount
+  if (adminFee > 0 && adminFee <= 10000 && (rawAmt - adminFee) >= target && (rawAmt - adminFee) <= target + 100) {
+    return { ok: true, amount: rawAmt - adminFee };
+  }
+  return { ok: false, amount: rawAmt };
 }
 
 function base64ToUint8Array(base64) {
@@ -2158,18 +2470,25 @@ async function verifyPaymentReceiptWithAI(env, fileBytes, mimeType, danaConfig, 
     ? `\n- Rincian Pesanan / Tagihan: "${expectedOptions.packageLabel}"`
     : "";
 
+  const normNum = String(danaConfig.number || "").replace(/\D/g, "");
+  const numPrefix4 = normNum.slice(0, 4);
+  const numSuffix3 = normNum.slice(-3);
+  const numSuffix4 = normNum.slice(-4);
+
   const systemPrompt =
-    `Anda adalah sistem verifikasi bukti transfer e-wallet (DANA / Bank ke DANA) yang SANGAT KETAT, KRITIS, DAN ANTI-FRAUD untuk Multimediatama (bot kuota AI & pesanan produk katalog WhatsApp).\n\n` +
-    `DATA RESMI BOT MULTIMEDIATAMA:\n` +
-    `- Nomor HP DANA Resmi: "${danaConfig.number}"\n` +
-    `- Nama Penerima Resmi: "${danaConfig.name}" (di aplikasi DANA sering disensor "Muhdir A***")\n` +
+    `Anda adalah sistem verifikasi bukti transfer e-wallet (DANA / Bank ke DANA) yang SANGAT KETAT, AKURAT, DAN ANTI-FRAUD untuk Multimediatama.\n\n` +
+    `DATA AKUN DANA RESMI BOT MULTIMEDIATAMA:\n` +
+    `- Nomor HP DANA Resmi: "${danaConfig.number}" (awalan "${numPrefix4}", akhiran "${numSuffix4}" / "${numSuffix3}")\n` +
+    `- Nama Penerima Resmi: "${danaConfig.name}"\n` +
     `- Tanggal Hari Ini (WIB): "${todayStr}"\n` +
     `${expectedAmountInfo}${orderDescInfo}\n\n` +
-    `Tugas Anda adalah membaca gambar bukti transfer secara akurat dan mengembalikan analisis HANYA dalam format JSON valid:\n` +
+    `Tugas Anda adalah membaca gambar bukti transfer secara teliti apa adanya (JANGAN mengarang teks yang tidak ada di gambar) dan mengembalikan analisis HANYA dalam format JSON valid:\n` +
     `{\n` +
     `  "is_payment_receipt": boolean,\n` +
     `  "status": "SUCCESS" | "PENDING" | "FAILED" | "UNKNOWN",\n` +
     `  "amount": number,\n` +
+    `  "admin_fee": number,\n` +
+    `  "total_amount": number,\n` +
     `  "recipient_name": string,\n` +
     `  "recipient_number": string,\n` +
     `  "reference_id": string,\n` +
@@ -2179,23 +2498,37 @@ async function verifyPaymentReceiptWithAI(env, fileBytes, mimeType, danaConfig, 
     `  "recipient_match": boolean,\n` +
     `  "is_date_today": boolean,\n` +
     `  "is_amount_match": boolean,\n` +
+    `  "suspected_fake": boolean,\n` +
+    `  "fake_reason": string | null,\n` +
     `  "is_valid": boolean,\n` +
     `  "rejection_reason": string | null\n` +
     `}\n\n` +
     `ATURAN VERIFIKASI KETAT & ANTI-FRAUD (WAJIB DIPATUHI):\n` +
-    `1. is_payment_receipt: true HANYA jika gambar adalah bukti transfer pembayaran (aplikasi DANA, m-Banking transfer ke DANA, atau struk transfer). Jika gambar berupa saldo akun, foto diri, invoice pemesanan yang belum dibayar, tangkapan layar chat, atau dokumen selain bukti bayar, set false.\n` +
-    `2. status: "SUCCESS" jika transaksi tertulis Berhasil, Sukses, Transaksi Berhasil, Success, atau centang hijau transfer selesai. Jika Tertunda, Masih Diproses, Menunggu, atau Gagal, set sesuai dan is_valid: false.\n` +
-    `3. is_dana_destination & recipient_match (SANGAT KRITIS):\n` +
-    `   - Tujuan transfer HARUS akun DANA resmi bot: nama "${danaConfig.name}" dan nomor "${danaConfig.number}" (atau VA Top Up DANA yang berakhiran "6057").\n` +
-    `   - JIKA struk adalah transfer antar rekening bank biasa (misal Rekening Bank BJB, Rekening BCA, Rekening BRI ke sesama rekening bank biasa bukan DANA), MAKA BUKAN DANA! Set is_dana_destination: false, recipient_match: false, is_valid: false, rejection_reason: "Rekening tujuan pada struk bukan akun DANA resmi bot (${danaConfig.number})".\n` +
-    `4. is_date_today: Tanggal transaksi pada struk WAJIB tanggal hari ini (${todayStr}). Jika struk bertanggal kemarin, bulan lalu, atau tahun lalu, set is_date_today: false, is_valid: false, rejection_reason: "Bukti transfer sudah kadaluarsa (bukan transaksi hari ini)".\n` +
-    `5. is_amount_match: Nominal pada struk HARUS cocok dengan tagihan/paket resmi. Jika ada selisih besar (misal tagihan 5.000 tapi struk 1.800.000 atau sebaliknya), set is_amount_match: false, is_valid: false, rejection_reason: "Nominal transfer tidak sesuai tagihan".\n` +
-    `6. reference_id: Ekstrak nomor referensi, nomor transaksi, atau ID transaksi resmi dari struk. Wajib ada minimal 6 karakter. Jika tidak ada ID transaksi, is_valid: false.\n` +
-    `7. is_valid: Bernilai true HANYA JIKA is_payment_receipt=true, status="SUCCESS", is_dana_destination=true, recipient_match=true, is_date_today=true, is_amount_match=true, dan reference_id valid.`;
+    `1. is_payment_receipt: true HANYA jika gambar adalah bukti transfer pembayaran yang sudah selesai (aplikasi DANA, SeaBank, BCA, BRI, Mandiri, BNI, BSI, GoPay, OVO, Flip, dll. ke DANA). Jika gambar berupa halaman konfirmasi sebelum bayar (ada tombol "Bayar"/"Konfirmasi"/"Lanjutkan"), halaman saldo, foto biasa, invoice belum dibayar, atau chat, set false.\n` +
+    `2. status:\n` +
+    `   - "SUCCESS" jika tertulis Berhasil/Sukses/Transaksi Berhasil/Success/centang hijau, ATAU resi resmi yang sudah selesai seperti SeaBank "Bukti Transaksi" yang memiliki No. Transaksi & Waktu Transaksi lengkap tanpa kata Pending/Diproses/Gagal/Dibatalkan.\n` +
+    `   - Jika tertulis Tertunda/Pending/Diproses/Menunggu -> "PENDING". Jika Gagal/Dibatalkan -> "FAILED". Selain "SUCCESS", is_valid WAJIB false.\n` +
+    `3. is_dana_destination & recipient_match (SANGAT KRITIS — PERHATIKAN POLA SENSOR BANK/E-WALLET):\n` +
+    `   - Ekstrak recipient_name dan recipient_number PERSIS seperti tertulis di struk (termasuk tanda * atau x dan label "Dana:" jika ada).\n` +
+    `   - Tujuan transfer WAJIB ke saluran DANA (logo DANA, teks "Dana:", "DANA", awalan nama "Dnid"/"DNID", "Top up e-Wallet" ke DANA, atau VA Top Up DANA seperti 3901/88810/89508/8810/8528/8059).\n` +
+    `   - BENTUK SENSOR RESMI YANG SAH UNTUK AKUN BOT INI:\n` +
+    `     * Nama di SeaBank/BCA/BRI/Mandiri sering diawali "Dnid" dan disensor dengan "x" atau "*", contoh SAH: "Dnid Muhxxx Abdxxxxxx Ax Mx", "Muhdir A***", "Muh*** Abd*****", "DNID MUHDIR ABDILLAH". Selama huruf yang terlihat cocok dengan awalan kata pada "${danaConfig.name}", itu SAH.\n` +
+    `     * Nomor di SeaBank/DANA/bank sering disensor sebagian dengan "*" atau "•", contoh SAH: "Dana: ${numPrefix4}*****${numSuffix3}", "${numPrefix4}****${numSuffix4}", "+62 ${normNum.slice(1,4)}-****-${numSuffix4}", atau nomor penuh "${danaConfig.number}" / VA DANA berakhiran "${danaConfig.number}".\n` +
+    `   - WAJIB TOLAK (is_dana_destination: false atau recipient_match: false) jika:\n` +
+    `     * Ada angka/huruf terlihat yang BERBEDA dengan "${danaConfig.number}" atau "${danaConfig.name}" (misal awalan bukan "${numPrefix4}", akhiran bukan "${numSuffix3}"/"${numSuffix4}", atau nama orang lain).\n` +
+    `     * Tujuan transfer adalah e-wallet LAIN (OVO, GoPay, ShopeePay, LinkAja, dll.) atau transfer ke rekening bank reguler non-DANA (misal Rekening BJB/BCA/BRI biasa).\n` +
+    `4. amount, admin_fee, total_amount:\n` +
+    `   - "amount" WAJIB diisi nominal pokok "Jumlah Transfer" yang diterima akun DANA penerima (BUKAN "Jumlah Total" yang sudah ditambah biaya admin/biaya transfer!).\n` +
+    `   - "admin_fee" diisi biaya transfer/admin jika ada (misal 400, 1000, 2500), atau 0 jika tidak ada.\n` +
+    `   - "is_amount_match": true HANYA jika "amount" cocok persis dengan tagihan resmi (tidak boleh kurang bayar).\n` +
+    `5. transaction_date & is_date_today: Ekstrak tanggal & waktu transaksi persis dari struk. "is_date_today" bernilai true HANYA jika tanggal di struk sama persis dengan hari ini (${todayStr}). Jika kemarin/lama/tidak terbaca, set false.\n` +
+    `6. reference_id: Ekstrak penuh nomor transaksi/referensi dari struk (jika terpotong ke 2 baris seperti pada SeaBank, gabungkan semuanya tanpa spasi). Wajib >= 6 karakter.\n` +
+    `7. suspected_fake: Periksa keaslian visual struk dengan cermat! Set true jika tampak hasil editan/manipulasi (font angka/nama berbeda ukuran atau ketajaman, kotak tempelan warna latar berbeda menutupi teks lama, tata letak tidak wajar, atau teks buram/dicoret secara mencurigakan).\n` +
+    `8. is_valid: true HANYA JIKA is_payment_receipt=true, status="SUCCESS", is_dana_destination=true, recipient_match=true, is_date_today=true, is_amount_match=true, suspected_fake=false, dan reference_id valid.`;
 
   try {
     const rawAnswer = await askGemini(env, {
-      prompt: "Analisis struk pembayaran ini secara ketat dan berikan output JSON sesuai instruksi.",
+      prompt: "Analisis struk pembayaran ini secara sangat ketat, ekstrak seluruh field persis seperti pada gambar, dan berikan output JSON valid.",
       systemPrompt,
       media: {
         bytes: fileBytes,
@@ -2231,32 +2564,53 @@ async function handleIncomingPaymentReceipt(env, chatId, userId, user, admin, me
     const userStateRow = await env.DB.prepare("SELECT value FROM settings WHERE key=?").bind(`user_state_${userId}`).first();
     const userState = userStateRow?.value || "";
     const isExplicitReceiptAwaiting = userState.startsWith("awaiting_dana_receipt_");
-    const caption = (message.caption || "").toLowerCase();
-    const hasReceiptKeywords = /bukti|transfer|dana|struk|bayar|lunas|topup|kuota/i.test(caption);
 
-    // Cari transaksi pending terakhir dari pengguna ini di Telegram
+    // Cari transaksi pending aktif dalam 1 jam terakhir dari pengguna ini di Telegram
     let pendingTrans = null;
     try {
       pendingTrans = await env.DB.prepare(`
         SELECT * FROM transactions
-        WHERE user_id = ? AND platform = 'telegram' AND status = 'PENDING' AND transaction_type = 'QUOTA'
+        WHERE user_id = ? AND platform = 'telegram' AND status = 'PENDING'
+          AND transaction_type IN ('QUOTA', 'CATALOG_ORDER', 'INVOICE', 'PRODUCT', 'WEB_ORDER')
           AND created_at >= datetime('now', '-1 hour')
         ORDER BY created_at DESC LIMIT 1
       `).bind(userId).first();
     } catch {}
 
+    // DIKUNCI KHUSUS untuk pengguna yang memiliki transaksi PENDING aktif dalam 1 jam terakhir saja!
+    if (!pendingTrans) {
+      if (isExplicitReceiptAwaiting) {
+        await clearAllUserStates(env, userId);
+        await sendText(env, chatId,
+          "⚠️ *Tidak Ada Pesanan Aktif (Kedaluwarsa > 1 Jam)*\n\n" +
+          "Verifikasi bukti transfer hanya berlaku untuk transaksi yang dibuat dalam *1 jam terakhir*.\n\n" +
+          "Silakan buat pesanan baru melalui menu /topup terlebih dahulu sebelum mengirimkan bukti transfer.",
+          { parse_mode: "Markdown" }
+        );
+        return true;
+      }
+      return false;
+    }
+
     const packages = await getQuotaPackages(env);
     const allowedAmounts = packages.map(p => Number(p.price));
+    const effectiveTz = userTz || "Asia/Jakarta";
     const todayDateStr = new Intl.DateTimeFormat("id-ID", {
-      timeZone: userTz || "Asia/Jakarta",
+      timeZone: effectiveTz,
       day: "numeric",
       month: "long",
       year: "numeric"
     }).format(new Date());
 
+    let pendingLabel = null;
+    try {
+      const pParsed = JSON.parse(pendingTrans.items_json || "{}");
+      pendingLabel = pParsed.package || pParsed.orderTitle || pParsed.appName || pParsed.description || null;
+    } catch {}
+
     const expectedOptions = {
-      expectedAmount: pendingTrans ? Number(pendingTrans.amount) : null,
-      packageLabel: pendingTrans?.items_json ? (JSON.parse(pendingTrans.items_json).package || null) : null,
+      expectedAmount: Number(pendingTrans.amount),
+      packageLabel: pendingLabel,
       allowedAmounts,
       todayDate: todayDateStr
     };
@@ -2276,7 +2630,8 @@ async function handleIncomingPaymentReceipt(env, chatId, userId, user, admin, me
         await sendText(env, chatId,
           "⚠️ *Gambar yang dikirim tidak terdeteksi sebagai bukti transfer pembayaran.*\n\n" +
           "Mohon kirimkan tangkapan layar (screenshot) struk bukti pembayaran DANA Anda yang jelas.\n" +
-          "Ketik /cancel jika ingin membatalkan."
+          "Ketik /cancel jika ingin membatalkan.",
+          { parse_mode: "Markdown" }
         );
         return true;
       }
@@ -2287,16 +2642,36 @@ async function handleIncomingPaymentReceipt(env, chatId, userId, user, admin, me
     await ensureReceiptVerificationsTable(env);
     await clearAllUserStates(env, userId);
 
-    // 1. Cek Anti-Fraud / Duplikasi Nomor Referensi
-    const cleanRef = (analysis.reference_id || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
-    if (!cleanRef || cleanRef.length < 6 || cleanRef === "UNKNOWN" || cleanRef.startsWith("REFUNKNOWN")) {
+    // 1. Cek Indikasi Manipulasi / Struk Palsu
+    if (analysis.suspected_fake === true) {
+      await broadcastToAdmins(env,
+        `🚨 *PERINGATAN ANTI-FRAUD (TELEGRAM): STRUK TERINDIKASI MANIPULASI!* ⚠️\n\n` +
+        `• *Pengirim:* *${user.first_name || "Pengguna"}* (\`${userId}\`)\n` +
+        `• *Invoice:* \`${pendingTrans.invoice_number}\`\n` +
+        `• *Alasan:* ${analysis.fake_reason || "Indikasi editan/manipulasi visual pada struk"}`,
+        { parse_mode: "Markdown" }
+      );
       await sendText(env, chatId,
-        "⚠️ *Nomor Referensi Transaksi Tidak Terbaca*\n\n" +
-        "AI tidak dapat mendeteksi nomor referensi atau ID transaksi yang jelas pada struk ini.\n\n" +
-        "Pastikan seluruh bagian struk terlihat jelas, tidak terpotong, dan tidak buram."
+        `⛔ *Bukti Pembayaran Ditolak Sistem Keamanan*\n\n` +
+        `Sistem mendeteksi kejanggalan pada gambar bukti transfer (${analysis.fake_reason || "gambar tidak asli / belum selesai"}).\n\n` +
+        `Mohon kirimkan tangkapan layar asli langsung dari aplikasi bank/DANA tanpa diedit.`,
+        { parse_mode: "Markdown" }
       );
       return true;
     }
+
+    // 2. Cek Anti-Fraud / Duplikasi Nomor Referensi
+    const refCheck = isValidReferenceIdStrict(analysis.reference_id);
+    if (!refCheck.ok) {
+      await sendText(env, chatId,
+        "⚠️ *Nomor Referensi Transaksi Tidak Terbaca*\n\n" +
+        "AI tidak dapat mendeteksi nomor referensi atau ID transaksi yang sah dan jelas pada struk ini.\n\n" +
+        "Pastikan seluruh bagian struk terlihat jelas, tidak terpotong, dan tidak buram.",
+        { parse_mode: "Markdown" }
+      );
+      return true;
+    }
+    const cleanRef = refCheck.cleanRef;
 
     const existingRef = await env.DB.prepare("SELECT * FROM receipt_verifications WHERE reference_id = ?").bind(cleanRef).first();
     if (existingRef) {
@@ -2305,117 +2680,90 @@ async function handleIncomingPaymentReceipt(env, chatId, userId, user, admin, me
         `• *No. Referensi:* \`${cleanRef}\`\n` +
         `• *Nominal:* *Rp ${Number(analysis.amount || 0).toLocaleString("id-ID")}*\n\n` +
         `Sistem mencatat bahwa bukti pembayaran ini sudah pernah diverifikasi sebelumnya pada sistem kami. Setiap struk pembayaran hanya dapat digunakan satu kali.\n\n` +
-        `Jika Anda merasa ini kekeliruan, silakan hubungi admin bot.`
+        `Jika Anda merasa ini kekeliruan, silakan hubungi admin bot.`,
+        { parse_mode: "Markdown" }
       );
       return true;
     }
 
-    // 2. Validasi Status Transaksi
-    const isStatusOk = analysis.status === "SUCCESS" || (analysis.is_valid && analysis.status !== "FAILED");
-    if (!isStatusOk) {
+    // 3. Validasi Status Transaksi (WAJIB SUCCESS)
+    if (analysis.status !== "SUCCESS") {
       const statusIndo = analysis.status === "PENDING" ? "Tertunda / Masih Diproses" : (analysis.status === "FAILED" ? "Gagal / Dibatalkan" : "Tidak Valid");
       await sendText(env, chatId,
         `⚠️ *Status Transaksi Belum Berhasil*\n\n` +
         `• *Status Terdeteksi:* *${statusIndo}*\n` +
-        `• *Keterangan:* ${analysis.rejection_reason || "Transaksi belum berstatus 'Berhasil' di aplikasi DANA."}\n\n` +
-        `Pastikan transaksi transfer Anda telah selesai dan berstatus *Berhasil* di aplikasi DANA sebelum mengirimkan bukti bayar.`
+        `• *Keterangan:* ${analysis.rejection_reason || "Transaksi belum berstatus 'Berhasil' di aplikasi DANA/bank."}\n\n` +
+        `Pastikan transaksi transfer Anda telah selesai dan berstatus *Berhasil* sebelum mengirimkan bukti bayar.`,
+        { parse_mode: "Markdown" }
       );
       return true;
     }
 
-    // 3. Validasi Tanggal Transaksi (Wajib Hari Ini)
-    if (analysis.is_date_today === false) {
+    // 4. Validasi Tanggal Transaksi (Wajib Hari Ini — Cek AI + Parser Deterministik)
+    const dateCheck = isReceiptDateTodayStrict(analysis.transaction_date, effectiveTz);
+    const isDateValid = dateCheck.parsed ? dateCheck.ok : (analysis.is_date_today === true && Boolean(analysis.transaction_date));
+    if (!isDateValid || analysis.is_date_today === false) {
       await sendText(env, chatId,
         `❌ *Bukti Transfer Sudah Kedaluwarsa*\n\n` +
-        `• *Tanggal di Struk:* ${analysis.transaction_date || "Bukan hari ini"}\n` +
+        `• *Tanggal di Struk:* ${analysis.transaction_date || "Tidak terbaca / bukan hari ini"}\n` +
         `• *Tanggal Hari Ini:* ${todayDateStr}\n\n` +
-        `Sistem hanya menerima bukti transfer yang dilakukan pada hari ini (${todayDateStr}). Transaksi dari hari kemarin atau waktu yang lalu tidak dapat digunakan.`
+        `Sistem hanya menerima bukti transfer yang dilakukan pada hari ini (${todayDateStr}). Transaksi dari hari kemarin atau waktu yang lalu tidak dapat digunakan.`,
+        { parse_mode: "Markdown" }
       );
       return true;
     }
 
-    // 4. Validasi Penerima (SANGAT KETAT)
-    const codeMatch = isDanaRecipientMatch(analysis.recipient_name, analysis.recipient_number, danaConfig.name, danaConfig.number, analysis.payment_method);
-    if (analysis.is_dana_destination === false || !analysis.recipient_match || !codeMatch) {
+    // 5. Validasi Penerima & Saluran DANA (SANGAT KETAT — Mendukung Pola Sensor Resmi Bank/DANA)
+    const recipientCheck = verifyDanaRecipientStrict(analysis, danaConfig);
+    if (!recipientCheck.ok) {
       await sendText(env, chatId,
         `❌ *Rekening Tujuan Tidak Sesuai*\n\n` +
         `• *Tujuan di Struk:* ${analysis.recipient_name || "-"} (${analysis.recipient_number || analysis.payment_method || "-"})\n` +
         `• *Rekening Resmi Bot:* Akun DANA *${danaConfig.name}* (\`${danaConfig.number}\`)\n\n` +
-        `Pembayaran harus ditujukan ke akun DANA resmi bot di atas (bukan transfer ke rekening bank biasa). Silakan periksa kembali transaksi Anda.`
+        `Pembayaran harus ditujukan ke akun DANA resmi bot di atas (bukan transfer ke rekening bank biasa atau e-wallet lain). Silakan periksa kembali transaksi Anda.`,
+        { parse_mode: "Markdown" }
       );
       return true;
     }
 
-    // 5. Validasi Nominal Transfer
-    const amountTransferred = Number(analysis.amount) || 0;
+    // 6. Validasi Nominal Transfer Ketat (Tanpa Toleransi Kurang Bayar)
+    const expectedAmt = Number(pendingTrans.amount || 0);
+    const amtCheck = matchReceiptAmountStrict(analysis, expectedAmt);
+    const amountTransferred = amtCheck.amount;
     if (amountTransferred < 1000) {
       await sendText(env, chatId,
         `⚠️ *Nominal Transfer Tidak Terbaca*\n\n` +
         `AI tidak dapat membaca jumlah nominal transfer pada gambar yang Anda kirimkan.\n` +
-        `Mohon kirimkan screenshot bukti transfer yang lebih jelas dan tidak terpotong.`
+        `Mohon kirimkan screenshot bukti transfer yang lebih jelas dan tidak terpotong.`,
+        { parse_mode: "Markdown" }
       );
       return true;
     }
 
-    // 6. Tentukan Paket Kuota & Fulfill Transaksi
-    let targetInvoice = null;
-    let quotaToAdd = 50;
-    let packageLabel = "50 Kuota Pesan AI";
-
-    if (pendingTrans) {
-      const expectedAmt = Number(pendingTrans.amount || 0);
-      if (Math.abs(amountTransferred - expectedAmt) > 500) {
-        let pendingPkgName = "Paket Kuota";
-        try {
-          const pObj = JSON.parse(pendingTrans.items_json);
-          if (pObj.package) pendingPkgName = pObj.package;
-        } catch {}
-        await sendText(env, chatId,
-          `❌ *Nominal Bukti Transfer Tidak Sesuai Tagihan*\n\n` +
-          `• *No. Invoice:* \`${pendingTrans.invoice_number}\`\n` +
-          `• *Paket Dipesan:* *${pendingPkgName}*\n` +
-          `• *Tagihan Invoice:* *Rp ${expectedAmt.toLocaleString("id-ID")}*\n` +
-          `• *Terdeteksi di Struk:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n\n` +
-          `Nominal yang Anda transfer berbeda dengan jumlah tagihan invoice di atas. Sistem menolak bukti transfer ini demi keamanan data transaksi.\n\n` +
-          `💡 Ketik /topup jika Anda ingin membuat pesanan paket baru yang sesuai.`
-        );
-        return true;
-      }
-      targetInvoice = pendingTrans.invoice_number;
-      try {
-        const itemObj = JSON.parse(pendingTrans.items_json);
-        quotaToAdd = Number(itemObj.quota || 0);
-        packageLabel = itemObj.package || `${quotaToAdd} Kuota Pesan AI`;
-      } catch {}
-    } else {
-      const matchedPkg = packages.find(p => Math.abs(Number(p.price) - amountTransferred) <= 100);
-      if (!matchedPkg) {
-        await sendText(env, chatId,
-          `❌ *Nominal Tidak Sesuai Pilihan Paket Resmi*\n\n` +
-          `• *Terdeteksi di Struk:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n\n` +
-          `Nominal transfer Anda tidak sesuai dengan paket resmi kuota AI Multimediatama:\n` +
-          packages.map(p => `• *${p.name}:* Rp ${Number(p.price).toLocaleString("id-ID")} (${p.quota} Kuota)`).join("\n") + `\n\n` +
-          `Silakan buat pesanan terlebih dahulu melalui menu /topup.`
-        );
-        return true;
-      }
-      targetInvoice = `INV-Q-${Date.now().toString().slice(-6)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
-      quotaToAdd = matchedPkg.quota;
-      packageLabel = `${matchedPkg.name} (${matchedPkg.quota} Pesan AI)`;
-
-      await env.DB.prepare(`
-        INSERT INTO transactions (id, invoice_number, user_id, platform, customer_name, customer_phone, amount, status, transaction_type, items_json)
-        VALUES (?, ?, ?, 'telegram', ?, ?, ?, 'PENDING', 'QUOTA', ?)
-      `).bind(
-        crypto.randomUUID(),
-        targetInvoice,
-        userId,
-        user.first_name || "Pengguna",
-        userId,
-        amountTransferred,
-        JSON.stringify({ package: packageLabel, amount: amountTransferred, quota: quotaToAdd, method: "DANA" })
-      ).run();
+    if (!amtCheck.ok) {
+      const pendingPkgName = pendingLabel || "Paket Kuota";
+      await sendText(env, chatId,
+        `❌ *Nominal Bukti Transfer Tidak Sesuai Tagihan*\n\n` +
+        `• *No. Invoice:* \`${pendingTrans.invoice_number}\`\n` +
+        `• *Pesanan:* *${pendingPkgName}*\n` +
+        `• *Tagihan Invoice:* *Rp ${expectedAmt.toLocaleString("id-ID")}*\n` +
+        `• *Terdeteksi di Struk:* *Rp ${amountTransferred.toLocaleString("id-ID")}*\n\n` +
+        `Nominal yang Anda transfer tidak sesuai dengan jumlah tagihan invoice di atas (tidak boleh kurang bayar). Sistem menolak bukti transfer ini demi keamanan data transaksi.\n\n` +
+        `💡 Ketik /topup jika Anda ingin membuat pesanan paket baru yang sesuai.`,
+        { parse_mode: "Markdown" }
+      );
+      return true;
     }
+
+    // 7. Tentukan Target Invoice & Fulfill Transaksi
+    const targetInvoice = pendingTrans.invoice_number;
+    let quotaToAdd = 50;
+    let packageLabel = pendingLabel || "50 Kuota Pesan AI";
+    try {
+      const itemObj = JSON.parse(pendingTrans.items_json || "{}");
+      if (itemObj.quota) quotaToAdd = Number(itemObj.quota);
+      if (itemObj.package) packageLabel = itemObj.package;
+    } catch {}
 
     // Fulfill transaksi (dengan skipNotification agar tidak ada balasan ganda)
     await fulfillTransaction(env, targetInvoice, `DANA Transfer AI (${cleanRef})`, { skipNotification: true });
@@ -3826,15 +4174,30 @@ async function handleWhatsAppMessage(env, payload, origin) {
           } else {
           await ensureReceiptVerificationsTable(env);
 
-          // 2. Validasi Nomor Referensi / ID Transaksi
-          const cleanRef = (analysis.reference_id || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
-          if (!cleanRef || cleanRef.length < 6 || cleanRef === "UNKNOWN" || cleanRef.startsWith("REFUNKNOWN")) {
+          // 1. Cek Indikasi Manipulasi / Struk Palsu
+          if (analysis.suspected_fake === true) {
+            await broadcastToAdmins(env,
+              `🚨 *PERINGATAN ANTI-FRAUD (WA): STRUK TERINDIKASI MANIPULASI!* ⚠️\n\n` +
+              `• *Pengirim:* *${pushName}* (\`+${fromPhone || effectivePhone}\`)\n` +
+              `• *Alasan:* ${analysis.fake_reason || "Indikasi editan/manipulasi visual pada struk"}`
+            );
+            return (
+              `⛔ *Bukti Pembayaran Ditolak Sistem Keamanan*\n\n` +
+              `Sistem mendeteksi kejanggalan pada gambar bukti transfer (${analysis.fake_reason || "gambar tidak asli / belum selesai"}).\n\n` +
+              `Mohon kirimkan tangkapan layar asli langsung dari aplikasi bank/DANA tanpa diedit.`
+            );
+          }
+
+          // 2. Validasi Nomor Referensi / ID Transaksi (Ketat)
+          const refCheck = isValidReferenceIdStrict(analysis.reference_id);
+          if (!refCheck.ok) {
             return (
               `⚠️ *Nomor Referensi Transaksi Tidak Terbaca*\n\n` +
-              `AI tidak dapat mendeteksi nomor referensi atau ID transaksi yang jelas pada struk ini.\n\n` +
+              `AI tidak dapat mendeteksi nomor referensi atau ID transaksi yang sah dan jelas pada struk ini.\n\n` +
               `Pastikan seluruh bagian struk (terutama No. Transaksi/Referensi) terlihat jelas, tidak terpotong, dan tidak buram.`
             );
           }
+          const cleanRef = refCheck.cleanRef;
 
           const existingRef = await env.DB.prepare("SELECT * FROM receipt_verifications WHERE reference_id = ?").bind(cleanRef).first();
           if (existingRef) {
@@ -3854,9 +4217,8 @@ async function handleWhatsAppMessage(env, payload, origin) {
             );
           }
 
-          // 3. Validasi Status Transaksi
-          const isStatusOk = analysis.status === "SUCCESS" || (analysis.is_valid && analysis.status !== "FAILED");
-          if (!isStatusOk) {
+          // 3. Validasi Status Transaksi (WAJIB SUCCESS)
+          if (analysis.status !== "SUCCESS") {
             const statusIndo = analysis.status === "PENDING" ? "Tertunda / Masih Diproses" : (analysis.status === "FAILED" ? "Gagal / Dibatalkan" : "Tidak Valid");
             return (
               `⚠️ *Status Transaksi Belum Berhasil*\n\n` +
@@ -3866,37 +4228,40 @@ async function handleWhatsAppMessage(env, payload, origin) {
             );
           }
 
-          // 4. Validasi Tanggal Transaksi (Wajib Hari Ini)
-          if (analysis.is_date_today === false) {
+          // 4. Validasi Tanggal Transaksi (Wajib Hari Ini — Cek AI + Parser Deterministik)
+          const dateCheck = isReceiptDateTodayStrict(analysis.transaction_date, "Asia/Jakarta");
+          const isDateValid = dateCheck.parsed ? dateCheck.ok : (analysis.is_date_today === true && Boolean(analysis.transaction_date));
+          if (!isDateValid || analysis.is_date_today === false) {
             return (
               `❌ *Bukti Transfer Sudah Kedaluwarsa*\n\n` +
-              `• *Tanggal di Struk:* ${analysis.transaction_date || "Bukan hari ini"}\n` +
+              `• *Tanggal di Struk:* ${analysis.transaction_date || "Tidak terbaca / bukan hari ini"}\n` +
               `• *Tanggal Hari Ini:* ${todayDateStr}\n\n` +
               `Sistem hanya menerima bukti transfer yang dilakukan pada hari ini (${todayDateStr}). Transaksi dari hari kemarin atau waktu yang lalu tidak dapat digunakan.`
             );
           }
 
-          // 5. Validasi Akun Penerima & Metode DANA (SANGAT KETAT)
-          const codeMatch = isDanaRecipientMatch(analysis.recipient_name, analysis.recipient_number, danaConfig.name, danaConfig.number, analysis.payment_method);
-          if (analysis.is_dana_destination === false || !analysis.recipient_match || !codeMatch) {
+          // 5. Validasi Akun Penerima & Saluran DANA (SANGAT KETAT — Mendukung Pola Sensor Resmi Bank/DANA)
+          const recipientCheck = verifyDanaRecipientStrict(analysis, danaConfig);
+          if (!recipientCheck.ok) {
             await broadcastToAdmins(env,
-              `❌ *PERINGATAN: BUKTI TRANSFER DITOLAK (REKENING BUKAN DANA)!* ⚠️\n\n` +
+              `❌ *PERINGATAN: BUKTI TRANSFER DITOLAK (REKENING TUJUAN TIDAK SESUAI)!* ⚠️\n\n` +
               `• *Pengirim:* *${pushName}* (\`+${fromPhone || effectivePhone}\`)\n` +
               `• *Tujuan di Struk:* ${analysis.recipient_name || "-"} (${analysis.recipient_number || analysis.payment_method || "-"})\n` +
               `• *Nominal:* *Rp ${Number(analysis.amount || 0).toLocaleString("id-ID")}*\n` +
-              `• *No. Referensi:* \`${cleanRef}\`\n\n` +
-              `Sistem otomatis menolak karena transfer bukan ke akun DANA resmi bot (${danaConfig.number}).`
+              `• *No. Referensi:* \`${cleanRef}\`\n` +
+              `• *Alasan Sistem:* \`${recipientCheck.reason}\`\n\n` +
+              `Sistem otomatis menolak karena tujuan tidak sesuai akun DANA resmi bot (${danaConfig.number}).`
             );
             return (
               `❌ *Rekening Tujuan Tidak Sesuai*\n\n` +
               `• *Tujuan di Struk:* ${analysis.recipient_name || "-"} (${analysis.recipient_number || analysis.payment_method || "-"})\n` +
               `• *Rekening Resmi Bot:* Akun DANA *${danaConfig.name}* (\`${danaConfig.number}\`)\n\n` +
-              `Pembayaran harus ditujukan ke akun DANA resmi bot di atas (bukan transfer ke rekening bank biasa). Silakan periksa kembali transaksi Anda.`
+              `Pembayaran harus ditujukan ke akun DANA resmi bot di atas (bukan transfer ke rekening bank biasa atau e-wallet lain). Silakan periksa kembali transaksi Anda.`
             );
           }
 
-          // 6. Validasi Nominal & Kesesuaian Tagihan Invoice
-          const amountTransferred = Number(analysis.amount) || 0;
+          // 6. Validasi Nominal & Kesesuaian Tagihan Invoice (Ketat — Tanpa Toleransi Kurang Bayar)
+          let amountTransferred = Math.round(Number(analysis.amount) || 0);
           if (amountTransferred < 1000) {
             return (
               `⚠️ *Nominal Transfer Tidak Terbaca*\n\n` +
@@ -3907,8 +4272,15 @@ async function handleWhatsAppMessage(env, payload, origin) {
 
           let pendingTrans = null;
           if (pendingList.length > 0) {
-            // Cek apakah ada invoice pending yang nominalnya cocok (toleransi Rp 500)
-            pendingTrans = pendingList.find(t => Math.abs(Number(t.amount) - amountTransferred) <= 500);
+            // Cocokkan persis dengan tagihan pending aktif (tanpa kurang bayar; handle biaya admin bank terpisah)
+            for (const candTrans of pendingList) {
+              const mAmt = matchReceiptAmountStrict(analysis, candTrans.amount);
+              if (mAmt.ok) {
+                pendingTrans = candTrans;
+                amountTransferred = mAmt.amount;
+                break;
+              }
+            }
             if (!pendingTrans) {
               const refPending = pendingList[0];
               const expectedAmt = Number(refPending.amount || 0);
