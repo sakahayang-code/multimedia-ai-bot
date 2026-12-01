@@ -741,31 +741,50 @@ class WhatsAppSession {
           }
 
           // Mode Pantau Pasif (AI Radar) untuk Grup WhatsApp (@g.us) & Saluran (@newsletter):
-          // HANYA membaca & meneruskan ke Worker untuk disaring AI -> Telegram Admin, TIDAK PERNAH membalas di grup/saluran!
+          // HANYA membaca pesan real-time baru & meneruskan secara non-blocking ke Worker -> Telegram Admin.
+          // TIDAK PERNAH membalas di grup/saluran dan TIDAK PERNAH memblokir pesan chat pribadi!
           if (jid.endsWith("@g.us") || jid.endsWith("@newsletter")) {
             if (!m.message) continue;
+            // Lewati history lama (append / pesan lebih dari 5 menit lalu) agar reconnect tidak banjir notifikasi lama
+            const msgTsSec = Number(m.messageTimestamp?.low ?? m.messageTimestamp ?? 0);
+            const nowSec = Math.floor(Date.now() / 1000);
+            if (evType === "append" && msgTsSec > 0 && (nowSec - msgTsSec) > 300) {
+              continue;
+            }
+            if (msgTsSec > 0 && (nowSec - msgTsSec) > 600) {
+              continue;
+            }
+
             let gRaw = m.message;
             while (
               gRaw?.ephemeralMessage?.message ||
               gRaw?.viewOnceMessage?.message ||
               gRaw?.viewOnceMessageV2?.message ||
               gRaw?.viewOnceMessageV2Extension?.message ||
-              gRaw?.documentWithCaptionMessage?.message
+              gRaw?.documentWithCaptionMessage?.message ||
+              gRaw?.editedMessage?.message?.protocolMessage?.editedMessage
             ) {
               gRaw =
                 gRaw.ephemeralMessage?.message ||
                 gRaw.viewOnceMessage?.message ||
                 gRaw.viewOnceMessageV2?.message ||
                 gRaw.viewOnceMessageV2Extension?.message ||
-                gRaw.documentWithCaptionMessage?.message;
+                gRaw.documentWithCaptionMessage?.message ||
+                gRaw.editedMessage?.message?.protocolMessage?.editedMessage;
             }
             const gDocName = gRaw?.documentMessage?.fileName || "";
+            const gPollName = gRaw?.pollCreationMessage?.name || gRaw?.pollCreationMessageV3?.name || "";
             const gText =
               gRaw?.conversation ||
               gRaw?.extendedTextMessage?.text ||
               gRaw?.imageMessage?.caption ||
               gRaw?.videoMessage?.caption ||
               gRaw?.documentMessage?.caption ||
+              gRaw?.buttonsMessage?.contentText ||
+              gRaw?.templateMessage?.hydratedTemplate?.hydratedContentText ||
+              gRaw?.interactiveMessage?.body?.text ||
+              gRaw?.listMessage?.description ||
+              (gPollName ? `[Polling: ${gPollName}]` : "") ||
               (gDocName ? `[Dokumen: ${gDocName}]` : "") ||
               "";
             const gIsImage = Boolean(gRaw?.imageMessage);
@@ -784,55 +803,66 @@ class WhatsAppSession {
             else if (participantJid) senderPhone = participantJid.split("@")[0].split(":")[0];
 
             const senderName = m.pushName || senderPhone || (sourceType === "channel" ? "Admin Saluran" : "Anggota Grup");
-            const chatName = sourceType === "group"
-              ? await resolveGroupName(this.sock, jid)
-              : (m.pushName || jid.split("@")[0] || "Saluran WhatsApp");
+            const sockRef = this.sock;
+            const sessId = this.id;
+            const sessName = this.name;
+            const msgKey = m.key;
+            const msgTs = m.messageTimestamp;
 
-            let radarImage = null;
-            if (gIsImage && typeof downloadMediaMessage === "function") {
-              const fileLen = Number(gRaw.imageMessage?.fileLength || 0);
-              if (!fileLen || fileLen <= 2.5 * 1024 * 1024) {
-                try {
-                  const buf = await withTimeout(
-                    downloadMediaMessage(
-                      { key: m.key, message: gRaw },
-                      "buffer",
-                      {},
-                      {
-                        logger,
-                        reuploadRequest: this.sock?.updateMediaMessage ? this.sock.updateMediaMessage.bind(this.sock) : undefined
-                      }
-                    ),
-                    10000,
-                    "RadarImageDownload"
-                  );
-                  if (buf && buf.length > 0 && buf.length <= 2.5 * 1024 * 1024) {
-                    radarImage = {
-                      base64: buf.toString("base64"),
-                      mimeType: gRaw.imageMessage?.mimetype || "image/jpeg"
-                    };
-                  }
-                } catch {}
+            // Jalankan non-blocking agar tidak pernah memperlambat balasan chat pribadi
+            (async () => {
+              const chatName = sourceType === "group"
+                ? await resolveGroupName(sockRef, jid)
+                : (m.pushName || jid.split("@")[0] || "Saluran WhatsApp");
+
+              let radarImage = null;
+              if (gIsImage && typeof downloadMediaMessage === "function") {
+                const fileLen = Number(gRaw.imageMessage?.fileLength || 0);
+                if (!fileLen || fileLen <= 2.5 * 1024 * 1024) {
+                  try {
+                    const buf = await withTimeout(
+                      downloadMediaMessage(
+                        { key: msgKey, message: gRaw },
+                        "buffer",
+                        {},
+                        {
+                          logger,
+                          reuploadRequest: sockRef?.updateMediaMessage ? sockRef.updateMediaMessage.bind(sockRef) : undefined
+                        }
+                      ),
+                      10000,
+                      "RadarImageDownload"
+                    );
+                    if (buf && buf.length > 0 && buf.length <= 2.5 * 1024 * 1024) {
+                      radarImage = {
+                        base64: buf.toString("base64"),
+                        mimeType: gRaw.imageMessage?.mimetype || "image/jpeg"
+                      };
+                    }
+                  } catch {}
+                }
               }
-            }
 
-            recordUpsert({ session: this.id, step: "radar_forwarded", sourceType, jid, chatName, sender: senderName });
-            notifyWorker({
-              event: "radar_message",
-              session: this.id,
-              sessionName: this.name,
-              sourceType,
-              jid,
-              chatName,
-              senderJid: participantJid || undefined,
-              senderPhone: senderPhone || undefined,
-              senderName,
-              text: gText,
-              mediaType: gMediaType,
-              docName: gDocName || undefined,
-              image: radarImage || undefined,
-              timestamp: m.messageTimestamp
-            }).catch(() => {});
+              recordUpsert({ session: sessId, step: "radar_forwarded", sourceType, jid, chatName, sender: senderName, txt: gText.slice(0, 60) });
+              await notifyWorker({
+                event: "radar_message",
+                session: sessId,
+                sessionName: sessName,
+                sourceType,
+                jid,
+                chatName,
+                senderJid: participantJid || undefined,
+                senderPhone: senderPhone || undefined,
+                senderName,
+                text: gText,
+                mediaType: gMediaType,
+                docName: gDocName || undefined,
+                image: radarImage || undefined,
+                timestamp: msgTs
+              });
+            })().catch((rErr) => {
+              logger.debug({ session: sessId, err: rErr?.message }, "Radar async forward warning");
+            });
             continue;
           }
 

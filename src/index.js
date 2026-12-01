@@ -1389,15 +1389,17 @@ async function broadcastToAdmins(env, text, extra = {}) {
   }
 
   const deliveredMessages = [];
+  const errors = [];
   for (const aId of adminIds) {
     try {
       const res = await sendText(env, aId, text, sendExtra);
       deliveredMessages.push({ chatId: aId, messageId: res?.message_id || null });
     } catch (e) {
+      errors.push(`${aId}: ${e?.message || "send failed"}`);
       console.error(`Failed to broadcast to admin ${aId}:`, e);
     }
   }
-  return { sentCount: deliveredMessages.length, targets: adminIds, deliveredMessages };
+  return { sentCount: deliveredMessages.length, targets: adminIds, deliveredMessages, errors };
 }
 
 // Helper pengiriman pesan proaktif ke WhatsApp
@@ -5190,24 +5192,84 @@ async function analyzeWaMessageForRadar(env, meta, cfg) {
     }
   } catch (err) {
     console.error("analyzeWaMessageForRadar error:", err);
+    meta._aiError = err?.message || "Gemini error";
   }
 
+  // Fallback cerdas jika Gemini 429/timeout/error agar pesan penting TIDAK PERNAH terbuang diam-diam
+  const txt = String(meta.text || "").trim();
   if (meta.isVip || (meta.matchedKeywords && meta.matchedKeywords.length > 0) || meta.order) {
     return {
       is_important: true,
       urgency: "important",
       category: meta.order ? "Pesanan/Pelanggan" : "Prioritas",
-      summary: (meta.text || meta.order?.orderTitle || "Pesan baru dengan lampiran").slice(0, 220),
-      reason: meta.isVip ? "Pengirim/Grup VIP" : (meta.order ? "Pesanan katalog masuk" : `Cocok kata kunci: ${meta.matchedKeywords.join(", ")}`),
-      suggested_reply: ""
+      summary: (txt || meta.order?.orderTitle || "Pesan baru dengan lampiran").slice(0, 220),
+      reason: meta.isVip ? "Pengirim/Grup VIP (Fallback)" : (meta.order ? "Pesanan katalog masuk" : `Cocok kata kunci: ${meta.matchedKeywords.join(", ")}`),
+      suggested_reply: "",
+      _fallback: true
+    };
+  }
+  if (/\b(urgent|mendesak|darurat|kecelakaan|rumah sakit|otp|server down|error 500|komplain|batal)\b/i.test(txt)) {
+    return {
+      is_important: true,
+      urgency: "critical",
+      category: "Mendesak/Fallback",
+      summary: txt.slice(0, 240),
+      reason: `Terdeteksi kata sinyal mendesak (AI fallback: ${meta._aiError || "non-JSON"})`,
+      suggested_reply: "",
+      _fallback: true
+    };
+  }
+  if (/\b(transfer|bayar|tagihan|invoice|lunas|struk|order|pesan|beli|bkn|cpns|pppk|pengumuman|resmi|edaran|rapat|meeting|deadline|jadwal|ujian)\b/i.test(txt) || meta.docName) {
+    return {
+      is_important: true,
+      urgency: "important",
+      category: "Penting/Fallback",
+      summary: (txt || `[Dokumen: ${meta.docName}]`).slice(0, 240),
+      reason: `Terdeteksi topik penting (AI fallback: ${meta._aiError || "non-JSON"})`,
+      suggested_reply: "",
+      _fallback: true
     };
   }
   return null;
 }
 
+async function recordWaRadarDiag(env, entry) {
+  try {
+    if (!env.DB) return;
+    let list = [];
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='wa_radar_diag_trace'").first();
+    if (row?.value) {
+      try { list = JSON.parse(row.value); } catch {}
+    }
+    if (!Array.isArray(list)) list = [];
+    list.push({ at: new Date().toISOString(), ...entry });
+    if (list.length > 20) list = list.slice(-20);
+    await env.DB.prepare(`
+      INSERT INTO settings(key, value) VALUES('wa_radar_diag_trace', ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    `).bind(JSON.stringify(list)).run();
+  } catch {}
+}
+
+async function getWaRadarDiag(env) {
+  try {
+    if (!env.DB) return [];
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='wa_radar_diag_trace'").first();
+    if (!row?.value) return [];
+    const parsed = JSON.parse(row.value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 async function processWaRadarMessage(env, payload) {
   try {
-    if (!payload || payload.fromMe) return null;
+    if (!payload) return null;
+    const textRaw = String(payload.text || "").trim();
+    // Abaikan pesan dari diri sendiri kecuali diberi tag uji #radar
+    if (payload.fromMe && !/^#radar\b/i.test(textRaw)) return null;
+
     const cfg = await getWaRadarConfig(env);
     if (!cfg.enabled) return null;
 
@@ -5220,10 +5282,12 @@ async function processWaRadarMessage(env, payload) {
     const senderPhone = String(payload.senderPhone || payload.realPhone || payload.from || "").replace(/\D/g, "");
     const senderName = String(payload.senderName || payload.name || senderPhone || "Pengguna WA").trim();
     const chatName = String(payload.chatName || (sourceType === "private" ? senderName : chatJid.split("@")[0])).trim();
-    const text = String(payload.text || "").trim();
+    const text = textRaw.replace(/^#radar\s*/i, "").trim();
     const hasImage = Boolean(payload.image?.base64 && !payload.image?.failed);
+    const snippet = (text || (hasImage ? "[Gambar]" : (payload.docName || ""))).slice(0, 65);
 
     if (matchesRadarChatEntry(cfg.mutedChats, chatJid, senderPhone, chatName, senderName)) {
+      await recordWaRadarDiag(env, { src: sourceType, chat: chatName.slice(0, 30), txt: snippet, step: "muted" });
       return null;
     }
 
@@ -5233,6 +5297,7 @@ async function processWaRadarMessage(env, payload) {
 
     if (!isVip && matchedKeywords.length === 0 && !payload.order && !(hasImage && cfg.analyzeImages) && !payload.docName) {
       if (isTrivialWaNoise(text)) {
+        await recordWaRadarDiag(env, { src: sourceType, chat: chatName.slice(0, 30), txt: snippet, step: "filtered_noise" });
         return null;
       }
     }
@@ -5250,7 +5315,7 @@ async function processWaRadarMessage(env, payload) {
       } catch {}
     }
 
-    const verdict = await analyzeWaMessageForRadar(env, {
+    const meta = {
       sourceType,
       chatJid,
       chatName,
@@ -5263,9 +5328,17 @@ async function processWaRadarMessage(env, payload) {
       image: payload.image || null,
       isVip,
       matchedKeywords
-    }, cfg);
+    };
+    const verdict = await analyzeWaMessageForRadar(env, meta, cfg);
 
     if (!verdict || !verdict.is_important || verdict.urgency === "ignore") {
+      await recordWaRadarDiag(env, {
+        src: sourceType,
+        chat: chatName.slice(0, 30),
+        txt: snippet,
+        step: meta._aiError ? "ai_error" : "ai_ignored",
+        detail: meta._aiError || verdict?.reason || "dinilai tidak penting"
+      });
       return null;
     }
 
@@ -5273,7 +5346,16 @@ async function processWaRadarMessage(env, payload) {
     const msgRank = rankMap[verdict.urgency] || 0;
     let minRank = rankMap[cfg.minUrgency] || 2;
     if (isVip || matchedKeywords.length > 0) minRank = Math.min(minRank, 1);
-    if (msgRank < minRank) return null;
+    if (msgRank < minRank) {
+      await recordWaRadarDiag(env, {
+        src: sourceType,
+        chat: chatName.slice(0, 30),
+        txt: snippet,
+        step: "below_threshold",
+        detail: `urg=${verdict.urgency} < min=${cfg.minUrgency}`
+      });
+      return null;
+    }
 
     const sessionId = payload.session || "default";
     const storedOriginal = (text || (hasImage ? "[Gambar/Poster]" : (payload.docName ? `[Dokumen: ${payload.docName}]` : "-"))).slice(0, 1000);
@@ -5350,6 +5432,14 @@ async function processWaRadarMessage(env, payload) {
       reply_markup: { inline_keyboard: keyboard }
     });
 
+    await recordWaRadarDiag(env, {
+      src: sourceType,
+      chat: chatName.slice(0, 30),
+      txt: snippet,
+      step: delivery?.sentCount > 0 ? "alert_sent" : "notify_failed",
+      detail: `urg=${verdict.urgency} sent=${delivery?.sentCount || 0}/${delivery?.targets?.length || 0}${delivery?.errors?.length ? ` err=${delivery.errors[0]}` : ""}`
+    });
+
     // Untuk pesan MENDESAK (critical) pada mode "loud" / "alarm": Pin otomatis agar tidak terlewat
     if (verdict.urgency === "critical" && (cfg.notifyMode === "loud" || cfg.notifyMode === "alarm") && delivery?.deliveredMessages?.length) {
       for (const dm of delivery.deliveredMessages) {
@@ -5379,6 +5469,7 @@ async function processWaRadarMessage(env, payload) {
     return { ok: true, alertId, urgency: verdict.urgency, notifiedCount: delivery?.sentCount || 0 };
   } catch (err) {
     console.error("processWaRadarMessage error:", err);
+    await recordWaRadarDiag(env, { src: payload?.sourceType || "?", chat: String(payload?.chatName || "?").slice(0, 25), step: "error", detail: err?.message || "unknown" });
     return null;
   }
 }
@@ -5632,8 +5723,10 @@ async function handleWhatsAppWebhook(env, payload, origin, ctx = null) {
   }
 
   if (payload.event === "message") {
-    // Jalankan AI Radar secara paralel & non-blocking untuk chat pribadi (kecuali self-chat fromMe)
-    if (!payload.fromMe) {
+    const res = await handleWhatsAppMessage(env, payload, origin);
+    // Jalankan AI Radar SETELAH balasan WA selesai (via ctx.waitUntil) agar tidak bentrok rate-limit Gemini!
+    const textRaw = String(payload.text || "").trim();
+    if (!payload.fromMe || /^#radar\b/i.test(textRaw)) {
       const radarPayload = {
         ...payload,
         sourceType: "private",
@@ -5648,7 +5741,6 @@ async function handleWhatsAppWebhook(env, payload, origin, ctx = null) {
         radarTask.catch(() => {});
       }
     }
-    const res = await handleWhatsAppMessage(env, payload, origin);
     if (!res) return json({ ok: true, reply: null });
     if (typeof res === "object" && res.file) {
       return json({ ok: true, reply: res.reply, file: res.file });
@@ -7382,7 +7474,8 @@ async function sendAdminWaRadarMenu(env, chatId) {
           { text: "🧠 Ringkasan AI 24 Jam", callback_data: "radar_digest" }
         ],
         [
-          { text: "⚙️ Pengaturan Kriteria / VIP / Bisu", callback_data: "radar_settings_menu" }
+          { text: "⚙️ Pengaturan Kriteria / VIP", callback_data: "radar_settings_menu" },
+          { text: "🩺 Diagnostik AI Radar", callback_data: "radar_diag_check" }
         ],
         [
           { text: "🖥️ Buka AI Radar di Web Dashboard", url: `${urls.baseUrl}#radarPanel` }
@@ -10212,6 +10305,47 @@ async function handleCallbackQuery(env, query) {
     }
     await answerCallback(env, query.id, "Mengirim tes notifikasi bunyi...");
     await sendRadarTestNotification(env, chatId);
+    return;
+  }
+
+  if (data === "radar_diag_check") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await answerCallback(env, query.id, "Memuat diagnostik AI Radar...");
+    const cfg = await getWaRadarConfig(env);
+    const traces = await getWaRadarDiag(env);
+    const gw = await getWaGatewayStatus(env);
+    const adminEnv = (env.ADMIN_TELEGRAM_IDS || "").split(",").map(s => s.trim()).filter(Boolean);
+    const lastAdminRow = await env.DB.prepare("SELECT value FROM settings WHERE key='last_admin_chat_id'").first().catch(() => null);
+    const targets = [...new Set([...adminEnv, ...(lastAdminRow?.value ? [String(lastAdminRow.value).trim()] : []), ...(cfg.notifyChatIds || [])])];
+
+    const traceLines = traces.length > 0
+      ? traces.slice(-10).reverse().map((t) => {
+          const hhmm = t.at ? new Date(t.at).toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "-";
+          return `• \`${hhmm}\` [${t.src || "?"}] *${escapeRadarMd(t.chat || "-")}*: \`${t.step}\`${t.detail ? ` (${escapeRadarMd(t.detail).slice(0, 70)})` : ""}${t.txt ? `\n  _${escapeRadarMd(t.txt)}_` : ""}`;
+        }).join("\n")
+      : "_Belum ada pesan WhatsApp yang masuk ke AI Radar sejak update terakhir._";
+
+    const report =
+      `🩺 *DIAGNOSTIK AI RADAR WHATSAPP*\n\n` +
+      `• Radar: ${cfg.enabled ? "🟢 AKTIF" : "🔴 NONAKTIF"} | Mode: \`${cfg.notifyMode}\` | Min: \`${cfg.minUrgency}\`\n` +
+      `• Sumber: Pribadi ${cfg.sources.private ? "✅" : "❌"} | Grup ${cfg.sources.group ? "✅" : "❌"} | Saluran ${cfg.sources.channel ? "✅" : "❌"}\n` +
+      `• Gateway WA: ${gw?.ok ? (gw.connected ? "🟢 TERHUBUNG" : `🟡 ${gw.status || "belum terhubung"}`) : `🔴 ${escapeRadarMd(gw?.error || "offline")}`}\n` +
+      `• Target Notifikasi Telegram: \`${targets.join(", ") || "kosong"}\`\n\n` +
+      `📋 *10 Jejak Evaluasi Pesan Terakhir:*\n${traceLines}\n\n` +
+      `💡 *Cara Uji Cepat End-to-End:*\nKirim pesan ke nomor WA Anda sendiri dengan awalan \`#radar\`, contoh:\n\`#radar Tolong cek transfer masuk Rp 500.000 sekarang\``;
+
+    await sendText(env, chatId, report, {
+      parse_mode: "Markdown",
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "🔄 Refresh Diagnostik", callback_data: "radar_diag_check" }, { text: "🔔 Tes Notifikasi Bunyi", callback_data: "radar_test_notify" }],
+          [{ text: "🩺 Diagnostik Gateway WA", callback_data: "wa_diag_check" }, { text: "🔙 Menu Radar WA", callback_data: "menu_wa_radar" }]
+        ]
+      }
+    });
     return;
   }
 
