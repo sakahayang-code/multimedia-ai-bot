@@ -25,6 +25,7 @@ import {
   getActiveGeminiKey,
   hasCustomGeminiKey,
   validateGeminiKey,
+  diagnoseGeminiModels,
   maskKey,
   ROLE_CONFIG
 } from "./lib/gemini.js";
@@ -5791,6 +5792,60 @@ async function handleWhatsAppWebhook(env, payload, origin, ctx = null) {
         mutedUntil: cfg.mutedUntil || 0,
         cameras: cfg.cameras || []
       }
+    });
+  }
+
+  // Diagnostik kesehatan menyeluruh (Worker D1 + Gemini Models + Live Termux Gateway) tanpa membocorkan rahasia/token
+  if (payload.event === "system_health_diag") {
+    const waConfig = await getWaGatewayConfig(env);
+    const replyMode = await getWaReplyMode(env);
+    const keywords = await getWaKeywords(env);
+    const connectedPhone = await getWaConnectedPhone(env, "default");
+    const waMsgTrace = await getWaMsgTrace(env);
+    const gwInfo = {
+      configured: Boolean(waConfig?.url),
+      host: waConfig?.url ? (() => { try { return new URL(waConfig.url).host; } catch { return "invalid"; } })() : null,
+      reachable: false,
+      httpStatus: null,
+      diag: null,
+      recentLogs: [],
+      error: null
+    };
+    if (waConfig?.url) {
+      const base = waConfig.url.replace(/\/+$/, "");
+      const headers = { "x-gateway-secret": waConfig.secret || "multimedia-wa-secret-2026" };
+      try {
+        const [dRes, lRes] = await Promise.all([
+          fetch(`${base}/diag`, { headers, signal: AbortSignal.timeout(8000) }),
+          fetch(`${base}/logs?lines=30`, { headers, signal: AbortSignal.timeout(8000) }).catch(() => null)
+        ]);
+        gwInfo.httpStatus = dRes.status;
+        if (dRes.ok) {
+          gwInfo.reachable = true;
+          gwInfo.diag = await dRes.json().catch(() => null);
+        } else {
+          gwInfo.error = `HTTP ${dRes.status}`;
+        }
+        if (lRes && lRes.ok) {
+          const txt = await lRes.text().catch(() => "");
+          gwInfo.recentLogs = txt.trim().split("\n").filter(Boolean).slice(-25);
+        }
+      } catch (gwErr) {
+        gwInfo.error = gwErr?.message || "Gateway unreachable";
+      }
+    }
+    const gemini = payload.checkGemini === false ? null : await diagnoseGeminiModels(env);
+    return json({
+      ok: true,
+      at: new Date().toISOString(),
+      wa: {
+        replyMode,
+        keywordCount: keywords.length,
+        connectedPhone: connectedPhone || null,
+        trace: waMsgTrace
+      },
+      gateway: gwInfo,
+      gemini
     });
   }
 
