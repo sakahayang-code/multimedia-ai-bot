@@ -40,9 +40,38 @@ function isTemporaryError(error) {
   );
 }
 
+/**
+ * Tentukan durasi cooldown model berdasarkan jenis error:
+ * - 404 / model tidak ada / limit: 0 (tidak tersedia di Free Tier): 6 jam
+ * - 429 kuota HARIAN habis (per day / free_tier_requests / retry in Xh): 30 menit s/d 4 jam (dilewati cepat!)
+ * - 429 per menit / 503 / 504 sementara: 3 menit
+ */
+function classifyErrorCooldownMs(error) {
+  const st = Number(error?.status || 0);
+  const msg = String(error?.message || "");
+  if (st === 404 || /not found|not supported for generateContent/i.test(msg)) {
+    return 6 * 60 * 60 * 1000;
+  }
+  if (st === 429 || /quota|rate.?limit|resource_exhausted/i.test(msg)) {
+    if (/limit:\s*0\b/i.test(msg)) {
+      return 6 * 60 * 60 * 1000;
+    }
+    if (/per day|free_tier_requests|daily/i.test(msg) || /retry in \d+h/i.test(msg)) {
+      const hm = msg.match(/retry in (\d+)h/i);
+      const parsedMs = hm ? Number(hm[1]) * 60 * 60 * 1000 : 2 * 60 * 60 * 1000;
+      return Math.max(30 * 60 * 1000, Math.min(4 * 60 * 60 * 1000, parsedMs));
+    }
+    return 3 * 60 * 1000;
+  }
+  if (st === 500 || st === 502 || st === 503 || st === 504 || st === 524 || isTemporaryError(error)) {
+    return 3 * 60 * 1000;
+  }
+  return 0;
+}
+
 // Cache ringan di memori Worker (per isolate) agar model yang terbukti sehat diprioritaskan
 // dan model live dari Google API ditemukan otomatis jika model statis berubah/deprecated.
-let cachedWorkingModel = { name: "", verifiedAt: 0 };
+let cachedWorkingModel = { name: "", keyTag: "", verifiedAt: 0 };
 let cachedDiscoveredModels = { models: [], fetchedAt: 0 };
 const WORKING_MODEL_TTL_MS = 15 * 60 * 1000;
 const DISCOVERED_MODELS_TTL_MS = 60 * 60 * 1000;
@@ -74,21 +103,24 @@ async function discoverGeminiModels(apiKey) {
       const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
       if (!methods.includes("generateContent")) continue;
       const name = String(m.name || "").replace(/^models\//, "").trim();
-      if (!name || !name.startsWith("gemini-")) continue;
-      if (/(embedding|imagen|veo|tts|audio|live|robotics|computer-use|aqa|bison|gecko|learnlm|image-generation|gemini-2\.0)/i.test(name)) {
+      if (!name || (!name.startsWith("gemini-") && !name.startsWith("gemma-"))) continue;
+      if (/(embedding|imagen|veo|tts|audio|live|robotics|computer-use|aqa|bison|gecko|learnlm|image-generation|gemini-2\.0|gemma-2|gemma-3n|gemma-3-1b|gemma-3-4b|nano)/i.test(name)) {
         continue;
       }
 
       let score = 0;
       if (name.includes("hydrogen")) score += 75;
-      else if (name.includes("flash-lite")) score += 45;
+      else if (name.includes("flash-lite")) score += 52;
       else if (name.includes("flash")) score += 55;
-      else if (/(carbon|argon|neon)/i.test(name)) score += 15;
-      else if (name.includes("pro")) score += 20;
+      else if (name.startsWith("gemma-4")) score += 46;
+      else if (name.startsWith("gemma-3-27b")) score += 40;
+      else if (name.startsWith("gemma-3")) score += 30;
+      else if (/(carbon|argon|neon)/i.test(name)) score += 10;
+      else if (name.includes("pro")) score += 15;
 
-      const verMatch = name.match(/gemini-(\d+)(?:\.(\d+))?/i);
+      const verMatch = name.match(/(?:gemini|gemma)-(\d+)(?:\.(\d+))?/i);
       if (verMatch) {
-        score += Number(verMatch[1]) * 10 + Number(verMatch[2] || 0);
+        score += Number(verMatch[1]) * 8 + Number(verMatch[2] || 0);
       }
       if (/(preview|exp|experimental|001|002)/i.test(name)) score -= 8;
       if (name.endsWith("-latest")) score += 5;
@@ -97,7 +129,7 @@ async function discoverGeminiModels(apiKey) {
     }
 
     scored.sort((a, b) => b.score - a.score);
-    const topModels = scored.slice(0, 5).map(item => item.name);
+    const topModels = scored.slice(0, 12).map(item => item.name);
     if (topModels.length > 0) {
       cachedDiscoveredModels = { models: topModels, fetchedAt: Date.now() };
     }
@@ -222,21 +254,99 @@ export function maskKey(key) {
   return trimmed.slice(0, 6) + "..." + trimmed.slice(-4);
 }
 
+function keyFingerprint(apiKey) {
+  const s = String(apiKey || "").trim();
+  if (!s) return "none";
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36).slice(0, 6);
+}
+
+function splitKeyList(raw) {
+  return String(raw || "")
+    .split(/[\s,;]+/)
+    .map(k => k.trim())
+    .filter(k => k.length >= 15);
+}
+
 export async function getActiveGeminiKey(env) {
   if (env.IS_CHILD_BOT && env.GEMINI_API_KEY) {
-    return env.GEMINI_API_KEY.trim();
+    return splitKeyList(env.GEMINI_API_KEY)[0] || env.GEMINI_API_KEY.trim();
   }
   try {
     if (env.DB) {
       const row = await env.DB.prepare("SELECT value FROM settings WHERE key='gemini_api_key'").first();
       if (row?.value && row.value.trim().length > 0) {
-        return row.value.trim();
+        return splitKeyList(row.value)[0] || row.value.trim();
       }
     }
   } catch (e) {
     console.error("Gagal membaca gemini_api_key dari settings:", e);
   }
-  return env.GEMINI_API_KEY || "";
+  return splitKeyList(env.GEMINI_API_KEY)[0] || String(env.GEMINI_API_KEY || "").trim();
+}
+
+export async function getBackupGeminiKeys(env) {
+  if (env.IS_CHILD_BOT || !env.DB) return [];
+  try {
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='gemini_backup_keys'").first();
+    if (!row?.value) return [];
+    const parsed = JSON.parse(row.value);
+    if (!Array.isArray(parsed)) return [];
+    return [...new Set(parsed.map(k => String(k || "").trim()).filter(k => k.length >= 15))];
+  } catch {
+    return [];
+  }
+}
+
+export async function addBackupGeminiKey(env, newKey) {
+  const clean = String(newKey || "").trim();
+  if (clean.length < 15) return { ok: false, error: "Format API Key terlalu pendek." };
+  const existing = await getBackupGeminiKeys(env);
+  if (!existing.includes(clean)) {
+    existing.push(clean);
+  }
+  await env.DB.prepare(`
+    INSERT INTO settings(key, value) VALUES('gemini_backup_keys', ?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+  `).bind(JSON.stringify(existing.slice(0, 10))).run();
+  await env.DB.prepare("DELETE FROM settings WHERE key='gemini_model_health'").run().catch(() => {});
+  return { ok: true, count: Math.min(existing.length, 10) };
+}
+
+export async function clearBackupGeminiKeys(env) {
+  if (!env.DB) return;
+  await env.DB.prepare("DELETE FROM settings WHERE key='gemini_backup_keys'").run().catch(() => {});
+  await env.DB.prepare("DELETE FROM settings WHERE key='gemini_model_health'").run().catch(() => {});
+}
+
+export async function getGeminiKeyPool(env, explicitKey = null) {
+  const keys = [];
+  const pushKeys = (raw) => {
+    for (const k of splitKeyList(raw)) {
+      if (!keys.includes(k)) keys.push(k);
+    }
+  };
+  if (explicitKey) pushKeys(explicitKey);
+  if (env.IS_CHILD_BOT) {
+    pushKeys(env.GEMINI_API_KEY);
+    return keys;
+  }
+  try {
+    if (env.DB) {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key='gemini_api_key'").first();
+      if (row?.value) pushKeys(row.value);
+    }
+  } catch {}
+  pushKeys(env.GEMINI_API_KEY);
+  const backups = await getBackupGeminiKeys(env);
+  for (const bk of backups) {
+    if (!keys.includes(bk)) keys.push(bk);
+  }
+  return keys;
 }
 
 export async function hasCustomGeminiKey(env) {
@@ -276,6 +386,32 @@ export async function validateGeminiKey(apiKey) {
   }
 }
 
+export function formatFriendlyAiError(error, isAdmin = false) {
+  const raw = String(error?.message || "");
+  const status = Number(error?.status || 0);
+  const isQuota = status === 429 || /quota|rate.?limit|free_tier_requests|resource_exhausted/i.test(raw);
+  const isTimeout = status === 504 || status === 524 || /timeout|batas waktu|aborted/i.test(raw);
+  const isOverload = status === 503 || status === 502 || /overloaded|high demand|temporarily unavailable/i.test(raw);
+  const isAuth = isAuthError(error) || /belum dikonfigurasi/i.test(raw);
+
+  if (isAuth) {
+    return isAdmin
+      ? "API Key Gemini tidak valid atau belum diatur. Gunakan /setkey di Telegram untuk memperbaruinya."
+      : "Layanan AI sedang dalam penyesuaian konfigurasi. Silakan coba lagi sebentar lagi.";
+  }
+  if (isQuota) {
+    return isAdmin
+      ? "Semua kuota harian API Key Gemini tercapai. Tambahkan API Key cadangan dengan /addkey <KEY> atau cek status model dengan /testai."
+      : "Antrean server AI sedang penuh untuk sementara waktu. Silakan coba kirim pesan lagi beberapa menit lagi ya.";
+  }
+  if (isTimeout || isOverload) {
+    return "Server AI sedang padat dan lambat merespons. Silakan kirim ulang pesan Anda sebentar lagi.";
+  }
+  return isAdmin
+    ? (raw.slice(0, 180) || "Gagal memproses permintaan AI.")
+    : "Asisten AI sedang mengalami gangguan sementara. Silakan coba kirim ulang pesan Anda beberapa saat lagi.";
+}
+
 async function requestGemini(env, model, contents, apiKey, opts = {}) {
   const timeoutMs = Number(opts.timeoutMs || 18000);
   const disableThinking = Boolean(opts.disableThinking);
@@ -286,14 +422,17 @@ async function requestGemini(env, model, contents, apiKey, opts = {}) {
   const modelStr = String(model || "");
   const isGemini4 = /(?:^|\/)gemini-4(?:[-.]|$)/i.test(modelStr);
   const isGemini3 = /(?:^|\/)gemini-3(?:[-.]|$)/i.test(modelStr);
+  const isGemma4 = /(?:^|\/)gemma-4(?:[-.]|$)/i.test(modelStr);
 
-  // Aturan resmi Gemini 4 (Hydrogen): hapus parameter sampling (temperature/top_p/top_k),
-  // gunakan thinkingLevel: "LOW" agar chat cepat, dan sediakan maxOutputTokens besar karena
-  // token thinking & jawaban akhir berbagi batas output yang sama.
+  // Aturan resmi Gemini 4 (Hydrogen), Gemini 3.x, dan Gemma 4 pada Gemini API:
+  // - Gemini 4 & Gemma 4: tanpa parameter sampling temperature, maxOutputTokens besar untuk thinking + jawaban.
+  // - Gemma 4 mendukung thinkingLevel: "minimal" agar cepat & hemat token.
+  // - Gemma 3 & Gemini 2.5 Flash-Lite: tanpa thinkingConfig agar kompatibel penuh.
   const generationConfig = {
-    maxOutputTokens: Number(opts.maxOutputTokens || (isGemini4 ? 8192 : (isGemini3 ? 4096 : 2048))),
-    ...(!isGemini4 && !omitTemperature ? { temperature: 0.7 } : {}),
-    ...((isGemini4 || isGemini3) && !disableThinking ? { thinkingConfig: { thinkingLevel: "LOW" } } : {})
+    maxOutputTokens: Number(opts.maxOutputTokens || (isGemini4 ? 8192 : ((isGemini3 || isGemma4) ? 4096 : 2048))),
+    ...(!isGemini4 && !isGemma4 && !omitTemperature ? { temperature: 0.7 } : {}),
+    ...((isGemini4 || isGemini3) && !disableThinking ? { thinkingConfig: { thinkingLevel: "LOW" } } : {}),
+    ...(isGemma4 && !disableThinking ? { thinkingConfig: { thinkingLevel: "minimal" } } : {})
   };
 
   try {
@@ -380,16 +519,64 @@ async function requestGemini(env, model, contents, apiKey, opts = {}) {
   }
 }
 
+async function askWorkersAiFallback(env, systemText, sanitizedHistory, prompt, hasMedia = false) {
+  if (!env?.AI || typeof env.AI.run !== "function") return null;
+  if (hasMedia) return null; // Workers AI text fallback hanya untuk teks agar tidak salah menganalisis bukti transfer/gambar
+
+  const messages = [
+    { role: "system", content: String(systemText || "Anda adalah asisten AI berbahasa Indonesia yang ramah dan akurat.").slice(0, 3500) }
+  ];
+  for (const h of (sanitizedHistory || []).slice(-8)) {
+    const txt = String(h?.parts?.[0]?.text || "").trim();
+    if (!txt) continue;
+    messages.push({ role: h.role === "model" ? "assistant" : "user", content: txt.slice(0, 1500) });
+  }
+  messages.push({ role: "user", content: String(prompt || "").slice(0, 3000) });
+
+  const cfModels = [
+    "@cf/google/gemma-4-26b-a4b-it",
+    "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    "@cf/meta/llama-3.1-8b-instruct-fast"
+  ];
+  for (const cfModel of cfModels) {
+    try {
+      const res = await env.AI.run(cfModel, { messages, max_tokens: 1024 });
+      const text = String(
+        res?.response ||
+        res?.choices?.[0]?.message?.content ||
+        res?.result?.response ||
+        ""
+      ).trim();
+      if (text) {
+        console.log(`Cloudflare Workers AI fallback succeeded: ${cfModel}`);
+        return text;
+      }
+    } catch (e) {
+      console.warn(`Workers AI fallback ${cfModel} failed:`, e?.message || e);
+    }
+  }
+  return null;
+}
+
 export async function askGemini(
   env,
   options = {}
 ) {
-  const { prompt, history = [], memory = "", media = null, apiKey = null, role = "general", timezone = "Asia/Jakarta", systemPrompt = null } = options;
+  const {
+    prompt,
+    history = [],
+    memory = "",
+    media = null,
+    apiKey = null,
+    role = "general",
+    timezone = "Asia/Jakarta",
+    tier = "standard"
+  } = options;
   const primaryModel = String(env.GEMINI_MODEL || "gemini-4-hydrogen").trim();
   const fallbackModel = String(env.GEMINI_FALLBACK_MODEL || "gemini-3.8-flash").trim();
 
-  const activeKey = apiKey || (await getActiveGeminiKey(env));
-  if (!activeKey) {
+  const keyPool = await getGeminiKeyPool(env, apiKey);
+  if (keyPool.length === 0 && !env?.AI) {
     throw new Error("API Key Gemini belum dikonfigurasi. Atur melalui perintah /setkey atau di Cloudflare Secret GEMINI_API_KEY.");
   }
 
@@ -412,7 +599,7 @@ export async function askGemini(
     });
     const localTimeString = formatter.format(now);
     timeContext = `WAKTU & TANGGAL LOKAL PENGGUNA SAAT INI:\n${localTimeString} (${timezone || "Asia/Jakarta"})\n(PENTING: Selalu gunakan acuan waktu lokal ini sebagai informasi hari, tanggal, bulan, tahun, dan jam saat ini jika pengguna menanyakan waktu atau jika percakapan berkaitan dengan jadwal/waktu).`;
-  } catch (e) {
+  } catch {
     timeContext = `Waktu UTC saat ini: ${new Date().toISOString()}`;
   }
 
@@ -482,7 +669,7 @@ export async function askGemini(
     }
   ];
 
-  // Baca cache model sehat lintas-isolate dari Cloudflare D1 (TTL 20 menit) agar tidak selalu mengulang timeout di model lambat/eror
+  // Baca cache model sehat lintas-isolate dari Cloudflare D1 (TTL 20 menit)
   let d1CachedModel = "";
   let d1BadModels = {};
   try {
@@ -518,138 +705,211 @@ export async function askGemini(
     } catch {}
   };
 
-  // Susun rantai model resilien: prioritaskan model sehat ter-cache (RAM/D1), lalu primary, fallback, & model stabil Google
-  const candidateModels = [];
-  const deferredBadModels = [];
-  const pushModel = (m) => {
-    const clean = String(m || "").trim().replace(/^models\//, "");
-    if (!clean || candidateModels.includes(clean) || deferredBadModels.includes(clean)) return;
-    if (d1BadModels[clean] && d1BadModels[clean] > Date.now()) {
-      deferredBadModels.push(clean);
-    } else {
-      candidateModels.push(clean);
-    }
-  };
-  if (
-    cachedWorkingModel.name &&
-    (Date.now() - cachedWorkingModel.verifiedAt) < WORKING_MODEL_TTL_MS &&
-    !d1BadModels[cachedWorkingModel.name]
-  ) {
-    pushModel(cachedWorkingModel.name);
-  }
-  if (d1CachedModel) {
-    pushModel(d1CachedModel);
-  }
-  pushModel(primaryModel);
-  pushModel(fallbackModel);
-  pushModel("gemini-3.8-flash");
-  pushModel("gemini-3.5-flash-lite");
-  pushModel("gemini-3.5-flash");
-  pushModel("gemini-3.6-flash");
-  pushModel("gemini-3.7-flash");
-  // Model yang sedang cooldown tetap ditaruh di paling belakang sebagai cadangan terakhir
-  for (const bm of deferredBadModels) candidateModels.push(bm);
+  // Susun daftar model dasar sesuai tier:
+  // - tier "light" (Radar WA, ringkasan memori, CCTV motion): prioritaskan Flash-Lite & Gemma agar tidak menghabiskan kuota 20 RPD model flagship.
+  // - tier "standard" (Chat interaktif WA/Telegram/Web): prioritaskan model flagship lalu otomatis turun ke Flash-Lite & Gemma 4/3 (1.500 - 14.400 RPD gratis).
+  const baseModels = tier === "light"
+    ? [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash-lite",
+        "gemma-4-26b-a4b-it",
+        "gemma-4-31b-it",
+        "gemma-3-27b-it",
+        "gemini-3.6-flash",
+        fallbackModel
+      ]
+    : [
+        primaryModel,
+        fallbackModel,
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash-lite",
+        "gemma-4-31b-it",
+        "gemma-4-26b-a4b-it",
+        "gemma-3-27b-it"
+      ];
 
   const startedAt = Date.now();
   const MAX_TOTAL_BUDGET_MS = 28000;
-  const triedModels = new Set();
   let lastError;
   let healthDirty = false;
+  let attempts = 0;
 
-  const tryModelList = async (list) => {
-    for (let idx = 0; idx < list.length; idx++) {
-      const modelName = list[idx];
-      if (triedModels.has(modelName)) continue;
+  for (let kIdx = 0; kIdx < keyPool.length; kIdx++) {
+    const activeKey = keyPool[kIdx];
+    const kTag = keyFingerprint(activeKey);
+    const badKeyFor = (m) => `${kTag}:${m}`;
+    const getBadUntil = (m) => Math.max(Number(d1BadModels[badKeyFor(m)] || 0), Number(d1BadModels[m] || 0));
 
-      const elapsed = Date.now() - startedAt;
-      if (triedModels.size > 0 && elapsed >= MAX_TOTAL_BUDGET_MS) {
-        console.warn(`Gemini total budget exceeded (${elapsed}ms), stopping fallback chain.`);
-        break;
+    const candidateModels = [];
+    const shortCooldownModels = [];
+    const nowTs = Date.now();
+    const pushModel = (m) => {
+      const clean = String(m || "").trim().replace(/^models\//, "");
+      if (!clean || candidateModels.includes(clean) || shortCooldownModels.includes(clean)) return;
+      const until = getBadUntil(clean);
+      if (until > nowTs) {
+        // Hanya model dengan cooldown pendek (<= 10 menit, mis. rate limit per menit) yang layak dicoba ulang;
+        // model dengan kuota harian habis / 404 (> 10 menit) dilewati langsung agar respons tetap cepat!
+        if ((until - nowTs) <= 10 * 60 * 1000) {
+          shortCooldownModels.push(clean);
+        }
+      } else {
+        candidateModels.push(clean);
       }
+    };
 
-      triedModels.add(modelName);
-      const remaining = Math.max(7000, MAX_TOTAL_BUDGET_MS - elapsed);
-      const timeoutMs = Math.min(remaining, triedModels.size === 1 ? 16000 : 10000);
-
-      try {
-        console.log(`Gemini request: ${modelName}, role: ${selectedRole.id}, timeout: ${timeoutMs}ms`);
-        const answer = await requestGemini(env, modelName, contents, activeKey, { timeoutMs });
-        cachedWorkingModel = { name: modelName, verifiedAt: Date.now() };
-        if (d1BadModels[modelName]) {
-          delete d1BadModels[modelName];
-          healthDirty = true;
-        }
-        if (modelName !== d1CachedModel || healthDirty) {
-          await saveModelHealthToD1(modelName, d1BadModels);
-        }
-        return answer;
-      } catch (error) {
-        lastError = error;
-        if (cachedWorkingModel.name === modelName) {
-          cachedWorkingModel = { name: "", verifiedAt: 0 };
-        }
-
-        // Tandai model yang 404 (tidak ada/deprecated) selama 60 menit, atau timeout/429/503 selama 5 menit
-        const st = Number(error.status || 0);
-        if (st === 404 || /not found|not supported/i.test(error.message || "")) {
-          d1BadModels[modelName] = Date.now() + 60 * 60 * 1000;
-          healthDirty = true;
-        } else if (st === 429 || st === 503 || st === 504 || isTemporaryError(error)) {
-          d1BadModels[modelName] = Date.now() + 5 * 60 * 1000;
-          healthDirty = true;
-        }
-
-        console.error("Gemini request failed:", JSON.stringify({
-          model: modelName,
-          status: error.status || null,
-          message: error.message
-        }));
-
-        if (isAuthError(error)) {
-          throw error;
-        }
-        if (error.isContentBlocked) {
-          return "Maaf, permintaan ini tidak dapat diproses karena kebijakan keamanan konten AI.";
-        }
-
-        if (isTemporaryError(error) && (Date.now() - startedAt) < 10000) {
-          await sleep(250);
-        }
+    if (
+      tier !== "light" &&
+      cachedWorkingModel.name &&
+      cachedWorkingModel.keyTag === kTag &&
+      (nowTs - cachedWorkingModel.verifiedAt) < WORKING_MODEL_TTL_MS
+    ) {
+      pushModel(cachedWorkingModel.name);
+    }
+    if (tier !== "light" && d1CachedModel) {
+      const cachedTag = d1CachedModel.includes(":") ? d1CachedModel.split(":")[0] : "";
+      const cachedName = d1CachedModel.includes(":") ? d1CachedModel.split(":").slice(1).join(":") : d1CachedModel;
+      if (!cachedTag || cachedTag === kTag) {
+        pushModel(cachedName);
       }
     }
-    return null;
-  };
+    for (const m of baseModels) pushModel(m);
+    for (const sm of shortCooldownModels) candidateModels.push(sm);
 
-  const staticResult = await tryModelList(candidateModels);
-  if (staticResult !== null) return staticResult;
+    const triedModels = new Set();
 
-  // Jika semua model statis gagal (mis. 404 karena deprecate) & masih ada waktu, auto-discover model aktif dari Google API
-  if ((Date.now() - startedAt) < 22000) {
-    const discovered = await discoverGeminiModels(activeKey);
-    const freshModels = discovered.filter(m => !triedModels.has(m)).slice(0, 2);
-    if (freshModels.length > 0) {
-      console.warn(`Static Gemini models failed. Trying discovered models: ${freshModels.join(", ")}`);
-      const discoveredResult = await tryModelList(freshModels);
-      if (discoveredResult !== null) return discoveredResult;
+    const tryModelList = async (list) => {
+      for (let idx = 0; idx < list.length; idx++) {
+        const modelName = list[idx];
+        if (triedModels.has(modelName)) continue;
+
+        const elapsed = Date.now() - startedAt;
+        if (attempts > 0 && elapsed >= MAX_TOTAL_BUDGET_MS) {
+          console.warn(`Gemini total budget exceeded (${elapsed}ms), stopping fallback chain.`);
+          break;
+        }
+
+        triedModels.add(modelName);
+        attempts++;
+        const remaining = Math.max(6000, MAX_TOTAL_BUDGET_MS - elapsed);
+        const timeoutMs = Math.min(remaining, attempts === 1 ? 15000 : 10000);
+
+        try {
+          console.log(`Gemini request: ${modelName} (key#${kIdx + 1}), role: ${selectedRole.id}, tier: ${tier}, timeout: ${timeoutMs}ms`);
+          const answer = await requestGemini(env, modelName, contents, activeKey, { timeoutMs });
+          const scopedWorking = `${kTag}:${modelName}`;
+          cachedWorkingModel = { name: modelName, keyTag: kTag, verifiedAt: Date.now() };
+          if (d1BadModels[badKeyFor(modelName)] || d1BadModels[modelName]) {
+            delete d1BadModels[badKeyFor(modelName)];
+            delete d1BadModels[modelName];
+            healthDirty = true;
+          }
+          if (scopedWorking !== d1CachedModel || healthDirty) {
+            await saveModelHealthToD1(scopedWorking, d1BadModels);
+          }
+          return answer;
+        } catch (error) {
+          lastError = error;
+          if (cachedWorkingModel.name === modelName && cachedWorkingModel.keyTag === kTag) {
+            cachedWorkingModel = { name: "", keyTag: "", verifiedAt: 0 };
+          }
+
+          if (isAuthError(error)) {
+            console.error(`Gemini key#${kIdx + 1} auth failed:`, error.message);
+            break; // Pindah ke key cadangan berikutnya jika ada
+          }
+          if (error.isContentBlocked) {
+            return "Maaf, permintaan ini tidak dapat diproses karena kebijakan keamanan konten AI.";
+          }
+
+          const cooldownMs = classifyErrorCooldownMs(error);
+          if (cooldownMs > 0) {
+            d1BadModels[badKeyFor(modelName)] = Date.now() + cooldownMs;
+            healthDirty = true;
+          }
+
+          console.error("Gemini request failed:", JSON.stringify({
+            keyIndex: kIdx + 1,
+            model: modelName,
+            status: error.status || null,
+            cooldownMin: Math.round(cooldownMs / 60000),
+            message: String(error.message || "").slice(0, 220)
+          }));
+
+          if (isTemporaryError(error) && (Date.now() - startedAt) < 10000) {
+            await sleep(200);
+          }
+        }
+      }
+      return null;
+    };
+
+    const staticResult = await tryModelList(candidateModels);
+    if (staticResult !== null) return staticResult;
+
+    // Jika semua model statis gagal pada key ini & masih ada waktu, auto-discover model aktif (Gemini & Gemma) dari Google API
+    if ((Date.now() - startedAt) < 22000 && !(lastError && isAuthError(lastError))) {
+      const discovered = await discoverGeminiModels(activeKey);
+      const freshModels = discovered
+        .filter(m => !triedModels.has(m) && getBadUntil(m) <= Date.now())
+        .slice(0, 4);
+      if (freshModels.length > 0) {
+        console.warn(`Static models failed on key#${kIdx + 1}. Trying discovered models: ${freshModels.join(", ")}`);
+        const discoveredResult = await tryModelList(freshModels);
+        if (discoveredResult !== null) return discoveredResult;
+      }
     }
   }
 
   if (healthDirty) {
     await saveModelHealthToD1(null, d1BadModels);
   }
+
+  // Cadangan terakhir tanpa API Key: Cloudflare Workers AI (10.000 neuron gratis/hari) jika terpasang di env.AI
+  const cfAnswer = await askWorkersAiFallback(env, systemText, sanitizedHistory, prompt, Boolean(media));
+  if (cfAnswer) {
+    return cfAnswer;
+  }
+
   throw lastError || new Error("Semua model AI sedang tidak tersedia.");
 }
 
 export async function diagnoseGeminiModels(env) {
   const primaryModel = String(env.GEMINI_MODEL || "gemini-4-hydrogen").trim();
   const fallbackModel = String(env.GEMINI_FALLBACK_MODEL || "gemini-3.8-flash").trim();
-  const activeKey = await getActiveGeminiKey(env);
+  const keyPool = await getGeminiKeyPool(env);
+  const activeKey = keyPool[0] || "";
+  const workersAiBound = Boolean(env?.AI && typeof env.AI.run === "function");
+
   if (!activeKey) {
-    return { ok: false, error: "API Key Gemini belum dikonfigurasi", primaryModel, fallbackModel, discovered: [], results: [] };
+    return {
+      ok: workersAiBound,
+      error: "API Key Gemini belum dikonfigurasi",
+      keyPoolCount: 0,
+      workersAiBound,
+      primaryModel,
+      fallbackModel,
+      discovered: [],
+      results: []
+    };
   }
   const discovered = await discoverGeminiModels(activeKey);
   const modelsToProbe = [];
-  for (const m of [primaryModel, fallbackModel, "gemini-3.5-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", ...(discovered || []).slice(0, 3)]) {
+  for (const m of [
+    primaryModel,
+    fallbackModel,
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemma-4-31b-it",
+    "gemma-4-26b-a4b-it",
+    "gemma-3-27b-it",
+    ...(discovered || []).slice(0, 3)
+  ]) {
     const clean = String(m || "").trim().replace(/^models\//, "");
     if (clean && !modelsToProbe.includes(clean)) modelsToProbe.push(clean);
   }
@@ -670,7 +930,16 @@ export async function diagnoseGeminiModels(env) {
       if (row?.value) healthCache = JSON.parse(row.value);
     }
   } catch {}
-  return { ok: results.some(r => r.ok), primaryModel, fallbackModel, discovered, healthCache, results };
+  return {
+    ok: results.some(r => r.ok) || workersAiBound,
+    keyPoolCount: keyPool.length,
+    workersAiBound,
+    primaryModel,
+    fallbackModel,
+    discovered,
+    healthCache,
+    results
+  };
 }
 
 export async function summarizeMemory(env, oldMemory, messages) {
@@ -690,6 +959,7 @@ export async function summarizeMemory(env, oldMemory, messages) {
 
   return askGemini(env, {
     prompt,
-    history: []
+    history: [],
+    tier: "light"
   });
 }

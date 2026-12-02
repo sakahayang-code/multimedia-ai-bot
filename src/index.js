@@ -23,9 +23,13 @@ import {
   askGemini,
   summarizeMemory,
   getActiveGeminiKey,
+  getBackupGeminiKeys,
+  addBackupGeminiKey,
+  clearBackupGeminiKeys,
   hasCustomGeminiKey,
   validateGeminiKey,
   diagnoseGeminiModels,
+  formatFriendlyAiError,
   maskKey,
   ROLE_CONFIG
 } from "./lib/gemini.js";
@@ -5021,7 +5025,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
   } catch (err) {
     console.error("Error handling WhatsApp message:", err);
     await recordWaMsgTrace(env, { from: payload?.realPhone || payload?.from || "?", txt: String(payload?.text || "").slice(0, 35), step: "ai_error", err: String(err?.message || "unknown").slice(0, 80) });
-    return `⚠️ Maaf ${payload?.name || "Kak"}, asisten AI sedang mengalami kendala teknis: ${err?.message || "Gagal memproses pesan"}. Silakan coba lagi beberapa saat.`;
+    return `⚠️ Maaf ${payload?.name || "Kak"}, ${formatFriendlyAiError(err, false)}`;
   }
 }
 
@@ -5251,7 +5255,8 @@ async function analyzeWaMessageForRadar(env, meta, cfg) {
     const raw = await askGemini(env, {
       prompt: promptLines,
       systemPrompt,
-      media: mediaOpt
+      media: mediaOpt,
+      tier: "light"
     });
     const parsed = extractJsonFromText(raw);
     if (parsed && typeof parsed === "object") {
@@ -5601,7 +5606,8 @@ async function generateWaRadarDigest(env) {
   try {
     const aiDigest = await askGemini(env, {
       prompt: `Berikut ${list.length} pesan penting WhatsApp dalam 24 jam terakhir:\n\n${rawItems}\n\nBuat Ringkasan Eksekutif (Executive Digest) yang terstruktur rapi dalam bahasa Indonesia:\n1. Kelompokkan berdasarkan prioritas (Mendesak / Penting / Info).\n2. Soroti hal yang masih memerlukan tindak lanjut atau balasan.\n3. Buat padat, jelas, dan mudah dipindai cepat di layar HP.`,
-      systemPrompt: "Anda adalah Sekretaris Eksekutif AI yang merangkum laporan intelijen pesan WhatsApp harian secara padat, akurat, dan terstruktur."
+      systemPrompt: "Anda adalah Sekretaris Eksekutif AI yang merangkum laporan intelijen pesan WhatsApp harian secara padat, akurat, dan terstruktur.",
+      tier: "light"
     });
     return {
       ok: true,
@@ -6840,6 +6846,7 @@ async function handleSaveApiKey(env, chatId, newKey) {
     INSERT INTO settings(key, value) VALUES('gemini_api_key', ?)
     ON CONFLICT(key) DO UPDATE SET value=excluded.value
   `).bind(cleanKey).run();
+  await env.DB.prepare("DELETE FROM settings WHERE key='gemini_model_health'").run().catch(() => {});
 
   await sendText(env, chatId,
     `✅ API Key Gemini berhasil diperbarui dan aktif!\n\n` +
@@ -14672,14 +14679,25 @@ async function handleMessage(env, message) {
     }
     const currentKey = await getActiveGeminiKey(env);
     const isCustom = await hasCustomGeminiKey(env);
+    const backups = await getBackupGeminiKeys(env);
+    const hasWorkersAi = Boolean(env?.AI && typeof env.AI.run === "function");
+    const backupLines = backups.length > 0
+      ? backups.map((k, idx) => `  ${idx + 1}. \`${maskKey(k)}\``).join("\n")
+      : "  _(belum ada — bisa ditambah via /addkey <KEY>)_";
     await sendText(env, chatId,
-      `🔑 *Status API Key Gemini*\n\n` +
-      `• Key aktif: \`${maskKey(currentKey)}\`\n` +
-      `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret)"}\n` +
-      `• Model: ${env.GEMINI_MODEL || "gemini-4-hydrogen"}\n` +
+      `🔑 *Status API Key & Mesin AI*\n\n` +
+      `• Key utama: \`${maskKey(currentKey)}\` (${isCustom ? "Kustom D1" : "Cloudflare Secret"})\n` +
+      `• Key cadangan (${backups.length}):\n${backupLines}\n` +
+      `• Model utama: \`${env.GEMINI_MODEL || "gemini-4-hydrogen"}\`\n` +
+      `• Fallback otomatis: Flash-Lite → Gemma 4 (1.500/hari) → Gemma 3 (14.400/hari)${hasWorkersAi ? " → Cloudflare Workers AI (Aktif ✅)" : ""}\n` +
       `• Portal: https://aistudio.google.com/\n\n` +
-      `Gunakan /setkey untuk mengganti atau /resetkey untuk kembali ke default.`,
+      `Perintah cepat:\n` +
+      `• \`/setkey <KEY>\` — ganti key utama\n` +
+      `• \`/addkey <KEY>\` — tambah key cadangan (rotasi otomatis)\n` +
+      `• \`/clearkeys\` — hapus semua key cadangan\n` +
+      `• \`/testai\` — tes langsung semua model AI aktif`,
       {
+        parse_mode: "Markdown",
         reply_markup: {
           inline_keyboard: [
             [{ text: "🌐 Buka Google AI Studio", url: "https://aistudio.google.com/" }],
@@ -14691,12 +14709,86 @@ async function handleMessage(env, message) {
     return;
   }
 
+  if (text.startsWith("/addkey")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    const parts = text.trim().split(/\s+/);
+    const newBackupKey = parts.slice(1).join("").trim();
+    if (!newBackupKey) {
+      await sendText(env, chatId,
+        "🔑 *Tambah API Key Gemini Cadangan*\n\n" +
+        "Gunakan format: `/addkey <API_KEY_BARU>`\n\n" +
+        "Tip: Buat API Key gratis baru di proyek Google Cloud / akun Gmail berbeda di https://aistudio.google.com/ agar bot otomatis berotasi saat kuota key utama habis.",
+        { parse_mode: "Markdown" }
+      );
+      return;
+    }
+    await sendText(env, chatId, "⏳ Memverifikasi API Key cadangan ke Google AI Studio...");
+    const test = await validateGeminiKey(newBackupKey);
+    if (!test.ok) {
+      await sendText(env, chatId, `❌ API Key cadangan ditolak Google:\n${test.error}`);
+      return;
+    }
+    const saved = await addBackupGeminiKey(env, newBackupKey);
+    if (!saved.ok) {
+      await sendText(env, chatId, `⚠️ ${saved.error}`);
+      return;
+    }
+    await sendText(env, chatId,
+      `✅ *API Key Cadangan Berhasil Ditambahkan!*\n\n` +
+      `• Key baru: \`${maskKey(newBackupKey)}\`\n` +
+      `• Total key cadangan aktif: *${saved.count}*\n\n` +
+      `Bot akan otomatis berpindah ke key cadangan jika key utama mencapai batas kuota harian. Ketik \`/getkey\` untuk melihat daftar atau \`/testai\` untuk menguji.`,
+      { parse_mode: "Markdown" }
+    );
+    return;
+  }
+
+  if (text.startsWith("/clearkeys")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    await clearBackupGeminiKeys(env);
+    await sendText(env, chatId, "✅ Semua API Key cadangan telah dihapus. Bot kembali menggunakan key utama.");
+    return;
+  }
+
+  if (text.startsWith("/testai") || text.startsWith("/cekai")) {
+    if (!admin) {
+      await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
+      return;
+    }
+    await sendText(env, chatId, "⏳ Menguji seluruh model Gemini, Gemma 4/3, dan cadangan Cloudflare Workers AI...");
+    const diag = await diagnoseGeminiModels(env);
+    const lines = (diag.results || []).map(r => {
+      if (r.ok) return `✅ \`${r.model}\` (${r.ms}ms)`;
+      const reason = /limit:\s*0/i.test(r.error || "")
+        ? "tidak gratis (limit 0)"
+        : (r.status === 429 ? "kuota harian habis (429)" : (r.status === 404 ? "tidak tersedia (404)" : `error ${r.status || ""}`));
+      return `❌ \`${r.model}\` — ${reason}`;
+    });
+    const okCount = (diag.results || []).filter(r => r.ok).length;
+    await sendText(env, chatId,
+      `🧪 *Diagnostik Mesin AI (${okCount}/${(diag.results || []).length} Model Siap)*\n\n` +
+      `• Pool API Key Gemini: *${diag.keyPoolCount || 0}* key\n` +
+      `• Cloudflare Workers AI Backup: ${diag.workersAiBound ? "✅ Aktif (10.000 neuron/hari)" : "⚪ Tidak terpasang"}\n\n` +
+      (lines.length > 0 ? lines.join("\n") : "_(Belum ada API Key Gemini)_") +
+      `\n\n_Jika model utama kena 429, bot otomatis memakai model bertanda ✅ atau Cloudflare Workers AI._`,
+      { parse_mode: "Markdown" }
+    );
+    return;
+  }
+
   if (text.startsWith("/resetkey") || text.startsWith("/delkey")) {
     if (!admin) {
       await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
       return;
     }
     await env.DB.prepare("DELETE FROM settings WHERE key='gemini_api_key'").run();
+    await env.DB.prepare("DELETE FROM settings WHERE key='gemini_model_health'").run().catch(() => {});
     await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
     const defaultKey = env.GEMINI_API_KEY || "";
     await sendText(env, chatId,
@@ -15743,7 +15835,7 @@ async function handleMessage(env, message) {
     await sendText(
       env,
       chatId,
-      "Terjadi kendala saat memproses pesan. Silakan coba lagi nanti.",
+      `⚠️ ${formatFriendlyAiError(error, admin)}`,
       {
         reply_markup: {
           inline_keyboard: [
@@ -18876,7 +18968,8 @@ async function analyzeCctvFrameWithAi(env, imageBase64, mimeType, cameraName, mo
         prompt,
         media,
         systemPrompt: "Anda adalah sistem analisis keamanan CCTV berbasis komputer vision. Jawab hanya dalam format JSON valid tanpa teks tambahan.",
-        timezone: "Asia/Jakarta"
+        timezone: "Asia/Jakarta",
+        tier: "light"
       });
       const jsonMatch = String(raw || "").match(/\{[\s\S]*\}/);
       if (jsonMatch) {
