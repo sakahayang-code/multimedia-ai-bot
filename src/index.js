@@ -52,6 +52,15 @@ import {
   corsHeaders,
   corsJson
 } from "./lib/web_widget.js";
+import {
+  handleLaptopPoll,
+  handleLaptopAck,
+  handleLaptopCallback,
+  handleLaptopCommand,
+  verifyLaptopToken,
+  renderWindowsAgentPs1,
+  renderWindowsInstallPs1
+} from "./lib/laptop_guard.js";
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -7347,6 +7356,9 @@ async function sendAdminMenu(env, chatId) {
             { text: "📹 Pantau CCTV", callback_data: "menu_admin_cctv" }
           ],
           [
+            { text: "💻 Kunci Laptop (Win10)", callback_data: "menu_admin_laptop" }
+          ],
+          [
             { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" },
             { text: "💎 Kelola Harga Kuota", callback_data: "menu_manage_quota_prices" }
           ],
@@ -8068,6 +8080,9 @@ async function sendSettingsMenu(env, chatId, userId, admin = false) {
     settingsButtons.push([
       { text: "📡 Modem Wi-Fi", callback_data: "menu_admin_modem" },
       { text: "📹 Pantau CCTV", callback_data: "menu_admin_cctv" }
+    ]);
+    settingsButtons.push([
+      { text: "💻 Kunci Laptop (Win10)", callback_data: "menu_admin_laptop" }
     ]);
   }
 
@@ -11043,6 +11058,11 @@ async function handleCallbackQuery(env, query) {
         reply_markup: { inline_keyboard: [[{ text: "🔕 Kelola Daftar Bisu", callback_data: "radar_manage_muted" }, { text: "🎯 Menu Radar WA", callback_data: "menu_wa_radar" }]] }
       }
     );
+    return;
+  }
+
+  // --- SUBMENU & AKSI KUNCI LAPTOP WINDOWS 10 (ADMIN) ---
+  if (await handleLaptopCallback(env, query, chatId, admin, "https://multimedia-ai-bot.info-sakahayang.workers.dev")) {
     return;
   }
 
@@ -14932,6 +14952,12 @@ async function handleMessage(env, message) {
       return;
     }
     await sendAdminWhatsAppMenu(env, chatId);
+    return;
+  }
+
+  // Perintah Kunci & Kontrol Daya Laptop Windows 10 (Admin)
+  if (text === "/laptop" || text.startsWith("/laptop ")) {
+    await handleLaptopCommand(env, chatId, userId, text, admin, "https://multimedia-ai-bot.info-sakahayang.workers.dev");
     return;
   }
 
@@ -20145,6 +20171,46 @@ export default {
         console.error("WhatsApp webhook error:", e);
         return json({ ok: false, error: e.message }, 500);
       }
+    }
+    if (url.pathname === "/api/laptop/poll" && request.method === "POST") {
+      try {
+        return await handleLaptopPoll(request, env, (txt, extra) => broadcastToAdmins(env, txt, extra));
+      } catch (e) {
+        console.error("Laptop poll error:", e);
+        return json({ ok: false, error: e.message }, 500);
+      }
+    }
+    if (url.pathname === "/api/laptop/ack" && request.method === "POST") {
+      try {
+        return await handleLaptopAck(request, env);
+      } catch (e) {
+        console.error("Laptop ack error:", e);
+        return json({ ok: false, error: e.message }, 500);
+      }
+    }
+    if (url.pathname === "/laptop/install.ps1" && request.method === "GET") {
+      const token = url.searchParams.get("token") || request.headers.get("x-laptop-token") || "";
+      if (!(await verifyLaptopToken(env, token))) {
+        return new Response("Access Denied: Token tidak valid.", {
+          status: 403,
+          headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
+        });
+      }
+      return new Response(renderWindowsInstallPs1(url.origin, token), {
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
+      });
+    }
+    if (url.pathname === "/laptop/agent.ps1" && request.method === "GET") {
+      const token = url.searchParams.get("token") || request.headers.get("x-laptop-token") || "";
+      if (!(await verifyLaptopToken(env, token))) {
+        return new Response("Access Denied: Token tidak valid.", {
+          status: 403,
+          headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
+        });
+      }
+      return new Response(renderWindowsAgentPs1(), {
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
+      });
     }
     if (url.pathname === "/api/web-order" || url.pathname === "/api/order/create") {
       if (request.method === "OPTIONS") {
