@@ -478,7 +478,7 @@ export async function handleLaptopAck(request, env) {
         .bind(cmd.device_id).first().catch(() => null);
       const devName = dev?.hostname || cmd.device_id;
       await sendText(env, cmd.requested_by,
-        `⚙️ *Sedang Diproses di \`${escapeMd(devName)}\`*\n\n${escapeMd(message)}`,
+        `⚙️ *Sedang Diproses di* \`${escapeMd(devName)}\`\n\n${escapeMd(message)}`,
         { parse_mode: "Markdown" }
       ).catch(() => {});
     }
@@ -551,7 +551,7 @@ export async function handleLaptopAck(request, env) {
           ackKb.push([{ text: `📥 Pasang ${pkgName.slice(0, 34)}`, callback_data: `laptop_si_${code}` }]);
         }
         statusText =
-          `🔍 *Hasil Pencarian WinGet di \`${escapeMd(devName)}\`*\n` +
+          `🔍 *Hasil Pencarian WinGet di* \`${escapeMd(devName)}\`\n` +
           `Kata kunci: \`${escapeMd(body.searchQuery || "")}\`\n\n` +
           lines.join("\n") +
           `\n\nTekan salah satu tombol di bawah untuk langsung memasang di laptop:`;
@@ -825,11 +825,11 @@ export function renderWindowsAgentPs1() {
     "}",
     "",
     "function Start-BackgroundTask([string]$CommandId, [string]$Action, $CmdPayload) {",
-    "  if (-not (Test-Path $TaskRunnerPath)) {",
-    "    try {",
-    "      $tUrl = \"$WorkerOrigin/laptop/task_runner.ps1?token=$Token\"",
-    "      Invoke-WebRequest -Uri $tUrl -OutFile $TaskRunnerPath -UseBasicParsing -TimeoutSec 20",
-    "    } catch {",
+    "  try {",
+    "    $tUrl = \"$WorkerOrigin/laptop/task_runner.ps1?token=$Token\"",
+    "    Invoke-WebRequest -Uri $tUrl -OutFile $TaskRunnerPath -UseBasicParsing -TimeoutSec 20",
+    "  } catch {",
+    "    if (-not (Test-Path $TaskRunnerPath)) {",
     "      Write-AgentLog \"Gagal mengunduh task_runner.ps1: $($_.Exception.Message)\"",
     "      try { Invoke-WorkerJson '/api/laptop/ack' @{ commandId = $CommandId; deviceId = $DeviceId; status = 'FAILED'; message = 'Gagal mengunduh modul task_runner.ps1.' } | Out-Null } catch {}",
     "      return",
@@ -1304,7 +1304,7 @@ async function sendLaptopCategoryMenu(env, chatId, dev, catKey) {
   kb.push([{ text: "🔙 Kembali ke Installer Aplikasi", callback_data: `laptop_apps_${dev.device_id}` }]);
 
   await sendText(env, chatId,
-    `${cat.label} — *Pasang Aplikasi di \`${escapeMd(dev.hostname)}\`*\n\n` +
+    `${cat.label} — *Pasang Aplikasi di* \`${escapeMd(dev.hostname)}\`\n\n` +
     `Tekan salah satu aplikasi di bawah ini untuk memasang secara otomatis dari repositori resmi Microsoft WinGet:`,
     {
       parse_mode: "Markdown",
@@ -1325,7 +1325,7 @@ export async function sendLaptopDriversMenu(env, chatId, dev) {
     `🧩 *Driver Resmi & Pembaruan Sistem*\n\n` +
     `• 💻 *Target:* \`${escapeMd(dev.hostname)}\` (${dev.online ? "🟢 ONLINE" : "🔴 OFFLINE"})\n` +
     `• ${modeNote}\n\n` +
-    `Menggunakan **Microsoft Windows Update API** resmi bawaan Windows 10 (aman, bebas iklan/bloatware) untuk VGA, Wi-Fi, Audio, Chipset, dan Printer.`,
+    `Menggunakan *Microsoft Windows Update API* resmi bawaan Windows 10 (aman, bebas iklan/bloatware) untuk VGA, Wi-Fi, Audio, Chipset, dan Printer.`,
     {
       parse_mode: "Markdown",
       reply_markup: {
@@ -1357,7 +1357,7 @@ export async function sendLaptopSetupGuide(env, chatId, workerOrigin) {
     "2. Ketik *powershell* lalu tekan *Enter*.\n" +
     "3. Salin *(tap/klik)* 1 baris perintah instalasi di bawah ini, tempel *(klik kanan)* di PowerShell, lalu tekan *Enter*:\n\n" +
     "```powershell\n" + oneLiner + "\n```\n\n" +
-    "4. Saat muncul jendela *User Account Control (UAC)*, klik **Yes** sekali saja agar fitur *Auto-Install Aplikasi & Update Driver* berjalan 100% otomatis tanpa pop-up lagi *(jika klik No, agen tetap terpasang dalam Mode User Biasa)*.\n" +
+    "4. Saat muncul jendela *User Account Control (UAC)*, klik *Yes* sekali saja agar fitur *Auto-Install Aplikasi & Update Driver* berjalan 100% otomatis tanpa pop-up lagi *(jika klik No, agen tetap terpasang dalam Mode User Biasa)*.\n" +
     "5. Tunggu hingga muncul pesan *SELESAI!* dan cek status di `/laptop`.\n\n" +
     "🔒 *Keamanan:* Perintah di atas memuat token rahasia khusus bot Anda. Jangan bagikan ke orang lain.";
 
@@ -1397,7 +1397,7 @@ export async function handleLaptopSearchInput(env, chatId, devId, rawQuery) {
     return;
   }
   await sendText(env, chatId,
-    `🔍 *Mencari \`${escapeMd(query)}\` di WinGet...*\n\n` +
+    `🔍 *Mencari* \`${escapeMd(query)}\` *di WinGet...*\n\n` +
     `• 💻 *Laptop:* \`${escapeMd(res.device.hostname)}\`\n` +
     `• ⏳ Hasil pencarian beserta tombol instalasi akan dikirim dalam ~5–15 detik.`,
     { parse_mode: "Markdown" }
@@ -1627,7 +1627,7 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
       return true;
     }
     await sendText(env, chatId,
-      `⏳ *Perintah Pasang \`${escapeMd(app.name)}\` Dikirim!*\n\n` +
+      `⏳ *Perintah Pasang* \`${escapeMd(app.name)}\` *Dikirim!*\n\n` +
       `• 💻 *Target:* \`${escapeMd(res.device.hostname)}\`\n` +
       `• 🆔 *WinGet ID:* \`${escapeMd(app.id)}\`\n` +
       `• ⚡ Instalasi berjalan senyap di latar belakang, bot akan melapor saat selesai.`,
@@ -1657,7 +1657,7 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
       return true;
     }
     await sendText(env, chatId,
-      `⏳ *Perintah Pasang \`${escapeMd(row.pkg_name)}\` Dikirim!*\n\n` +
+      `⏳ *Perintah Pasang* \`${escapeMd(row.pkg_name)}\` *Dikirim!*\n\n` +
       `• 💻 *Target:* \`${escapeMd(res.device.hostname)}\`\n` +
       `• 🆔 *WinGet ID:* \`${escapeMd(row.pkg_id)}\`\n` +
       `• ⚡ Instalasi berjalan otomatis di latar belakang, bot akan mengirim hasil begitu selesai.`,
@@ -1844,7 +1844,7 @@ export async function handleLaptopCommand(env, chatId, userId, text, admin, work
     if (restArg.includes(".") && isValidWingetId(restArg)) {
       const res = await queueLaptopCommand(env, target.device_id, "app_install", chatId, { id: restArg, name: restArg });
       await sendText(env, chatId, res.ok
-        ? `⏳ *Memasang paket \`${escapeMd(restArg)}\`* di \`${escapeMd(res.device.hostname)}\`...`
+        ? `⏳ *Memasang paket* \`${escapeMd(restArg)}\` di \`${escapeMd(res.device.hostname)}\`...`
         : `⚠️ ${res.error}`, { parse_mode: "Markdown" });
       return;
     }
