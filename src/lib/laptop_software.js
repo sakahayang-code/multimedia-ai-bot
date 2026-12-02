@@ -4,6 +4,8 @@
  * secara asinkron di latar belakang agar polling & kontrol kunci layar tidak pernah terhenti.
  */
 
+import { renderWindowsFileTasksPs1Lines } from "./laptop_files.js";
+
 export const WINGET_ID_REGEX = /^[A-Za-z0-9._+-]{2,80}$/;
 
 export function isValidWingetId(id) {
@@ -120,6 +122,7 @@ export function renderWindowsTaskRunnerPs1() {
     "# Multimediatama Laptop Guard - Background Software & Driver Task Runner (Windows 10)",
     "param([Parameter(Mandatory=$true)][string]$TaskFile)",
     "$ErrorActionPreference = 'SilentlyContinue'",
+    "$ProgressPreference = 'SilentlyContinue'",
     "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072",
     "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}",
     "",
@@ -367,6 +370,10 @@ export function renderWindowsTaskRunnerPs1() {
     "Write-TaskLog \"Menjalankan tugas latar belakang: $Action (id=$CommandId)\"",
     "",
     "try {",
+    "  if ($Action -eq 'driver_scan' -and $Payload -and $Payload.mode) {",
+    "    $Action = [string]$Payload.mode",
+    "    $Payload = $Payload.data",
+    "  }",
     "  if ($Action -eq 'app_install') {",
     "    $pkgId = [string]$Payload.id",
     "    $pkgName = if ($Payload.name) { [string]$Payload.name } else { $pkgId }",
@@ -455,7 +462,8 @@ export function renderWindowsTaskRunnerPs1() {
     "    exit 0",
     "  }",
     "",
-    "  if ($Action -eq 'sys_health' -or ($Action -eq 'driver_scan' -and $Payload -and ([string]$Payload.mode -eq 'sys_health'))) {",
+    ...renderWindowsFileTasksPs1Lines(),
+    "  if ($Action -eq 'sys_health') {",
     "    $alerts = @()",
     "    $reportLines = @()",
     "",

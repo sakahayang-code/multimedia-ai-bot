@@ -58,6 +58,10 @@ import {
   handleLaptopCallback,
   handleLaptopCommand,
   handleLaptopSearchInput,
+  handleLaptopFileSearchInput,
+  handleLaptopUploadMediaInput,
+  handleLaptopFileUploadRoute,
+  handleLaptopFileDownloadRoute,
   verifyLaptopToken,
   renderWindowsAgentPs1,
   renderWindowsShieldPs1,
@@ -12164,6 +12168,17 @@ async function handleMessage(env, message) {
       return;
     }
 
+    if (adminState && adminState.startsWith("awaiting_laptop_fsearch_")) {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      await handleLaptopFileSearchInput(env, chatId, adminState.slice("awaiting_laptop_fsearch_".length), text);
+      return;
+    }
+
+    if (adminState && adminState.startsWith("awaiting_laptop_upload_")) {
+      await handleLaptopUploadMediaInput(env, chatId, userId, adminState.slice("awaiting_laptop_upload_".length), message);
+      return;
+    }
+
     if (adminState === "awaiting_factory_bot_token") {
       await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
       if (text.startsWith("/cancel")) {
@@ -20244,6 +20259,12 @@ export default {
       return new Response(renderWindowsTaskRunnerPs1(), {
         headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
       });
+    }
+    if (url.pathname === "/api/laptop/file-upload" && request.method === "POST") {
+      return await handleLaptopFileUploadRoute(request, env);
+    }
+    if (url.pathname === "/api/laptop/file-download" && request.method === "GET") {
+      return await handleLaptopFileDownloadRoute(request, env);
     }
     if (url.pathname === "/api/web-order" || url.pathname === "/api/order/create") {
       if (request.method === "OPTIONS") {

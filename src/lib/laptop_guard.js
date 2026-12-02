@@ -14,6 +14,21 @@ import {
   sanitizeSearchQuery,
   renderWindowsTaskRunnerPs1
 } from "./laptop_software.js";
+import {
+  MAX_TG_TO_LAPTOP_BYTES,
+  formatBytes,
+  sanitizeFileName,
+  sanitizeFileSearchQuery,
+  ensureLaptopPathCacheTable,
+  cacheLaptopPath,
+  getCachedLaptopPath,
+  sendLaptopFileManagerHome,
+  sendFileListTelegramResult,
+  sendFileSearchTelegramResult,
+  extractTelegramMediaInfo,
+  handleLaptopFileUpload,
+  handleLaptopFileDownload
+} from "./laptop_files.js";
 
 export { renderWindowsTaskRunnerPs1 };
 
@@ -95,6 +110,7 @@ export async function ensureLaptopTables(env) {
         created_at_ms INTEGER NOT NULL
       )
     `).run().catch(() => {});
+    await ensureLaptopPathCacheTable(env);
   } catch (e) {
     console.warn("ensureLaptopTables warning:", e?.message || e);
   }
@@ -172,6 +188,7 @@ export async function deleteLaptopDevice(env, deviceId) {
   if (!env.DB || !deviceId) return false;
   await env.DB.prepare("DELETE FROM laptop_commands WHERE device_id = ?").bind(String(deviceId)).run().catch(() => {});
   await env.DB.prepare("DELETE FROM laptop_search_cache WHERE device_id = ?").bind(String(deviceId)).run().catch(() => {});
+  await env.DB.prepare("DELETE FROM laptop_path_cache WHERE device_id = ?").bind(String(deviceId)).run().catch(() => {});
   await env.DB.prepare("DELETE FROM laptop_devices WHERE device_id = ?").bind(String(deviceId)).run();
   return true;
 }
@@ -197,6 +214,10 @@ function actionLabel(action) {
   if (action === "driver_scan") return "🔍 Pemindaian Driver Resmi";
   if (action === "driver_update") return "🧩 Update Driver Resmi";
   if (action === "sys_health") return "📊 Cek Kondisi Laptop";
+  if (action === "file_list") return "📂 Buka Folder Laptop";
+  if (action === "file_search") return "🔍 Pencarian File Laptop";
+  if (action === "file_upload") return "📥 Ambil File Laptop → Telegram";
+  if (action === "file_download") return "📤 Kirim File Telegram → Laptop";
   return action;
 }
 
@@ -208,7 +229,8 @@ export async function queueLaptopCommand(env, deviceId, action, requestedByChatI
   const allowed = [
     "shield", "unlock", "lock", "sleep", "shutdown",
     "app_install", "app_bundle", "app_search", "app_upgrade_all",
-    "driver_scan", "driver_update", "sys_health"
+    "driver_scan", "driver_update", "sys_health",
+    "file_list", "file_search", "file_upload", "file_download"
   ];
   if (!allowed.includes(action)) {
     return { ok: false, error: "Aksi tidak dikenali." };
@@ -239,6 +261,32 @@ export async function queueLaptopCommand(env, deviceId, action, requestedByChatI
       return { ok: false, error: "Kata kunci pencarian minimal 2 karakter." };
     }
     cleanPayload = { query: q };
+  } else if (action === "file_list") {
+    const p = String(payloadObj?.path || "DESKTOP").trim().slice(0, 420);
+    const pg = Math.max(0, parseInt(payloadObj?.page, 10) || 0);
+    cleanPayload = { path: p || "DESKTOP", page: pg };
+  } else if (action === "file_search") {
+    const q = sanitizeFileSearchQuery(payloadObj?.query);
+    if (q.length < 2) {
+      return { ok: false, error: "Kata kunci pencarian file minimal 2 karakter." };
+    }
+    const root = String(payloadObj?.root || "USER").trim().slice(0, 420);
+    cleanPayload = { root: root || "USER", query: q };
+  } else if (action === "file_upload") {
+    const p = String(payloadObj?.path || "").trim().slice(0, 500);
+    if (!p) {
+      return { ok: false, error: "Lokasi file tidak valid." };
+    }
+    cleanPayload = { path: p, name: sanitizeFileName(payloadObj?.name || "file_laptop", "file_laptop") };
+  } else if (action === "file_download") {
+    const fileId = String(payloadObj?.fileId || "").trim().slice(0, 200);
+    if (!fileId) {
+      return { ok: false, error: "ID file Telegram tidak valid." };
+    }
+    const destDir = String(payloadObj?.destDir || "DESKTOP").trim().slice(0, 420);
+    const destCode = String(payloadObj?.destCode || "").trim().slice(0, 16);
+    const fileName = sanitizeFileName(payloadObj?.fileName || "file_telegram", "file_telegram");
+    cleanPayload = { destDir: destDir || "DESKTOP", destCode, fileName, fileId };
   }
 
   const dev = await getLaptopDevice(env, deviceId);
@@ -412,8 +460,9 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
         try { parsedPayload = JSON.parse(cmd.payload); } catch { parsedPayload = null; }
       }
       const agentVer = Number(body.agentVer || 1);
-      if (cmd.action === "sys_health" && agentVer < 2) {
-        dispatchedCmd = { id: cmd.id, action: "driver_scan", payload: { mode: "sys_health" } };
+      const compatV1Actions = ["sys_health", "file_list", "file_search", "file_upload", "file_download"];
+      if (compatV1Actions.includes(cmd.action) && agentVer < 2) {
+        dispatchedCmd = { id: cmd.id, action: "driver_scan", payload: { mode: cmd.action, data: parsedPayload } };
       } else {
         dispatchedCmd = { id: cmd.id, action: cmd.action, payload: parsedPayload };
       }
@@ -525,62 +574,79 @@ export async function handleLaptopAck(request, env) {
     const dev = await env.DB.prepare("SELECT hostname FROM laptop_devices WHERE device_id = ?")
       .bind(cmd.device_id).first().catch(() => null);
     const devName = dev?.hostname || cmd.device_id;
-    const icon = status === "DONE" ? "✅" : "⚠️";
-    let statusText = status === "DONE"
-      ? `${icon} *${actionLabel(cmd.action)} Selesai!*\n\n` +
-        `• 💻 *Laptop:* \`${escapeMd(devName)}\`\n` +
-        `• 🕒 *Waktu:* ${timeWib} WIB\n` +
-        (message ? `\n${escapeMd(message)}` : "")
-      : `${icon} *Gagal Menjalankan ${actionLabel(cmd.action)}*\n\n` +
-        `• 💻 *Laptop:* \`${escapeMd(devName)}\`\n` +
-        `• Keterangan: ${escapeMd(message || "Kesalahan sistem Windows")}`;
 
-    const ackKb = [];
+    if (status === "DONE" && cmd.action === "file_list" && body.fileList) {
+      await sendFileListTelegramResult(env, cmd.requested_by, cmd.device_id, devName, body.fileList).catch(() => {});
+    } else if (status === "DONE" && cmd.action === "file_search" && body.fileSearch) {
+      await sendFileSearchTelegramResult(env, cmd.requested_by, cmd.device_id, devName, body.fileSearch).catch(() => {});
+    } else {
+      const icon = status === "DONE" ? "✅" : "⚠️";
+      let statusText = status === "DONE"
+        ? `${icon} *${actionLabel(cmd.action)} Selesai!*\n\n` +
+          `• 💻 *Laptop:* \`${escapeMd(devName)}\`\n` +
+          `• 🕒 *Waktu:* ${timeWib} WIB\n` +
+          (message ? `\n${escapeMd(message)}` : "")
+        : `${icon} *Gagal Menjalankan ${actionLabel(cmd.action)}*\n\n` +
+          `• 💻 *Laptop:* \`${escapeMd(devName)}\`\n` +
+          `• Keterangan: ${escapeMd(message || "Kesalahan sistem Windows")}`;
 
-    // Jika hasil pencarian aplikasi WinGet, simpan ke cache pendek & buat tombol klik langsung
-    if (status === "DONE" && cmd.action === "app_search" && Array.isArray(body.searchResults)) {
-      const results = body.searchResults.filter(r => r && isValidWingetId(String(r.id || ""))).slice(0, 6);
-      if (results.length > 0) {
-        await env.DB.prepare("DELETE FROM laptop_search_cache WHERE created_at_ms < ?")
-          .bind(now - 24 * 60 * 60 * 1000).run().catch(() => {});
-        const lines = [];
-        for (let i = 0; i < results.length; i++) {
-          const item = results[i];
-          const pkgId = String(item.id).trim();
-          const pkgName = String(item.name || pkgId).trim().slice(0, 42);
-          const pkgVer = String(item.version || "").trim().slice(0, 20);
-          const code = crypto.randomUUID().replace(/-/g, "").slice(0, 8);
-          await env.DB.prepare(
-            "INSERT OR REPLACE INTO laptop_search_cache (code, device_id, pkg_id, pkg_name, created_at_ms) VALUES (?, ?, ?, ?, ?)"
-          ).bind(code, cmd.device_id, pkgId, pkgName, now).run().catch(() => {});
-          lines.push(`${i + 1}. *${escapeMd(pkgName)}* (\`${escapeMd(pkgId)}\`${pkgVer ? ` v${escapeMd(pkgVer)}` : ""})`);
-          ackKb.push([{ text: `📥 Pasang ${pkgName.slice(0, 34)}`, callback_data: `laptop_si_${code}` }]);
+      const ackKb = [];
+
+      // Jika hasil pencarian aplikasi WinGet, simpan ke cache pendek & buat tombol klik langsung
+      if (status === "DONE" && cmd.action === "app_search" && Array.isArray(body.searchResults)) {
+        const results = body.searchResults.filter(r => r && isValidWingetId(String(r.id || ""))).slice(0, 6);
+        if (results.length > 0) {
+          await env.DB.prepare("DELETE FROM laptop_search_cache WHERE created_at_ms < ?")
+            .bind(now - 24 * 60 * 60 * 1000).run().catch(() => {});
+          const lines = [];
+          for (let i = 0; i < results.length; i++) {
+            const item = results[i];
+            const pkgId = String(item.id).trim();
+            const pkgName = String(item.name || pkgId).trim().slice(0, 42);
+            const pkgVer = String(item.version || "").trim().slice(0, 20);
+            const code = crypto.randomUUID().replace(/-/g, "").slice(0, 8);
+            await env.DB.prepare(
+              "INSERT OR REPLACE INTO laptop_search_cache (code, device_id, pkg_id, pkg_name, created_at_ms) VALUES (?, ?, ?, ?, ?)"
+            ).bind(code, cmd.device_id, pkgId, pkgName, now).run().catch(() => {});
+            lines.push(`${i + 1}. *${escapeMd(pkgName)}* (\`${escapeMd(pkgId)}\`${pkgVer ? ` v${escapeMd(pkgVer)}` : ""})`);
+            ackKb.push([{ text: `📥 Pasang ${pkgName.slice(0, 34)}`, callback_data: `laptop_si_${code}` }]);
+          }
+          statusText =
+            `🔍 *Hasil Pencarian WinGet di* \`${escapeMd(devName)}\`\n` +
+            `Kata kunci: \`${escapeMd(body.searchQuery || "")}\`\n\n` +
+            lines.join("\n") +
+            `\n\nTekan salah satu tombol di bawah untuk langsung memasang di laptop:`;
         }
-        statusText =
-          `🔍 *Hasil Pencarian WinGet di* \`${escapeMd(devName)}\`\n` +
-          `Kata kunci: \`${escapeMd(body.searchQuery || "")}\`\n\n` +
-          lines.join("\n") +
-          `\n\nTekan salah satu tombol di bawah untuk langsung memasang di laptop:`;
+        ackKb.push([{ text: "🔍 Cari Aplikasi Lain", callback_data: `laptop_srch_${cmd.device_id}` }]);
+      } else if (status === "DONE" && cmd.action === "file_download") {
+        let dlPayload = {};
+        try { dlPayload = JSON.parse(cmd.payload || "{}"); } catch {}
+        if (dlPayload.destCode) {
+          ackKb.push([
+            { text: "📤 Kirim File Lagi", callback_data: `laptop_fp_${dlPayload.destCode}` },
+            { text: "📂 Lihat Isi Folder", callback_data: `laptop_fd_${dlPayload.destCode}_0` }
+          ]);
+        }
+        ackKb.push([{ text: "📁 Beranda File Manager", callback_data: `laptop_fm_${cmd.device_id}` }]);
+      } else if (status === "DONE" && cmd.action === "sys_health") {
+        ackKb.push([
+          { text: "🔄 Cek Ulang Kondisi", callback_data: `laptop_hlth_${cmd.device_id}` },
+          { text: "🧩 Driver & Update", callback_data: `laptop_drv_${cmd.device_id}` }
+        ]);
+      } else if (status === "DONE" && cmd.action === "driver_scan" && Number(body.driverCount || 0) > 0) {
+        ackKb.push([{ text: `⬇️ Pasang Semua (${body.driverCount} Driver)`, callback_data: `laptop_drvupd_${cmd.device_id}` }]);
+      } else if (status === "DONE" && cmd.action === "shield") {
+        ackKb.push([{ text: "🔓 Buka Kunci Sekarang", callback_data: `laptop_act_unlock_${cmd.device_id}` }]);
+      } else if (status === "DONE" && cmd.action === "unlock") {
+        ackKb.push([{ text: "🛡️ Kunci Layar Lagi", callback_data: `laptop_act_shield_${cmd.device_id}` }]);
       }
-      ackKb.push([{ text: "🔍 Cari Aplikasi Lain", callback_data: `laptop_srch_${cmd.device_id}` }]);
-    } else if (status === "DONE" && cmd.action === "sys_health") {
-      ackKb.push([
-        { text: "🔄 Cek Ulang Kondisi", callback_data: `laptop_hlth_${cmd.device_id}` },
-        { text: "🧩 Driver & Update", callback_data: `laptop_drv_${cmd.device_id}` }
-      ]);
-    } else if (status === "DONE" && cmd.action === "driver_scan" && Number(body.driverCount || 0) > 0) {
-      ackKb.push([{ text: `⬇️ Pasang Semua (${body.driverCount} Driver)`, callback_data: `laptop_drvupd_${cmd.device_id}` }]);
-    } else if (status === "DONE" && cmd.action === "shield") {
-      ackKb.push([{ text: "🔓 Buka Kunci Sekarang", callback_data: `laptop_act_unlock_${cmd.device_id}` }]);
-    } else if (status === "DONE" && cmd.action === "unlock") {
-      ackKb.push([{ text: "🛡️ Kunci Layar Lagi", callback_data: `laptop_act_shield_${cmd.device_id}` }]);
-    }
 
-    ackKb.push([{ text: "💻 Menu Kunci & Aplikasi Laptop", callback_data: "menu_admin_laptop" }]);
-    await sendText(env, cmd.requested_by, statusText, {
-      parse_mode: "Markdown",
-      reply_markup: { inline_keyboard: ackKb }
-    }).catch(() => {});
+      ackKb.push([{ text: "💻 Menu Kunci & Aplikasi Laptop", callback_data: "menu_admin_laptop" }]);
+      await sendText(env, cmd.requested_by, statusText, {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: ackKb }
+      }).catch(() => {});
+    }
   }
 
   return new Response(JSON.stringify({ ok: true, status }), {
@@ -1186,7 +1252,8 @@ export async function sendAdminLaptopMenu(env, chatId) {
       "• 🔒 *Lock Windows*, 💤 *Sleep*, & ⏻ *Shutdown*\n" +
       "• 📦 *Install Aplikasi 1-Klik & Cari Bebas* (WinGet resmi)\n" +
       "• 🧩 *Update Driver Resmi & Update Semua Aplikasi*\n" +
-      "• 📊 *Cek Kondisi Laptop Lengkap* (CPU, RAM, SSD/SMART, Baterai, Suhu, Wi-Fi, Defender)\n\n" +
+      "• 📊 *Cek Kondisi Laptop Lengkap* (CPU, RAM, SSD/SMART, Baterai, Suhu, Wi-Fi, Defender)\n" +
+      "• 📁 *Transfer File 2 Arah* (Laptop ↔ Telegram, jelajah folder/drive & kirim/ambil file)\n\n" +
       "Tekan tombol *📥 Pasang di Windows 10* di bawah untuk mendapatkan 1 baris perintah instalasi otomatis.";
   } else {
     for (let i = 0; i < devices.length; i++) {
@@ -1207,7 +1274,8 @@ export async function sendAdminLaptopMenu(env, chatId) {
 
       const prefix = devices.length > 1 ? `${d.hostname.slice(0, 9)}: ` : "";
       kb.push([
-        { text: `📊 ${prefix}Cek Kondisi Laptop`, callback_data: `laptop_hlth_${d.device_id}` }
+        { text: `📊 ${prefix}Cek Kondisi`, callback_data: `laptop_hlth_${d.device_id}` },
+        { text: `📁 ${prefix}Transfer File`, callback_data: `laptop_fm_${d.device_id}` }
       ]);
       kb.push([
         { text: `🛡️ ${prefix}Kunci Layar`, callback_data: `laptop_act_shield_${d.device_id}` },
@@ -1748,6 +1816,178 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
     return true;
   }
 
+  // --- FILE MANAGER 2 ARAH (LAPTOP <-> TELEGRAM) ---
+  if (data.startsWith("laptop_fm_")) {
+    const devId = data.slice("laptop_fm_".length);
+    const dev = await getLaptopDevice(env, devId);
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    await answerCallback(env, query.id, "Membuka File Manager...");
+    await sendLaptopFileManagerHome(env, chatId, dev);
+    return true;
+  }
+
+  // Pintasan folder cepat / cari file (laptop_fq_<shortcut>_<devId>)
+  if (data.startsWith("laptop_fq_")) {
+    const rest = data.slice("laptop_fq_".length);
+    const sep = rest.indexOf("_");
+    const sc = sep > 0 ? rest.slice(0, sep) : "";
+    const devId = sep > 0 ? rest.slice(sep + 1) : "";
+    const dev = await getLaptopDevice(env, devId);
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    if (sc === "fnd") {
+      await env.DB.prepare(
+        "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+      ).bind(`admin_state_${userId}`, `awaiting_laptop_fsearch_DEV:${devId}`).run();
+      await answerCallback(env, query.id, "Ketik nama file yang dicari...");
+      await sendText(env, chatId,
+        `🔍 *Cari File di* \`${escapeMd(dev.hostname)}\`\n\n` +
+        `Ketik *nama atau ekstensi file* yang ingin dicari di Desktop, Documents & Downloads (contoh: \`dapodik\`, \`raport\`, \`.pdf\`, \`surat\`).\n\n` +
+        `_Ketik \`/cancel\` untuk batal._`,
+        { parse_mode: "Markdown" }
+      );
+      return true;
+    }
+    const scMap = { dsk: "DESKTOP", doc: "DOCUMENTS", dl: "DOWNLOADS", pic: "PICTURES", drv: "DRIVES" };
+    const targetPath = scMap[sc];
+    if (!targetPath) {
+      await answerCallback(env, query.id, "Pintasan tidak dikenali", true);
+      return true;
+    }
+    await answerCallback(env, query.id, `Membuka ${targetPath}...`);
+    const res = await queueLaptopCommand(env, devId, "file_list", chatId, { path: targetPath, page: 0 });
+    if (!res.ok) {
+      await sendText(env, chatId, `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+      return true;
+    }
+    await sendText(env, chatId, `📂 *Membuka ${targetPath}* di \`${escapeMd(res.device.hostname)}\`...\n⏳ Tunggu ~3–8 detik.`, { parse_mode: "Markdown" });
+    return true;
+  }
+
+  // Pintasan kirim file Telegram -> Laptop (laptop_fup_<dsk|dl>_<devId>)
+  if (data.startsWith("laptop_fup_")) {
+    const rest = data.slice("laptop_fup_".length);
+    const sep = rest.indexOf("_");
+    const sc = sep > 0 ? rest.slice(0, sep) : "";
+    const devId = sep > 0 ? rest.slice(sep + 1) : "";
+    const dev = await getLaptopDevice(env, devId);
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    const destSpec = sc === "dl" ? "DOWNLOADS" : "DESKTOP";
+    const destLabel = sc === "dl" ? "Downloads" : "Desktop";
+    const code = await cacheLaptopPath(env, devId, destSpec, 1, destLabel);
+    await env.DB.prepare(
+      "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+    ).bind(`admin_state_${userId}`, `awaiting_laptop_upload_${code}`).run();
+    await answerCallback(env, query.id, `Siap menerima file untuk ${destLabel}`);
+    await sendText(env, chatId,
+      `📤 *Kirim File dari Telegram → Laptop*\n\n` +
+      `• 💻 *Target:* \`${escapeMd(dev.hostname)}\`\n` +
+      `• 📂 *Folder Tujuan:* \`${destLabel}\`\n\n` +
+      `Silakan langsung *kirim/lampirkan file* (Dokumen, Foto, Video, atau Audio — maks. *20 MB*) di chat ini.\n` +
+      `_Ketik \`/cancel\` untuk membatalkan._`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  // Buka folder dari cache (laptop_fd_<code>_<page>)
+  if (data.startsWith("laptop_fd_")) {
+    const rest = data.slice("laptop_fd_".length);
+    const sep = rest.lastIndexOf("_");
+    const code = sep > 0 ? rest.slice(0, sep) : rest;
+    const page = sep > 0 ? Math.max(0, parseInt(rest.slice(sep + 1), 10) || 0) : 0;
+    const cached = await getCachedLaptopPath(env, code);
+    if (!cached) {
+      await answerCallback(env, query.id, "Sesi folder kedaluwarsa, buka ulang File Manager.", true);
+      return true;
+    }
+    await answerCallback(env, query.id, "Membuka folder...");
+    const res = await queueLaptopCommand(env, cached.device_id, "file_list", chatId, { path: cached.path, page });
+    if (!res.ok) {
+      await sendText(env, chatId, `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+      return true;
+    }
+    await sendText(env, chatId, `📂 *Memuat isi folder* \`${escapeMd(cached.name)}\`...`, { parse_mode: "Markdown" });
+    return true;
+  }
+
+  // Ambil file dari Laptop -> Telegram (laptop_fg_<code>)
+  if (data.startsWith("laptop_fg_")) {
+    const code = data.slice("laptop_fg_".length);
+    const cached = await getCachedLaptopPath(env, code);
+    if (!cached) {
+      await answerCallback(env, query.id, "Sesi file kedaluwarsa, silakan buka ulang folder.", true);
+      return true;
+    }
+    await answerCallback(env, query.id, `Mengambil ${cached.name}...`);
+    const res = await queueLaptopCommand(env, cached.device_id, "file_upload", chatId, { path: cached.path, name: cached.name });
+    if (!res.ok) {
+      await sendText(env, chatId, `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+      return true;
+    }
+    await sendText(env, chatId,
+      `📥 *Mengambil File dari Laptop...*\n\n` +
+      `• 💻 *Laptop:* \`${escapeMd(res.device.hostname)}\`\n` +
+      `• 📄 *File:* \`${escapeMd(cached.name)}\`\n` +
+      `• ⏳ File akan langsung dikirim ke chat ini begitu unggahan selesai.`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  // Kirim file dari Telegram -> folder cached di Laptop (laptop_fp_<code>)
+  if (data.startsWith("laptop_fp_")) {
+    const code = data.slice("laptop_fp_".length);
+    const cached = await getCachedLaptopPath(env, code);
+    if (!cached) {
+      await answerCallback(env, query.id, "Sesi folder kedaluwarsa, silakan buka ulang folder.", true);
+      return true;
+    }
+    const dev = await getLaptopDevice(env, cached.device_id);
+    await env.DB.prepare(
+      "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+    ).bind(`admin_state_${userId}`, `awaiting_laptop_upload_${code}`).run();
+    await answerCallback(env, query.id, "Kirim file ke chat ini...");
+    await sendText(env, chatId,
+      `📤 *Kirim File dari Telegram → Laptop*\n\n` +
+      `• 💻 *Target:* \`${escapeMd(dev?.hostname || cached.device_id)}\`\n` +
+      `• 📂 *Folder Tujuan:* \`${escapeMd(cached.path)}\`\n\n` +
+      `Silakan langsung *kirim/lampirkan file* (Dokumen, Foto, Video, atau Audio — maks. *20 MB*) di chat ini.\n` +
+      `_Ketik \`/cancel\` untuk membatalkan._`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  // Cari file di dalam folder cached (laptop_fs_<code>)
+  if (data.startsWith("laptop_fs_")) {
+    const code = data.slice("laptop_fs_".length);
+    const cached = await getCachedLaptopPath(env, code);
+    if (!cached) {
+      await answerCallback(env, query.id, "Sesi folder kedaluwarsa, buka ulang File Manager.", true);
+      return true;
+    }
+    await env.DB.prepare(
+      "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+    ).bind(`admin_state_${userId}`, `awaiting_laptop_fsearch_PATH:${code}`).run();
+    await answerCallback(env, query.id, "Ketik kata kunci file...");
+    await sendText(env, chatId,
+      `🔍 *Cari File di Folder:* \`${escapeMd(cached.path)}\`\n\n` +
+      `Ketik *nama atau ekstensi file* yang ingin dicari (contoh: \`dapodik\`, \`.xlsx\`, \`.pdf\`).\n` +
+      `_Ketik \`/cancel\` untuk membatalkan._`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
   if (data.startsWith("laptop_confirm_shutdown_")) {
     const devId = data.slice("laptop_confirm_shutdown_".length);
     const dev = await getLaptopDevice(env, devId);
@@ -1807,7 +2047,98 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
 }
 
 /**
- * Handler perintah teks /laptop [cek|shield|unlock|buka|lock|sleep|shutdown|apps|cari|install|driver|upgrade|setup|status]
+ * Handler input teks pencarian file (awaiting_laptop_fsearch_<DEV:devId|PATH:code>)
+ */
+export async function handleLaptopFileSearchInput(env, chatId, spec, rawQuery) {
+  const query = sanitizeFileSearchQuery(rawQuery);
+  if (query.length < 2) {
+    await sendText(env, chatId, "⚠️ Kata kunci minimal 2 karakter (contoh: `dapodik` atau `.pdf`).", { parse_mode: "Markdown" });
+    return;
+  }
+  let devId = "";
+  let root = "USER";
+  if (spec.startsWith("PATH:")) {
+    const cached = await getCachedLaptopPath(env, spec.slice("PATH:".length));
+    if (!cached) {
+      await sendText(env, chatId, "⚠️ Sesi folder sudah kedaluwarsa. Buka kembali `/laptop file`.", { parse_mode: "Markdown" });
+      return;
+    }
+    devId = cached.device_id;
+    root = cached.path;
+  } else {
+    devId = spec.startsWith("DEV:") ? spec.slice("DEV:".length) : spec;
+  }
+  const res = await queueLaptopCommand(env, devId, "file_search", chatId, { root, query });
+  if (!res.ok) {
+    await sendText(env, chatId, `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+    return;
+  }
+  await sendText(env, chatId,
+    `🔍 *Mencari file* \`${escapeMd(query)}\` *di* \`${escapeMd(res.device.hostname)}\`...\n⏳ Tunggu ~5–15 detik.`,
+    { parse_mode: "Markdown" }
+  );
+}
+
+/**
+ * Handler pengiriman file dari Telegram -> Laptop (awaiting_laptop_upload_<pathCode>)
+ * Return true jika pesan ditangani.
+ */
+export async function handleLaptopUploadMediaInput(env, chatId, userId, pathCode, message) {
+  const media = extractTelegramMediaInfo(message);
+  if (!media) {
+    await sendText(env, chatId,
+      "📤 Silakan *kirim/lampirkan file* (Dokumen, Foto, Video, atau Audio — maks. *20 MB*) untuk disimpan ke laptop, atau ketik `/cancel` untuk membatalkan.",
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+  if (media.fileSize > MAX_TG_TO_LAPTOP_BYTES) {
+    await sendText(env, chatId,
+      `⚠️ File *${escapeMd(media.fileName)}* terlalu besar (${formatBytes(media.fileSize)}).\nBatas maksimal pengiriman Telegram → Laptop adalah *20 MB* (ketentuan resmi Telegram Bot API).`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+  const cached = await getCachedLaptopPath(env, pathCode);
+  await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run().catch(() => {});
+  if (!cached) {
+    await sendText(env, chatId, "⚠️ Sesi folder tujuan sudah kedaluwarsa. Silakan pilih ulang lewat `/laptop file`.", { parse_mode: "Markdown" });
+    return true;
+  }
+  const res = await queueLaptopCommand(env, cached.device_id, "file_download", chatId, {
+    destDir: cached.path,
+    destCode: cached.code,
+    fileName: media.fileName,
+    fileId: media.fileId
+  });
+  if (!res.ok) {
+    await sendText(env, chatId, `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+    return true;
+  }
+  await sendText(env, chatId,
+    `📤 *Mengirim ${media.kind} ke Laptop...*\n\n` +
+    `• 💻 *Target:* \`${escapeMd(res.device.hostname)}\`\n` +
+    `• 📄 *File:* \`${escapeMd(media.fileName)}\` (${formatBytes(media.fileSize)})\n` +
+    `• 📂 *Tujuan:* \`${escapeMd(cached.path)}\`\n` +
+    `• ⚡ Laptop akan mengunduh otomatis dalam ~3–15 detik lalu mengirim konfirmasi ke sini.`,
+    { parse_mode: "Markdown" }
+  );
+  return true;
+}
+
+/**
+ * Wrapper HTTP routes untuk src/index.js
+ */
+export async function handleLaptopFileUploadRoute(request, env) {
+  return handleLaptopFileUpload(request, env, verifyLaptopToken, ensureLaptopTables);
+}
+
+export async function handleLaptopFileDownloadRoute(request, env) {
+  return handleLaptopFileDownload(request, env, verifyLaptopToken, ensureLaptopTables);
+}
+
+/**
+ * Handler perintah teks /laptop [cek|file|carifile|shield|unlock|buka|lock|sleep|shutdown|apps|cari|install|driver|upgrade|setup|status]
  */
 export async function handleLaptopCommand(env, chatId, userId, text, admin, workerOrigin) {
   if (!admin) {
@@ -1841,6 +2172,18 @@ export async function handleLaptopCommand(env, chatId, userId, text, admin, work
     await sendText(env, chatId, res.ok
       ? `📊 *Memeriksa Seluruh Kondisi Laptop* \`${escapeMd(res.device.hostname)}\`...\n⏳ Laporan lengkap akan dikirim dalam ~5–15 detik.`
       : `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+    return;
+  }
+  if (["file", "files", "folder", "berkas", "transfer"].includes(sub)) {
+    await sendLaptopFileManagerHome(env, chatId, target);
+    return;
+  }
+  if (sub === "carifile" || sub === "findfile") {
+    if (!restArg) {
+      await sendText(env, chatId, "🔍 Contoh pemakaian: `/laptop carifile dapodik` atau `/laptop carifile .pdf`.", { parse_mode: "Markdown" });
+      return;
+    }
+    await handleLaptopFileSearchInput(env, chatId, `DEV:${target.device_id}`, restArg);
     return;
   }
   if (sub === "apps" || sub === "aplikasi") {
