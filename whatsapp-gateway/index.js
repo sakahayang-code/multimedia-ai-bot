@@ -479,6 +479,9 @@ class WhatsAppSession {
     this.lastSilentRefreshAt = 0;
     this.lastPresenceAt = 0;
     this.silentReconnect = false;
+    this.bufferFlushTimer = null;
+    this.bufferingSinceAt = 0;
+    this.bufferFlushCount = 0;
     this.missedPings = 0;
     this.pingInFlight = false;
 
@@ -514,6 +517,53 @@ class WhatsAppSession {
   }
 
   /**
+   * FIX UPSTREAM BUG @whiskeysockets/baileys@6.7.24 (Utils/event-buffer.js:90-99):
+   * ev.createBufferedFunction() mengaktifkan isBuffering = true setiap kali upsertMessage()
+   * dipanggil (mis. dari offlineNodeProcessor / handleNotification), tetapi blok finally{} tidak
+   * pernah memanggil flush() sehingga seluruh event messages.upsert tertahan selamanya di RAM!
+   * Guard ini otomatis memaksa ev.flush() bila buffer tertahan >= 1.5 detik saat sesi terhubung.
+   */
+  startBufferFlushGuard(myToken) {
+    this.stopBufferFlushGuard();
+    this.bufferingSinceAt = 0;
+    this.bufferFlushTimer = setInterval(() => {
+      if (myToken !== this.sockToken || !this.sock?.ev) {
+        this.stopBufferFlushGuard();
+        return;
+      }
+      try {
+        const isBuf = typeof this.sock.ev.isBuffering === "function" && this.sock.ev.isBuffering();
+        if (isBuf) {
+          const now = Date.now();
+          if (!this.bufferingSinceAt) {
+            this.bufferingSinceAt = now;
+          } else if (this.isConnected && (now - this.bufferingSinceAt) >= 1500) {
+            const flushed = typeof this.sock.ev.flush === "function" ? this.sock.ev.flush() : false;
+            this.bufferingSinceAt = 0;
+            if (flushed) {
+              this.bufferFlushCount = (this.bufferFlushCount || 0) + 1;
+              logger.info(
+                { session: this.id, flushCount: this.bufferFlushCount },
+                `⚡ [${this.name}] Anti-BufferStall: memaksa ev.flush() pada event buffer Baileys yang tertahan`
+              );
+            }
+          }
+        } else {
+          this.bufferingSinceAt = 0;
+        }
+      } catch {}
+    }, 1000);
+  }
+
+  stopBufferFlushGuard() {
+    if (this.bufferFlushTimer) {
+      clearInterval(this.bufferFlushTimer);
+      this.bufferFlushTimer = null;
+    }
+    this.bufferingSinceAt = 0;
+  }
+
+  /**
    * Pulihkan "Deaf Session" Baileys secara senyap (tanpa spam Telegram & tanpa hapus creds.json).
    * Jika mutex internal Baileys tetap macet setelah soft-refresh, lakukan clean process recycle
    * agar daemon.sh segera menyalakan ulang proses baru yang benar-benar bersih (<15 detik).
@@ -541,6 +591,7 @@ class WhatsAppSession {
     this.silentReconnect = true;
     this.pendingRawMessages = 0;
     this.stopKeepAlive();
+    this.stopBufferFlushGuard();
     this.isConnected = false;
     this.connectionStatus = "reconnecting";
     this.lastDisconnect = { statusCode: 408, message: `Anti-Deaf silent refresh (${reason})`, at: new Date().toISOString() };
@@ -741,6 +792,7 @@ class WhatsAppSession {
         logger: baileysLog,
         browser: browserSig,
         syncFullHistory: false, // JANGAN download riwayat lama agar stabil dan hemat RAM
+        shouldSyncHistoryMessage: () => false, // Matikan history sync buffer 20 detik agar SyncState langsung Online & tidak menjebak ev.buffer()
         markOnlineOnConnect: true, // Pastikan WhatsApp server mencatat status online
         keepAliveIntervalMs: 20000, // Ping Baileys WS setiap 20 detik agar koneksi TCP tidak putus
         connectTimeoutMs: 45000,
@@ -758,6 +810,9 @@ class WhatsAppSession {
         }
       });
 
+      // Aktifkan guard pemaksa ev.flush() (fix bug Baileys 6.7.24 event-buffer.js:97)
+      this.startBufferFlushGuard(myToken);
+
       // Detektor "Deaf Session" & deadlock messageMutex Baileys:
       // Pantau stanza mentah CB:message / CB:receipt / CB:notification langsung dari WebSocket
       // SEBELUM masuk ke messageMutex Baileys.
@@ -770,7 +825,10 @@ class WhatsAppSession {
           const ts = Date.now();
           this.lastRawMessageAt = ts;
           this.lastAnyServerPushAt = ts;
-          this.pendingRawMessages = (this.pendingRawMessages || 0) + 1;
+          // Hanya hitung pesan real-time online (bukan batch offline saat baru connect) sebagai indikator deadlock mutex
+          if (attrs.offline === undefined && this.connectedAt && (ts - this.connectedAt) > 15000) {
+            this.pendingRawMessages = (this.pendingRawMessages || 0) + 1;
+          }
           const encTypes = Array.isArray(node?.content)
             ? node.content.map(c => c?.tag === "enc" ? `enc:${c?.attrs?.type || "?"}` : String(c?.tag || "?")).slice(0, 6)
             : [];
@@ -864,6 +922,7 @@ class WhatsAppSession {
 
         if (connection === "close") {
           this.stopKeepAlive();
+          this.stopBufferFlushGuard();
           const statusCode = lastDisconnect?.error?.output?.statusCode;
           const errMessage = lastDisconnect?.error?.message || "";
           const isSaved = this.hasSavedSession();
@@ -1963,6 +2022,8 @@ app.get("/diag", requireSecret, (req, res) => {
       lastAnyServerPushAgoSec: s.lastAnyServerPushAt ? Math.round((now - s.lastAnyServerPushAt) / 1000) : null,
       pendingRawMessages: s.pendingRawMessages || 0,
       deafRecoveries: s.deafRecoveries || 0,
+      evIsBuffering: Boolean(s.sock?.ev?.isBuffering?.()),
+      bufferFlushCount: s.bufferFlushCount || 0,
       authStats: getSafeAuthStats(s.dir),
       lastDisconnect: s.lastDisconnect
     })),
@@ -4749,10 +4810,15 @@ const server = app.listen(PORT, () => {
             continue;
           }
 
-          // Anti-Deaf Tier A (Instan): Stanza mentah CB:message masuk di WebSocket, tapi messages.upsert tidak pernah terpanggil (>25d)
-          // Ini bukti 100% deadlock messageMutex / retryMutex Baileys.
+          // Anti-Deaf Tier A (Instan): Stanza mentah CB:message online masuk di WebSocket, tapi messages.upsert tidak pernah terpanggil (>25d)
+          // Pertama pastikan event buffer Baileys tidak sedang macet; bila sudah tidak buffering namun tetap macet, lakukan pemulihan.
           const lastUpsertOrConn = Math.max(s.lastInboundAt || 0, s.connectedAt || 0);
           if ((s.pendingRawMessages || 0) >= 2 && s.lastRawMessageAt && (now - lastUpsertOrConn) > 25000) {
+            if (typeof s.sock?.ev?.isBuffering === "function" && s.sock.ev.isBuffering()) {
+              s.sock.ev.flush();
+              s.bufferFlushCount = (s.bufferFlushCount || 0) + 1;
+              continue;
+            }
             const needRecycle = (s.deafRecoveries || 0) >= 1;
             s.triggerSilentDeafRecovery(needRecycle ? "raw_message_mutex_deadlock_persistent" : "raw_message_mutex_deadlock", needRecycle);
             continue;

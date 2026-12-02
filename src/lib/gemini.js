@@ -541,9 +541,9 @@ export async function askGemini(
   pushModel(fallbackModel);
   pushModel("gemini-3.8-flash");
   pushModel("gemini-3.5-flash-lite");
-  pushModel("gemini-3.7-flash");
-  pushModel("gemini-3.6-flash");
   pushModel("gemini-3.5-flash");
+  pushModel("gemini-3.6-flash");
+  pushModel("gemini-3.7-flash");
   // Model yang sedang cooldown tetap ditaruh di paling belakang sebagai cadangan terakhir
   for (const bm of deferredBadModels) candidateModels.push(bm);
 
