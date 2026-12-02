@@ -1284,13 +1284,15 @@ class WhatsAppSession {
           // karena Baileys akan mengirim ulang pesan yang sudah terdekripsi 1 detik kemudian dengan m.key.id yang SAMA!
           if (!m.message) {
             if (m.messageStubType === 2) {
-              this.stub2Count = (this.stub2Count || 0) + 1;
-              recordUpsert({ session: this.id, step: "ciphertext_stub_waiting_retry", id: m.key?.id, fromMe: Boolean(m.key?.fromMe), stub2Count: this.stub2Count });
+              if (evType === "notify") {
+                this.stub2Count = (this.stub2Count || 0) + 1;
+              }
+              recordUpsert({ session: this.id, step: "ciphertext_stub_waiting_retry", type: evType, id: m.key?.id, fromMe: Boolean(m.key?.fromMe), stub2Count: this.stub2Count || 0 });
               const now = Date.now();
-              if (this.stub2Count >= 6 && (!this.lastAutoRepairAt || (now - this.lastAutoRepairAt) > 600000)) {
+              if (evType === "notify" && this.stub2Count >= 10 && (!this.lastAutoRepairAt || (now - this.lastAutoRepairAt) > 1800000)) {
                 this.lastAutoRepairAt = now;
                 this.stub2Count = 0;
-                logger.warn({ session: this.id }, `[${this.name}] Terdeteksi 6x gagal dekripsi (stub2) berturut-turut, menjalankan auto-repair sesi Signal...`);
+                logger.warn({ session: this.id }, `[${this.name}] Terdeteksi 10x gagal dekripsi live (stub2) berturut-turut, menjalankan auto-repair sesi Signal...`);
                 this.cleanSessionKeys();
                 setTimeout(() => this.restart(), 1500);
               }
