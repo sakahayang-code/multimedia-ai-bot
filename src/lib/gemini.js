@@ -259,8 +259,10 @@ export async function validateGeminiKey(apiKey) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);
   try {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`;
-    const response = await fetch(url, { signal: controller.signal });
+    const response = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=5", {
+      headers: { "x-goog-api-key": key },
+      signal: controller.signal
+    });
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
       const message = data?.error?.message || `Google API error (${response.status})`;
@@ -504,12 +506,13 @@ export async function askGemini(
   const saveModelHealthToD1 = async (workingModel, badMap) => {
     try {
       if (!env.DB) return;
+      const nextWorking = workingModel === null ? "" : (workingModel || d1CachedModel || "");
       await env.DB.prepare(`
         INSERT INTO settings(key, value) VALUES('gemini_model_health', ?)
         ON CONFLICT(key) DO UPDATE SET value=excluded.value
       `).bind(JSON.stringify({
-        workingModel: workingModel || d1CachedModel || "",
-        verifiedAt: workingModel ? Date.now() : 0,
+        workingModel: nextWorking,
+        verifiedAt: nextWorking ? Date.now() : 0,
         badModels: badMap || d1BadModels
       })).run();
     } catch {}
@@ -548,7 +551,7 @@ export async function askGemini(
   for (const bm of deferredBadModels) candidateModels.push(bm);
 
   const startedAt = Date.now();
-  const MAX_TOTAL_BUDGET_MS = 26000;
+  const MAX_TOTAL_BUDGET_MS = 28000;
   const triedModels = new Set();
   let lastError;
   let healthDirty = false;
@@ -566,7 +569,7 @@ export async function askGemini(
 
       triedModels.add(modelName);
       const remaining = Math.max(7000, MAX_TOTAL_BUDGET_MS - elapsed);
-      const timeoutMs = Math.min(remaining, triedModels.size === 1 ? 12000 : 10000);
+      const timeoutMs = Math.min(remaining, triedModels.size === 1 ? 16000 : 10000);
 
       try {
         console.log(`Gemini request: ${modelName}, role: ${selectedRole.id}, timeout: ${timeoutMs}ms`);
@@ -632,7 +635,7 @@ export async function askGemini(
   }
 
   if (healthDirty) {
-    await saveModelHealthToD1("", d1BadModels);
+    await saveModelHealthToD1(null, d1BadModels);
   }
   throw lastError || new Error("Semua model AI sedang tidak tersedia.");
 }

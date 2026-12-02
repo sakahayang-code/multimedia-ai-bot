@@ -1416,7 +1416,8 @@ async function sendWaText(env, toPhone, text) {
         "Content-Type": "application/json",
         "x-gateway-secret": waConfig.secret || "multimedia-wa-secret-2026"
       },
-      body: JSON.stringify({ to: clean, text: String(text) })
+      body: JSON.stringify({ to: clean, text: String(text) }),
+      signal: AbortSignal.timeout(18000)
     });
     return res.ok;
   } catch (e) {
@@ -1466,7 +1467,8 @@ async function sendWaFile(env, toPhone, { url, base64, fileName, mimeType, capti
         fileName: fileName || "dokumen",
         mimeType: mimeType || "application/octet-stream",
         caption: caption || ""
-      })
+      }),
+      signal: AbortSignal.timeout(30000)
     });
     return res.ok;
   } catch (e) {
@@ -1753,7 +1755,8 @@ async function createDokuPaymentInvoice(env, params, workerOrigin) {
           "Request-Timestamp": requestTimestamp,
           "Signature": signature
         },
-        body: bodyJson
+        body: bodyJson,
+        signal: AbortSignal.timeout(12000)
       });
 
       const resData = await res.json().catch(() => ({}));
@@ -9369,9 +9372,10 @@ async function handleCallbackQuery(env, query) {
     try {
       const resp = await fetch(`${config.url.replace(/\/$/, "")}/update`, {
         method: "POST",
-        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" }
+        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" },
+        signal: AbortSignal.timeout(15000)
       });
-      const resJson = await resp.json();
+      const resJson = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
       if (resJson.ok) {
         await sendText(env, chatId,
           "✅ *Gateway WhatsApp Berhasil Diperbarui!*\n\nGateway di Termux telah mengunduh kode terbaru dan sedang memulai ulang proses.",
@@ -9414,9 +9418,10 @@ async function handleCallbackQuery(env, query) {
     try {
       const resp = await fetch(`${config.url.replace(/\/$/, "")}/repair`, {
         method: "POST",
-        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" }
+        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" },
+        signal: AbortSignal.timeout(15000)
       });
-      const resJson = await resp.json();
+      const resJson = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
       if (resJson.ok) {
         await sendText(env, chatId,
           "🛠️ *Sesi Enkripsi WhatsApp Berhasil Disegarkan!*\n\n" +
@@ -9518,6 +9523,11 @@ async function handleCallbackQuery(env, query) {
         lines.push(`• ${s.name || s.id}: ${s.connected ? "TERHUBUNG" : "TERPUTUS"} (${s.status})`);
         lines.push(`  HP: ${s.user?.phone || "-"} | Versi: ${s.waVersion || "-"} (${s.waVersionSource || "-"})`);
         lines.push(`  WS: ${s.wsReadyState ?? "-"} | Ping: ${s.lastPongAgoSec ?? "-"}d lalu | Inbound: ${s.lastInboundAgoSec ?? "-"}d lalu`);
+        if (s.offlineSync || s.ackStats) {
+          const os = s.offlineSync || {};
+          const ak = s.ackStats || {};
+          lines.push(`  Real-time: ${os.complete ? "AKTIF" : (os.draining ? `Menguras batch #${os.batchesSent || 1}` : "Siap")} | ACK: msg=${ak.msgAcked || 0} status=${ak.statusAcked || 0}`);
+        }
         if (s.lastDisconnect) {
           lines.push(`  Putus terakhir: ${s.lastDisconnect.message || "-"} (kode ${s.lastDisconnect.statusCode || "-"})`);
         }
@@ -15456,9 +15466,10 @@ async function handleMessage(env, message) {
     try {
       const resp = await fetch(`${config.url.replace(/\/$/, "")}/update`, {
         method: "POST",
-        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" }
+        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" },
+        signal: AbortSignal.timeout(15000)
       });
-      const resJson = await resp.json();
+      const resJson = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
       if (resJson.ok) {
         await sendText(env, chatId, "✅ *Gateway WhatsApp Berhasil Diperbarui!*\n\nGateway di Termux telah mengunduh kode terbaru dan sedang memulai ulang proses.");
       } else {
@@ -15488,9 +15499,10 @@ async function handleMessage(env, message) {
     try {
       const resp = await fetch(`${config.url.replace(/\/$/, "")}/repair`, {
         method: "POST",
-        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" }
+        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" },
+        signal: AbortSignal.timeout(15000)
       });
-      const resJson = await resp.json();
+      const resJson = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
       if (resJson.ok) {
         await sendText(env, chatId,
           "🛠️ *Sesi Enkripsi WhatsApp Berhasil Disegarkan!*\n\n" +
@@ -19477,9 +19489,10 @@ async function adminApi(request, env, pathname, url) {
             form.append("document", fileBlob, fileName);
             const tgRes = await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/sendDocument", {
               method: "POST",
-              body: form
+              body: form,
+              signal: AbortSignal.timeout(20000)
             });
-            const tgData = await tgRes.json();
+            const tgData = await tgRes.json().catch(() => ({}));
             if (tgData?.ok && tgData?.result?.document?.file_id) {
               telegramFileId = tgData.result.document.file_id;
             }
@@ -19598,12 +19611,14 @@ async function adminApi(request, env, pathname, url) {
         const safeName = arc.file_name.replace(/[/\\:*?"<>|\0]/g, "_").trim();
         const path = `archives/${encodeURIComponent(safeName)}`;
         let rawRes = await fetch(`https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/${path}`, {
-          headers: token ? { Authorization: `Bearer ${token}` } : {}
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          signal: AbortSignal.timeout(15000)
         });
         if (!rawRes.ok) {
           const legacyPath = `archives/${encodeURIComponent(arc.file_name.replace(/[^a-zA-Z0-9._-]/g, "_"))}`;
           rawRes = await fetch(`https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/${legacyPath}`, {
-            headers: token ? { Authorization: `Bearer ${token}` } : {}
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+            signal: AbortSignal.timeout(15000)
           });
         }
         if (rawRes.ok) {
@@ -20522,7 +20537,8 @@ export default {
           const safeName = fileName.replace(/[/\\:*?"<>|\0]/g, "_").trim();
           const path = `archives/${encodeURIComponent(safeName)}`;
           let rawRes = await fetch(`https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/${path}`, {
-            headers: token ? { Authorization: `Bearer ${token}` } : {}
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+            signal: AbortSignal.timeout(15000)
           });
           if (rawRes.ok) {
             const bytes = await rawRes.arrayBuffer();
@@ -20596,7 +20612,8 @@ export default {
             "x-gateway-secret": secretKey,
             "content-type": "application/json"
           },
-          body: JSON.stringify({ trigger: "worker_remote" })
+          body: JSON.stringify({ trigger: "worker_remote" }),
+          signal: AbortSignal.timeout(15000)
         });
         const resJson = await resp.json().catch(() => ({}));
         return json({ ok: resp.ok, status: resp.status, gatewayResponse: resJson });

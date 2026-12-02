@@ -50,8 +50,10 @@ export async function verifyTelegramBotToken(botToken) {
     return { ok: false, error: "Format token bot Telegram tidak valid. Format: 123456789:ABCdef..." };
   }
   try {
-    const res = await fetch(`https://api.telegram.org/bot${clean}/getMe`);
-    const data = await res.json();
+    const res = await fetch(`https://api.telegram.org/bot${clean}/getMe`, {
+      signal: AbortSignal.timeout(12000)
+    });
+    const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.ok) {
       return { ok: false, error: data.description || "Token bot tidak valid atau ditolak oleh Telegram." };
     }
@@ -84,9 +86,10 @@ export async function setTelegramBotWebhook(botToken, webhookUrl, secretToken) {
     const res = await fetch(`https://api.telegram.org/bot${cleanToken}/setWebhook`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(12000)
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.ok) {
       return { ok: false, error: data.description || "Gagal memasang webhook Telegram." };
     }
@@ -99,8 +102,10 @@ export async function setTelegramBotWebhook(botToken, webhookUrl, secretToken) {
 export async function deleteTelegramBotWebhook(botToken) {
   const cleanToken = String(botToken || "").trim();
   try {
-    const res = await fetch(`https://api.telegram.org/bot${cleanToken}/deleteWebhook?drop_pending_updates=true`);
-    const data = await res.json();
+    const res = await fetch(`https://api.telegram.org/bot${cleanToken}/deleteWebhook?drop_pending_updates=true`, {
+      signal: AbortSignal.timeout(12000)
+    });
+    const data = await res.json().catch(() => ({}));
     return { ok: Boolean(data.ok), description: data.description };
   } catch (err) {
     return { ok: false, error: err.message };
@@ -158,7 +163,7 @@ export async function registerManagedBot(env, data, workerOrigin) {
   const botTitle = String(data.botTitle || tgBot.firstName || `@${tgBot.username}`).trim();
   const systemPrompt = String(data.systemPrompt || `Anda adalah ${botTitle}, asisten AI berbahasa Indonesia yang ramah, profesional, dan membantu.`).trim();
   const greetingMessage = String(data.greetingMessage || "").trim();
-  const dailyQuota = Math.max(1, parseInt(data.dailyQuota || 30, 10));
+  const dailyQuota = Math.max(1, parseInt(data.dailyQuota, 10) || 30);
   const customGeminiKey = String(data.customGeminiKey || "").trim();
   const ownerId = String(data.ownerId || "admin").trim();
   const webhookSecret = crypto.randomUUID().replace(/-/g, "");
@@ -209,7 +214,9 @@ export async function updateManagedBot(env, botId, updates) {
   const botTitle = updates.botTitle !== undefined ? String(updates.botTitle).trim() : bot.bot_title;
   const systemPrompt = updates.systemPrompt !== undefined ? String(updates.systemPrompt).trim() : bot.system_prompt;
   const greetingMessage = updates.greetingMessage !== undefined ? String(updates.greetingMessage).trim() : bot.greeting_message;
-  const dailyQuota = updates.dailyQuota !== undefined ? Math.max(1, parseInt(updates.dailyQuota, 10)) : bot.daily_quota;
+  const dailyQuota = updates.dailyQuota !== undefined
+    ? Math.max(1, parseInt(updates.dailyQuota, 10) || bot.daily_quota || 30)
+    : bot.daily_quota;
   const customGeminiKey = updates.customGeminiKey !== undefined ? String(updates.customGeminiKey).trim() : bot.custom_gemini_key;
 
   await env.DB.prepare(`

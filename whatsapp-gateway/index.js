@@ -41,6 +41,33 @@ const WORKER_WEBHOOK_URL = process.env.WORKER_WEBHOOK_URL || "https://multimedia
 
 const logger = pino({ level: process.env.LOG_LEVEL || "info" });
 
+// Saring dump internal libsignal ("Closing session: SessionEntry { rootKey: <Buffer...> }")
+// agar gateway.log tidak penuh oleh ratusan baris buffer kunci ratchet & tetap mudah dibaca.
+(function filterLibsignalConsoleNoise() {
+  const isSignalNoise = (args) => {
+    if (!args || args.length === 0) return false;
+    const first = typeof args[0] === "string" ? args[0] : "";
+    if (/^(?:Closing|Opening|Removing old closed|Migrating)\s+(?:open\s+)?session/i.test(first)) {
+      return true;
+    }
+    if (first.includes("SessionEntry")) return true;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a && typeof a === "object" && a.constructor && a.constructor.name === "SessionEntry") {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (const fnName of ["log", "info"]) {
+    const orig = console[fnName].bind(console);
+    console[fnName] = (...args) => {
+      if (isSignalNoise(args)) return;
+      return orig(...args);
+    };
+  }
+})();
+
 // Helper normalisasi base ID (hapus @s.whatsapp.net / @lid dan :device) agar perbandingan JID/LID selalu akurat
 function extractJidBase(jid) {
   if (!jid) return "";
@@ -484,6 +511,22 @@ class WhatsAppSession {
     this.bufferFlushCount = 0;
     this.missedPings = 0;
     this.pingInFlight = false;
+    // Pelacak protokol offline_batch (#2810) & ACK stanza (#2858 / #1910)
+    this.offlineDraining = false;
+    this.offlineComplete = false;
+    this.offlineBatchSent = 0;
+    this.offlineNodesInBatch = 0;
+    this.offlineTotalNodesSeen = 0;
+    this.lastOfflineNodeAt = 0;
+    this.offlinePreview = null;
+    this.offlineCompletedCount = null;
+    this.offlineBatchTimer = null;
+    this.pendingAckNodes = new Map();
+    this.statusAckedCount = 0;
+    this.msgAckedCount = 0;
+    this.poisonAckedCount = 0;
+    this.lastProbeAt = 0;
+    this.consecutiveProbeFails = 0;
 
     if (!fs.existsSync(this.dir)) {
       fs.mkdirSync(this.dir, { recursive: true });
@@ -564,6 +607,134 @@ class WhatsAppSession {
   }
 
   /**
+   * FIX UPSTREAM BUG @whiskeysockets/baileys (#2810 / waha#2349):
+   * Baileys hanya mengirim SATU kali <ib><offline_batch count="100"/></ib> saat menerima offline_preview.
+   * Jika antrean offline akun > 100 item (grup/status/receipt), server WhatsApp TIDAK PERNAH mengirim
+   * <ib><offline> dan menahan SEMUA pesan real-time di belakang antrean offline sampai reconnect berikutnya!
+   * Drainer ini terus meminta batch 100 berikutnya sampai server mengirim <ib><offline>.
+   */
+  startOfflineBatchDrainer(myToken) {
+    this.stopOfflineBatchDrainer();
+    this.offlineBatchTimer = setInterval(() => {
+      if (myToken !== this.sockToken || !this.sock || !this.offlineDraining || this.offlineComplete) {
+        this.stopOfflineBatchDrainer();
+        return;
+      }
+      if (!this.sock.ws?.isOpen) {
+        this.stopOfflineBatchDrainer();
+        return;
+      }
+      if (this.offlineBatchSent >= 50) {
+        this.offlineDraining = false;
+        this.stopOfflineBatchDrainer();
+        logger.warn({ session: this.id, batches: this.offlineBatchSent, seen: this.offlineTotalNodesSeen }, `⚠️ [${this.name}] Batas 50 batch offline tercapai, menghentikan drainer`);
+        return;
+      }
+      const quietMs = Date.now() - (this.lastOfflineNodeAt || 0);
+      const batchFullPause = this.offlineNodesInBatch >= 95 && quietMs >= 1200;
+      const idlePause = quietMs >= 4500;
+      if (batchFullPause || idlePause) {
+        this.offlineBatchSent += 1;
+        this.offlineNodesInBatch = 0;
+        this.lastOfflineNodeAt = Date.now();
+        logger.info(
+          { session: this.id, batch: this.offlineBatchSent, totalSeen: this.offlineTotalNodesSeen },
+          `📦 [${this.name}] Menguras antrean offline WhatsApp batch #${this.offlineBatchSent} (count=100)...`
+        );
+        if (typeof this.sock.sendNode === "function") {
+          this.sock.sendNode({
+            tag: "ib",
+            attrs: {},
+            content: [{ tag: "offline_batch", attrs: { count: "100" } }]
+          }).catch((err) => {
+            logger.warn({ session: this.id, err: err?.message }, `[${this.name}] Gagal mengirim offline_batch`);
+          });
+        }
+      }
+    }, 1500);
+  }
+
+  stopOfflineBatchDrainer() {
+    if (this.offlineBatchTimer) {
+      clearInterval(this.offlineBatchTimer);
+      this.offlineBatchTimer = null;
+    }
+  }
+
+  clearPendingAcks() {
+    if (!this.pendingAckNodes) return;
+    for (const entry of this.pendingAckNodes.values()) {
+      if (entry?.timer) clearTimeout(entry.timer);
+    }
+    this.pendingAckNodes.clear();
+  }
+
+  /**
+   * FIX UPSTREAM BUG @whiskeysockets/baileys@6.7.20-6.7.24 (#1910):
+   * Baileys menghapus sendMessageAck(node) dari jalur sukses handleMessage dan mengirim NACK error=487
+   * pada pesan offline "Key used already", sehingga server WA menahan pesan offline selamanya &
+   * memutus stream setiap 50 menit (Stream Errored (ack)).
+   */
+  ackMessageNode(msgId, reason = "decrypted") {
+    if (!msgId || !this.pendingAckNodes) return;
+    const entry = this.pendingAckNodes.get(msgId);
+    if (!entry || entry.acked) return;
+    entry.acked = true;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    this.pendingAckNodes.delete(msgId);
+    if (this.sock?.ws?.isOpen && typeof this.sock.sendMessageAck === "function") {
+      if (reason === "decrypted") {
+        this.msgAckedCount = (this.msgAckedCount || 0) + 1;
+      } else {
+        this.poisonAckedCount = (this.poisonAckedCount || 0) + 1;
+      }
+      this.sock.sendMessageAck(entry.node).catch((err) => {
+        logger.debug({ session: this.id, msgId, reason, err: err?.message }, "sendMessageAck warning");
+      });
+    }
+  }
+
+  trackMessageForAck(node, myToken) {
+    const attrs = node?.attrs || {};
+    const msgId = attrs.id;
+    const fromJid = String(attrs.from || "");
+    if (!msgId || !fromJid || fromJid === "status@broadcast") return;
+    const children = Array.isArray(node?.content) ? node.content : [];
+    const encChild = children.find(c => c?.tag === "enc");
+    // Baileys sudah mengirim ACK langsung untuk msmsg & unavailable tanpa enc
+    if (encChild && encChild.attrs?.type === "msmsg") return;
+    if (children.some(c => c?.tag === "unavailable") && !encChild) return;
+
+    const existing = this.pendingAckNodes.get(msgId);
+    if (existing?.timer) clearTimeout(existing.timer);
+
+    const isOffline = attrs.offline !== undefined;
+    // Pesan offline yang gagal dekripsi (Key used already / Invalid PreKey ID) segera di-ACK polos setelah 6d
+    // agar dibersihkan permanen dari antrean server WA; pesan live diberi waktu 25d untuk mekanisme retry E2EE.
+    const fallbackMs = isOffline ? 6000 : 25000;
+    const entry = {
+      node,
+      offline: isOffline,
+      acked: false,
+      at: Date.now(),
+      timer: setTimeout(() => {
+        if (myToken !== this.sockToken) return;
+        this.ackMessageNode(msgId, isOffline ? "offline_fallback" : "live_fallback");
+      }, fallbackMs)
+    };
+    this.pendingAckNodes.set(msgId, entry);
+    if (this.pendingAckNodes.size > 600) {
+      const oldestKey = this.pendingAckNodes.keys().next().value;
+      const oldest = this.pendingAckNodes.get(oldestKey);
+      if (oldest?.timer) clearTimeout(oldest.timer);
+      this.pendingAckNodes.delete(oldestKey);
+    }
+  }
+
+  /**
    * Pulihkan "Deaf Session" Baileys secara senyap (tanpa spam Telegram & tanpa hapus creds.json).
    * Jika mutex internal Baileys tetap macet setelah soft-refresh, lakukan clean process recycle
    * agar daemon.sh segera menyalakan ulang proses baru yang benar-benar bersih (<15 detik).
@@ -592,6 +763,8 @@ class WhatsAppSession {
     this.pendingRawMessages = 0;
     this.stopKeepAlive();
     this.stopBufferFlushGuard();
+    this.stopOfflineBatchDrainer();
+    this.clearPendingAcks();
     this.isConnected = false;
     this.connectionStatus = "reconnecting";
     this.lastDisconnect = { statusCode: 408, message: `Anti-Deaf silent refresh (${reason})`, at: new Date().toISOString() };
@@ -679,10 +852,14 @@ class WhatsAppSession {
    */
   async sendMessageSafe(targetJid, content, timeoutMs = 25000) {
     let lastErr = null;
+    // Hindari dynamic import('link-preview-js') pada pesan teks yang memuat URL (paket opsional tidak dipasang di Termux)
+    const safeContent = (content && typeof content === "object" && "text" in content && typeof content.linkPreview === "undefined")
+      ? { ...content, linkPreview: null }
+      : content;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         if (!this.sock) throw new Error("Socket WhatsApp belum aktif");
-        const sent = await withTimeout(this.sock.sendMessage(targetJid, content), timeoutMs, "sendMessage");
+        const sent = await withTimeout(this.sock.sendMessage(targetJid, safeContent), timeoutMs, "sendMessage");
         if (sent?.key?.id) {
           markBotOutbound(sent.key.id);
           if (sent.message) saveMessageToCache(sent.key.id, sent.message);
@@ -743,6 +920,17 @@ class WhatsAppSession {
     // Tutup socket lama agar tidak ada dua koneksi bersaing (penyebab QR tidak pernah muncul)
     const myToken = ++this.sockToken;
     this.lastStartAt = Date.now();
+    this.stopOfflineBatchDrainer();
+    this.clearPendingAcks();
+    this.offlineDraining = false;
+    this.offlineComplete = false;
+    this.offlineBatchSent = 0;
+    this.offlineNodesInBatch = 0;
+    this.offlineTotalNodesSeen = 0;
+    this.lastOfflineNodeAt = 0;
+    this.offlinePreview = null;
+    this.offlineCompletedCount = null;
+    this.consecutiveProbeFails = 0;
     if (this.sock) {
       try { this.sock.end(new Error("Replaced by new socket")); } catch {}
       this.sock = null;
@@ -793,6 +981,7 @@ class WhatsAppSession {
         browser: browserSig,
         syncFullHistory: false, // JANGAN download riwayat lama agar stabil dan hemat RAM
         shouldSyncHistoryMessage: () => false, // Matikan history sync buffer 20 detik agar SyncState langsung Online & tidak menjebak ev.buffer()
+        fireInitQueries: false, // Hindari fetchProps(protocol:2) yang selalu timeout 408 di Baileys 6.7.24 (#2477); fetchBlocklist+fetchPrivacySettings dijalankan manual saat open
         markOnlineOnConnect: true, // Pastikan WhatsApp server mencatat status online
         keepAliveIntervalMs: 20000, // Ping Baileys WS setiap 20 detik agar koneksi TCP tidak putus
         connectTimeoutMs: 45000,
@@ -813,10 +1002,70 @@ class WhatsAppSession {
       // Aktifkan guard pemaksa ev.flush() (fix bug Baileys 6.7.24 event-buffer.js:97)
       this.startBufferFlushGuard(myToken);
 
-      // Detektor "Deaf Session" & deadlock messageMutex Baileys:
-      // Pantau stanza mentah CB:message / CB:receipt / CB:notification langsung dari WebSocket
-      // SEBELUM masuk ke messageMutex Baileys.
+      // Lapisan Perbaikan Protokol WhatsApp Web 2026 & Detektor "Deaf Session":
+      // 1. Kuras seluruh antrean offline > 100 item via offline_batch (#2810 / waha#2349) agar live push terbuka.
+      // 2. ACK stanza top-level <status> (#2858) agar tidak menahan delivery & memutus stream tiap 50 menit.
+      // 3. Kembalikan <ack class="message"> untuk pesan terdekripsi & offline poison (#1910).
       if (this.sock.ws && typeof this.sock.ws.on === "function") {
+        this.sock.ws.on("frame", (frame) => {
+          if (myToken !== this.sockToken) return;
+          if (frame && typeof frame === "object" && !(frame instanceof Uint8Array) && frame.attrs && frame.attrs.offline !== undefined) {
+            this.lastOfflineNodeAt = Date.now();
+            this.offlineNodesInBatch = (this.offlineNodesInBatch || 0) + 1;
+            this.offlineTotalNodesSeen = (this.offlineTotalNodesSeen || 0) + 1;
+          }
+        });
+        this.sock.ws.on("CB:ib,,offline_preview", (node) => {
+          if (myToken !== this.sockToken) return;
+          const previewChild = Array.isArray(node?.content)
+            ? node.content.find(c => c?.tag === "offline_preview")
+            : null;
+          this.offlinePreview = previewChild?.attrs || {};
+          this.offlineDraining = true;
+          this.offlineComplete = false;
+          this.offlineBatchSent = 1; // Baileys sudah mengirim batch #1 bawaan
+          this.offlineNodesInBatch = 0;
+          this.offlineTotalNodesSeen = 0;
+          this.lastOfflineNodeAt = Date.now();
+          logger.info(
+            { session: this.id, preview: this.offlinePreview },
+            `📦 [${this.name}] Menerima offline_preview dari WhatsApp, memantau pengurasan antrean offline...`
+          );
+          this.startOfflineBatchDrainer(myToken);
+        });
+        this.sock.ws.on("CB:ib,,offline", (node) => {
+          if (myToken !== this.sockToken) return;
+          const offlineChild = Array.isArray(node?.content)
+            ? node.content.find(c => c?.tag === "offline")
+            : null;
+          const count = Number(offlineChild?.attrs?.count || 0);
+          this.offlineDraining = false;
+          this.offlineComplete = true;
+          this.offlineCompletedCount = count;
+          this.stopOfflineBatchDrainer();
+          this.lastAnyServerPushAt = Date.now();
+          logger.info(
+            { session: this.id, count, batches: this.offlineBatchSent, seen: this.offlineTotalNodesSeen },
+            `✅ [${this.name}] Antrean offline WhatsApp tuntas (${count} item, ${this.offlineBatchSent} batch) — jalur pesan real-time AKTIF!`
+          );
+          setTimeout(() => {
+            if (myToken === this.sockToken && this.sock?.ev?.isBuffering?.()) {
+              this.sock.ev.flush();
+              this.bufferFlushCount = (this.bufferFlushCount || 0) + 1;
+            }
+          }, 300);
+        });
+        // FIX Baileys #2858: ACK stanza <status> top-level agar server WA tidak membekukan aliran pesan & memutus koneksi tiap 50 menit
+        this.sock.ws.on("CB:status", (node) => {
+          if (myToken !== this.sockToken) return;
+          this.lastAnyServerPushAt = Date.now();
+          this.statusAckedCount = (this.statusAckedCount || 0) + 1;
+          if (typeof this.sock?.sendMessageAck === "function") {
+            this.sock.sendMessageAck(node).catch((err) => {
+              logger.debug({ session: this.id, err: err?.message }, "CB:status ack warning");
+            });
+          }
+        });
         this.sock.ws.on("CB:message", (node) => {
           if (myToken !== this.sockToken) return;
           const attrs = node?.attrs || {};
@@ -825,6 +1074,8 @@ class WhatsAppSession {
           const ts = Date.now();
           this.lastRawMessageAt = ts;
           this.lastAnyServerPushAt = ts;
+          // Lacak node pesan untuk pengiriman <ack class="message"> yang hilang di Baileys 6.7.24 (#1910)
+          this.trackMessageForAck(node, myToken);
           // Hanya hitung pesan real-time online (bukan batch offline saat baru connect) sebagai indikator deadlock mutex
           if (attrs.offline === undefined && this.connectedAt && (ts - this.connectedAt) > 15000) {
             this.pendingRawMessages = (this.pendingRawMessages || 0) + 1;
@@ -923,6 +1174,9 @@ class WhatsAppSession {
         if (connection === "close") {
           this.stopKeepAlive();
           this.stopBufferFlushGuard();
+          this.stopOfflineBatchDrainer();
+          this.clearPendingAcks();
+          this.offlineDraining = false;
           const statusCode = lastDisconnect?.error?.output?.statusCode;
           const errMessage = lastDisconnect?.error?.message || "";
           const isSaved = this.hasSavedSession();
@@ -1039,6 +1293,7 @@ class WhatsAppSession {
           this.connectedAt = nowOpen;
           this.lastAnyServerPushAt = nowOpen;
           this.pendingRawMessages = 0;
+          this.consecutiveProbeFails = 0;
           this.currentQr = null;
           this.currentQrBuffer = null;
           this.connectionStatus = "connected";
@@ -1046,6 +1301,12 @@ class WhatsAppSession {
           this.consecutive405 = 0;
           this.lastDisconnect = null;
           if (this.waVersion) lastGoodWaVersion = this.waVersion;
+
+          // Jalankan init queries yang valid (blocklist + privacy) tanpa fetchProps(protocol:2) yg selalu 408 (#2477)
+          Promise.allSettled([
+            typeof this.sock.fetchBlocklist === "function" ? withTimeout(this.sock.fetchBlocklist(), 10000, "fetchBlocklist") : null,
+            typeof this.sock.fetchPrivacySettings === "function" ? withTimeout(this.sock.fetchPrivacySettings(), 10000, "fetchPrivacySettings") : null
+          ]).catch(() => {});
 
           // Aktifkan presence keep-alive otomatis
           this.startKeepAlive();
@@ -1099,6 +1360,7 @@ class WhatsAppSession {
         this.missedPings = 0;
         this.pendingRawMessages = 0;
         this.deafRecoveries = 0;
+        this.consecutiveProbeFails = 0;
 
         const evType = upsertEvent?.type;
         const msgList = upsertEvent?.messages || [];
@@ -1121,6 +1383,10 @@ class WhatsAppSession {
 
         for (const m of msgList) {
           try {
+          // Segera kirim <ack class="message"> polos untuk setiap pesan yang berhasil didekripsi (#1910)
+          if (m.message && m.key?.id) {
+            this.ackMessageNode(m.key.id, "decrypted");
+          }
           const remoteBase = extractJidBase(m.key?.remoteJid);
           const altBase = extractJidBase(m.key?.remoteJidAlt);
           const selfIds = new Set(
@@ -1658,6 +1924,9 @@ class WhatsAppSession {
 
   async logout() {
     this.stopKeepAlive();
+    this.stopBufferFlushGuard();
+    this.stopOfflineBatchDrainer();
+    this.clearPendingAcks();
     await notifyWorker({
       event: "logged_out",
       session: this.id,
@@ -1681,6 +1950,9 @@ class WhatsAppSession {
 
   async restart() {
     this.stopKeepAlive();
+    this.stopBufferFlushGuard();
+    this.stopOfflineBatchDrainer();
+    this.clearPendingAcks();
     try {
       if (this.sock) this.sock.end(new Error("Manual restart"));
     } catch {}
@@ -1972,7 +2244,7 @@ app.get("/qr", requireSecret, async (req, res) => {
 });
 
 /**
- * Baca baris log terakhir untuk diagnostik gateway
+ * Baca baris log terakhir untuk diagnostik gateway (menyaring dump internal SessionEntry/Buffer agar bersih & aman)
  */
 app.get("/logs", requireSecret, (req, res) => {
   try {
@@ -1985,8 +2257,26 @@ app.get("/logs", requireSecret, (req, res) => {
     for (const p of possiblePaths) {
       if (fs.existsSync(p)) {
         const content = fs.readFileSync(p, "utf8");
-        const lines = content.trim().split("\n").slice(-maxLines).join("\n");
-        return res.type("text/plain").send(lines);
+        const rawLines = content.trim().split("\n");
+        const cleaned = [];
+        let skipSignalBlock = false;
+        for (const line of rawLines) {
+          if (/^(?:Closing|Opening|Removing old closed|Migrating)\s+(?:open\s+)?session:/i.test(line) || line.includes("SessionEntry {")) {
+            skipSignalBlock = true;
+            continue;
+          }
+          if (skipSignalBlock) {
+            if (line.trim() === "}") {
+              skipSignalBlock = false;
+            }
+            continue;
+          }
+          if (/<Buffer\s+[0-9a-f\s]+>/i.test(line) || /^\s*(?:privKey|pubKey|rootKey|baseKey|remoteIdentityKey|ephemeralKeyPair|pendingPreKey|currentRatchet|indexInfo|_chains):/i.test(line)) {
+            continue;
+          }
+          cleaned.push(line);
+        }
+        return res.type("text/plain").send(cleaned.slice(-maxLines).join("\n"));
       }
     }
     res.type("text/plain").send("Log file gateway.log belum tersedia.");
@@ -2026,6 +2316,20 @@ app.get("/diag", requireSecret, (req, res) => {
       deafRecoveries: s.deafRecoveries || 0,
       evIsBuffering: Boolean(s.sock?.ev?.isBuffering?.()),
       bufferFlushCount: s.bufferFlushCount || 0,
+      offlineSync: {
+        draining: Boolean(s.offlineDraining),
+        complete: Boolean(s.offlineComplete),
+        batchesSent: s.offlineBatchSent || 0,
+        totalNodesSeen: s.offlineTotalNodesSeen || 0,
+        completedCount: s.offlineCompletedCount,
+        preview: s.offlinePreview
+      },
+      ackStats: {
+        msgAcked: s.msgAckedCount || 0,
+        statusAcked: s.statusAckedCount || 0,
+        poisonAcked: s.poisonAckedCount || 0,
+        pendingAcks: s.pendingAckNodes ? s.pendingAckNodes.size : 0
+      },
       authStats: getSafeAuthStats(s.dir),
       lastDisconnect: s.lastDisconnect
     })),
@@ -2129,17 +2433,19 @@ app.post("/send-file", requireSecret, async (req, res) => {
 app.post("/update", requireSecret, async (req, res) => {
   try {
     const workerBase = WORKER_WEBHOOK_URL.replace(/\/whatsapp\/webhook.*$/, "");
-    const resp = await fetch(`${workerBase}/wa/files/index.js`);
+    const resp = await fetch(`${workerBase}/wa/files/index.js`, {
+      signal: AbortSignal.timeout(20000)
+    });
     if (!resp.ok) throw new Error(`HTTP ${resp.status} saat mengunduh update`);
     const newCode = await resp.text();
-    if (newCode && newCode.includes("@whiskeysockets/baileys")) {
+    if (newCode && newCode.length > 10000 && newCode.includes("@whiskeysockets/baileys")) {
       fs.writeFileSync(__filename, newCode, "utf8");
       res.json({ ok: true, message: "Gateway berhasil diperbarui! Memulai ulang proses..." });
       logger.info("Gateway index.js diperbarui dari worker. Memulai ulang...");
       setTimeout(() => process.exit(0), 1000);
       return;
     }
-    res.status(500).json({ ok: false, error: "Isi file update tidak valid" });
+    res.status(500).json({ ok: false, error: "Isi file update tidak valid atau terpotong" });
   } catch (err) {
     logger.error({ err: err.message }, "Gagal memperbarui gateway");
     res.status(500).json({ ok: false, error: err.message });
@@ -4826,24 +5132,51 @@ const server = app.listen(PORT, () => {
             continue;
           }
 
-          // Anti-Deaf Tier B (Aliran pesan senyap / Server ACK flow-control cutoff, Baileys #2491/#2908):
-          // Socket masih OPEN dan IQ ping masih sukses, namun server WA berhenti mengirim messages.upsert.
-          const sinceConnectedMs = now - (s.connectedAt || s.lastStartAt || now);
-          const inboundSilentMs = now - lastUpsertOrConn;
+          // Anti-Deaf Tier B1: Antrean offline_batch macet > 90 detik tanpa <ib><offline>
+          if (s.offlineDraining && !s.offlineComplete && s.lastOfflineNodeAt && (now - s.lastOfflineNodeAt) > 90000) {
+            s.triggerSilentDeafRecovery("offline_drain_stalled", false);
+            continue;
+          }
+
+          // Anti-Deaf Tier B2 (Active Liveness Probe — Baileys #2491):
+          // Bedakan "sepi tidak ada chat" vs "socket deaf/tuli" dengan probe ringan onWhatsApp(ownPhone)
+          // setiap 5 menit saat sunyi >= 3 menit (nol reconnect palsu di malam hari, pemulihan cepat jika tuli).
           const pushSilentMs = now - Math.max(s.lastAnyServerPushAt || 0, s.connectedAt || 0);
-          const sinceLastRefreshMs = now - (s.lastSilentRefreshAt || 0);
+          const ownPhone = s.connectedUser?.phone;
           if (
             s.hasSavedSession() &&
-            sinceConnectedMs >= 15 * 60 * 1000 &&
-            sinceLastRefreshMs >= 15 * 60 * 1000 &&
-            (pushSilentMs >= 20 * 60 * 1000 || inboundSilentMs >= 30 * 60 * 1000)
+            ownPhone &&
+            typeof s.sock?.onWhatsApp === "function" &&
+            pushSilentMs >= 3 * 60 * 1000 &&
+            (now - (s.lastProbeAt || 0)) >= 5 * 60 * 1000
           ) {
-            const hasBgPushWithoutUpsert = (s.lastAnyServerPushAt || 0) > ((s.lastInboundAt || 0) + 60000);
-            const needRecycle = (s.deafRecoveries || 0) >= 2 && process.uptime() >= 1800 && (hasBgPushWithoutUpsert || process.uptime() >= 4 * 3600);
-            const reason = pushSilentMs >= 20 * 60 * 1000
-              ? `no_server_push_${Math.round(pushSilentMs / 60000)}m`
-              : `no_upsert_${Math.round(inboundSilentMs / 60000)}m`;
-            s.triggerSilentDeafRecovery(reason, needRecycle);
+            s.lastProbeAt = now;
+            const probeToken = s.sockToken;
+            withTimeout(s.sock.onWhatsApp(ownPhone), 15000, "LivenessProbe")
+              .then(() => {
+                if (probeToken !== s.sockToken) return;
+                s.consecutiveProbeFails = 0;
+                s.lastPongAt = Date.now();
+                s.lastAnyServerPushAt = Date.now();
+              })
+              .catch((probeErr) => {
+                if (probeToken !== s.sockToken || !s.isConnected) return;
+                s.consecutiveProbeFails = (s.consecutiveProbeFails || 0) + 1;
+                logger.warn({ session: s.id, fails: s.consecutiveProbeFails, err: probeErr?.message }, `[${s.name}] Active liveness probe gagal (${s.consecutiveProbeFails}/2)`);
+                if (s.consecutiveProbeFails >= 2) {
+                  s.consecutiveProbeFails = 0;
+                  const needRecycle = (s.deafRecoveries || 0) >= 2 && process.uptime() >= 1800;
+                  s.triggerSilentDeafRecovery("active_liveness_probe_failed", needRecycle);
+                }
+              });
+          } else if (
+            s.hasSavedSession() &&
+            (now - (s.connectedAt || s.lastStartAt || now)) >= 45 * 60 * 1000 &&
+            (now - (s.lastSilentRefreshAt || 0)) >= 30 * 60 * 1000 &&
+            pushSilentMs >= 45 * 60 * 1000
+          ) {
+            const needRecycle = (s.deafRecoveries || 0) >= 2 && process.uptime() >= 3600;
+            s.triggerSilentDeafRecovery(`no_server_push_${Math.round(pushSilentMs / 60000)}m`, needRecycle);
           }
         } else if (s.hasSavedSession() && !s.reconnectTimer && (now - (s.lastStartAt || 0)) > 75000) {
           logger.warn({ session: s.id }, `🚨 [${s.name}] Watchdog mendeteksi sesi tersimpan tidak aktif >75 detik, menyambungkan ulang...`);

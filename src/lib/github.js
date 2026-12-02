@@ -24,16 +24,25 @@ export async function hasCustomGitHubToken(env) {
   return false;
 }
 
+function buildGhHeaders(token, extra = {}) {
+  const headers = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "Multimediatama-AI-Bot",
+    ...extra
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
 export async function validateGitHubToken(token, repo = "sakahayang-code/multimedia-ai-bot") {
   const clean = String(token || "").trim();
   if (clean.length < 10) return { ok: false, error: "Token GitHub terlalu pendek atau tidak valid." };
   try {
     const res = await fetch(`https://api.github.com/repos/${repo}`, {
-      headers: {
-        Authorization: `Bearer ${clean}`,
-        Accept: "application/vnd.github+json",
-        "User-Agent": "Multimediatama-AI-Bot"
-      }
+      headers: buildGhHeaders(clean),
+      signal: AbortSignal.timeout(12000)
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
@@ -67,11 +76,8 @@ export async function uploadFileToGitHub(env, { fileName, bytes, notes = "", rep
   let sha = null;
   try {
     const checkRes = await fetch(`https://api.github.com/repos/${repo}/contents/${encodedPath}?ref=${branch}`, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/vnd.github+json",
-        "User-Agent": "Multimediatama-AI-Bot"
-      }
+      headers: buildGhHeaders(token),
+      signal: AbortSignal.timeout(12000)
     });
     if (checkRes.ok) {
       const existing = await checkRes.json();
@@ -80,11 +86,8 @@ export async function uploadFileToGitHub(env, { fileName, bytes, notes = "", rep
       // Coba fallback ke sanitized underscore jika file lama
       const legacyPath = `archives/${encodeURIComponent(fileName.replace(/[^a-zA-Z0-9._-]/g, "_"))}`;
       const legacyRes = await fetch(`https://api.github.com/repos/${repo}/contents/${legacyPath}?ref=${branch}`, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/vnd.github+json",
-          "User-Agent": "Multimediatama-AI-Bot"
-        }
+        headers: buildGhHeaders(token),
+        signal: AbortSignal.timeout(12000)
       });
       if (legacyRes.ok) {
         const legacyExisting = await legacyRes.json();
@@ -93,19 +96,17 @@ export async function uploadFileToGitHub(env, { fileName, bytes, notes = "", rep
     }
   } catch {}
 
-  // 2. Encode bytes to base64
+  // 2. Encode bytes to base64 (aman untuk UTF-8 maupun binary ArrayBuffer/Uint8Array)
   let base64Content = "";
-  if (typeof bytes === "string") {
-    base64Content = btoa(bytes);
-  } else {
-    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    let binary = "";
-    const step = 0x8000;
-    for (let i = 0; i < u8.length; i += step) {
-      binary += String.fromCharCode(...u8.subarray(i, i + step));
-    }
-    base64Content = btoa(binary);
+  const u8 = typeof bytes === "string"
+    ? new TextEncoder().encode(bytes)
+    : (bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+  let binary = "";
+  const step = 0x8000;
+  for (let i = 0; i < u8.length; i += step) {
+    binary += String.fromCharCode(...u8.subarray(i, i + step));
   }
+  base64Content = btoa(binary);
 
   // 3. Commit / Upload ke GitHub
   const commitMsg = notes
@@ -121,13 +122,9 @@ export async function uploadFileToGitHub(env, { fileName, bytes, notes = "", rep
 
   const putRes = await fetch(`https://api.github.com/repos/${repo}/contents/${encodedPath}`, {
     method: "PUT",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: "application/vnd.github+json",
-      "Content-Type": "application/json",
-      "User-Agent": "Multimediatama-AI-Bot"
-    },
-    body: JSON.stringify(body)
+    headers: buildGhHeaders(token, { "Content-Type": "application/json" }),
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(20000)
   });
 
   const putData = await putRes.json().catch(() => ({}));
@@ -156,11 +153,8 @@ export async function deleteFileFromGitHub(env, { fileName, repo = "sakahayang-c
   let sha = null;
   try {
     let checkRes = await fetch(`https://api.github.com/repos/${repo}/contents/${encodedPath}?ref=${branch}`, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/vnd.github+json",
-        "User-Agent": "Multimediatama-AI-Bot"
-      }
+      headers: buildGhHeaders(token),
+      signal: AbortSignal.timeout(12000)
     });
     if (checkRes.ok) {
       const existing = await checkRes.json();
@@ -169,11 +163,8 @@ export async function deleteFileFromGitHub(env, { fileName, repo = "sakahayang-c
       // Fallback ke legacy name
       const legacyPath = `archives/${encodeURIComponent(fileName.replace(/[^a-zA-Z0-9._-]/g, "_"))}`;
       const legacyRes = await fetch(`https://api.github.com/repos/${repo}/contents/${legacyPath}?ref=${branch}`, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/vnd.github+json",
-          "User-Agent": "Multimediatama-AI-Bot"
-        }
+        headers: buildGhHeaders(token),
+        signal: AbortSignal.timeout(12000)
       });
       if (legacyRes.ok) {
         const legacyExisting = await legacyRes.json();
@@ -187,17 +178,13 @@ export async function deleteFileFromGitHub(env, { fileName, repo = "sakahayang-c
 
   const delRes = await fetch(`https://api.github.com/repos/${repo}/contents/${targetPath}`, {
     method: "DELETE",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: "application/vnd.github+json",
-      "Content-Type": "application/json",
-      "User-Agent": "Multimediatama-AI-Bot"
-    },
+    headers: buildGhHeaders(token, { "Content-Type": "application/json" }),
     body: JSON.stringify({
       message: `docs(archives): hapus ${safeName}`,
       sha,
       branch
-    })
+    }),
+    signal: AbortSignal.timeout(15000)
   });
 
   return { ok: delRes.ok };
@@ -214,11 +201,8 @@ export async function getGitHubFile(env, filePath, repo = "sakahayang-code/multi
   const encodedPath = cleanPath.split("/").map(encodeURIComponent).join("/");
   try {
     const res = await fetch(`https://api.github.com/repos/${repo}/contents/${encodedPath}?ref=${branch}`, {
-      headers: {
-        Authorization: token ? `Bearer ${token}` : undefined,
-        Accept: "application/vnd.github+json",
-        "User-Agent": "Multimediatama-AI-Bot"
-      }
+      headers: buildGhHeaders(token),
+      signal: AbortSignal.timeout(15000)
     });
 
     if (!res.ok) {
@@ -241,7 +225,8 @@ export async function getGitHubFile(env, filePath, repo = "sakahayang-code/multi
       }
     } else if (data.download_url) {
       const rawRes = await fetch(data.download_url, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {}
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal: AbortSignal.timeout(20000)
       });
       if (rawRes.ok) {
         bytes = new Uint8Array(await rawRes.arrayBuffer());
@@ -273,11 +258,8 @@ export async function listGitHubArchives(env, repo = "sakahayang-code/multimedia
   const token = await getActiveGitHubToken(env);
   try {
     const res = await fetch(`https://api.github.com/repos/${repo}/contents/archives?ref=${branch}`, {
-      headers: {
-        Authorization: token ? `Bearer ${token}` : undefined,
-        Accept: "application/vnd.github+json",
-        "User-Agent": "Multimediatama-AI-Bot"
-      }
+      headers: buildGhHeaders(token),
+      signal: AbortSignal.timeout(12000)
     });
     if (!res.ok) return [];
     const items = await res.json();
@@ -314,11 +296,8 @@ export async function searchGitHubRepoFiles(env, query, repo = "sakahayang-code/
     let repoMatches = [];
     if (cleanQuery.includes("/") || cleanQuery.includes(".") || cleanQuery.length >= 3) {
       const treeRes = await fetch(`https://api.github.com/repos/${repo}/git/trees/${branch}?recursive=1`, {
-        headers: {
-          Authorization: token ? `Bearer ${token}` : undefined,
-          Accept: "application/vnd.github+json",
-          "User-Agent": "Multimediatama-AI-Bot"
-        }
+        headers: buildGhHeaders(token),
+        signal: AbortSignal.timeout(15000)
       });
       if (treeRes.ok) {
         const treeData = await treeRes.json();
