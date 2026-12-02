@@ -183,6 +183,107 @@ function recordUpsert(info) {
   } catch {}
 }
 
+// Buffer diagnostik stanza CB:message mentah & warning/error internal Baileys (agar kegagalan dekripsi/mutex tidak pernah tersembunyi)
+const recentRawMessages = [];
+function recordRawMessage(info) {
+  try {
+    recentRawMessages.push({ time: new Date().toISOString(), ...info });
+    if (recentRawMessages.length > 20) recentRawMessages.shift();
+  } catch {}
+}
+
+const recentBaileysLogs = [];
+function recordBaileysLog(level, sessionId, args) {
+  try {
+    let msg = "";
+    let detail = "";
+    for (const a of args) {
+      if (typeof a === "string") {
+        msg = msg ? `${msg} ${a}` : a;
+      } else if (a && typeof a === "object") {
+        const errText = a?.err?.message || a?.error?.message || a?.message || "";
+        const code = a?.statusCode || a?.err?.output?.statusCode || a?.code || "";
+        const parts = [];
+        if (errText) parts.push(String(errText).slice(0, 140));
+        if (code) parts.push(`code=${code}`);
+        if (a?.key?.remoteJid) parts.push(`jid=${a.key.remoteJid}`);
+        if (a?.msgId) parts.push(`id=${a.msgId}`);
+        if (a?.node?.tag) parts.push(`tag=${a.node.tag}`);
+        if (parts.length > 0) detail = parts.join(" ");
+        else if (!msg) {
+          try { detail = JSON.stringify(a).slice(0, 160); } catch {}
+        }
+      }
+    }
+    const entry = { time: new Date().toISOString(), session: sessionId, level, msg: (msg || detail || "baileys").slice(0, 180), detail: (msg && detail) ? detail.slice(0, 180) : undefined };
+    recentBaileysLogs.push(entry);
+    if (recentBaileysLogs.length > 30) recentBaileysLogs.shift();
+    if (level === "error" || level === "fatal") {
+      logger.warn({ session: sessionId, baileysLevel: level, detail: entry.detail }, `[Baileys] ${entry.msg}`);
+    }
+  } catch {}
+}
+
+function createBaileysLogger(sessionId) {
+  const noop = () => {};
+  const make = (lvl = "warn") => {
+    const obj = {
+      level: lvl,
+      trace: noop,
+      debug: noop,
+      info: noop,
+      warn: (...args) => recordBaileysLog("warn", sessionId, args),
+      error: (...args) => recordBaileysLog("error", sessionId, args),
+      fatal: (...args) => recordBaileysLog("fatal", sessionId, args),
+      child: () => make(lvl)
+    };
+    return obj;
+  };
+  return make("warn");
+}
+
+function getBaileysPackageVersion() {
+  try {
+    const pkgPath = require.resolve("@whiskeysockets/baileys/package.json");
+    return JSON.parse(fs.readFileSync(pkgPath, "utf8")).version || null;
+  } catch {
+    return null;
+  }
+}
+
+function getSafeAuthStats(dir) {
+  try {
+    if (!fs.existsSync(dir)) return null;
+    const files = fs.readdirSync(dir);
+    const counts = { total: files.length, session: 0, senderKey: 0, preKey: 0, appStateKey: 0, appStateVer: 0, other: 0 };
+    for (const f of files) {
+      if (f.startsWith("session-")) counts.session++;
+      else if (f.startsWith("sender-key-")) counts.senderKey++;
+      else if (f.startsWith("pre-key-")) counts.preKey++;
+      else if (f.startsWith("app-state-sync-key-")) counts.appStateKey++;
+      else if (f.startsWith("app-state-sync-version-")) counts.appStateVer++;
+      else counts.other++;
+    }
+    let credsMeta = null;
+    const credsPath = path.join(dir, "creds.json");
+    if (fs.existsSync(credsPath)) {
+      const c = JSON.parse(fs.readFileSync(credsPath, "utf8"));
+      credsMeta = {
+        registered: Boolean(c.registered),
+        nextPreKeyId: c.nextPreKeyId ?? null,
+        firstUnuploadedPreKeyId: c.firstUnuploadedPreKeyId ?? null,
+        accountSyncCounter: c.accountSyncCounter ?? null,
+        processedHistoryCount: Array.isArray(c.processedHistoryMessages) ? c.processedHistoryMessages.length : 0,
+        lastAccountSyncTs: c.lastAccountSyncTimestamp ?? null,
+        hasMyAppStateKeyId: Boolean(c.myAppStateKeyId)
+      };
+    }
+    return { counts, credsMeta };
+  } catch {
+    return null;
+  }
+}
+
 // Deduplikasi ID pesan agar reconnect tidak pernah membalas pesan yang sama dua kali
 const processedMessageIds = new Set();
 function markMessageProcessed(msgId) {
@@ -226,7 +327,7 @@ async function notifyWorker(eventData) {
   if (!WORKER_WEBHOOK_URL) return { ok: false, _workerError: "WORKER_WEBHOOK_URL tidak dikonfigurasi" };
   const isPrivateMsg = eventData?.event === "message";
   const maxAttempts = isPrivateMsg ? 2 : 1;
-  const timeoutMs = isPrivateMsg ? 38000 : 20000;
+  const timeoutMs = isPrivateMsg ? 45000 : 20000;
   let lastErrMsg = "Worker tidak merespons";
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -628,15 +729,16 @@ class WhatsAppSession {
         ? Browsers.ubuntu("Chrome")
         : ["Ubuntu", "Chrome", "122.0.6261.111"];
 
+      const baileysLog = createBaileysLogger(this.id);
       this.sock = makeWASocket({
         version,
         auth: {
           creds: state.creds,
-          keys: makeCacheableSignalKeyStore(state.keys, logger)
+          keys: makeCacheableSignalKeyStore(state.keys, baileysLog)
         },
         msgRetryCounterCache,
         printQRInTerminal: false,
-        logger: pino({ level: "silent" }),
+        logger: baileysLog,
         browser: browserSig,
         syncFullHistory: false, // JANGAN download riwayat lama agar stabil dan hemat RAM
         markOnlineOnConnect: true, // Pastikan WhatsApp server mencatat status online
@@ -662,12 +764,26 @@ class WhatsAppSession {
       if (this.sock.ws && typeof this.sock.ws.on === "function") {
         this.sock.ws.on("CB:message", (node) => {
           if (myToken !== this.sockToken) return;
-          const fromJid = String(node?.attrs?.from || "");
+          const attrs = node?.attrs || {};
+          const fromJid = String(attrs.from || "");
           if (fromJid === "status@broadcast") return;
           const ts = Date.now();
           this.lastRawMessageAt = ts;
           this.lastAnyServerPushAt = ts;
           this.pendingRawMessages = (this.pendingRawMessages || 0) + 1;
+          const encTypes = Array.isArray(node?.content)
+            ? node.content.map(c => c?.tag === "enc" ? `enc:${c?.attrs?.type || "?"}` : String(c?.tag || "?")).slice(0, 6)
+            : [];
+          recordRawMessage({
+            session: this.id,
+            id: attrs.id || null,
+            from: fromJid || null,
+            participant: attrs.participant || null,
+            type: attrs.type || null,
+            offline: attrs.offline ?? null,
+            t: attrs.t || null,
+            children: encTypes
+          });
         });
         this.sock.ws.on("CB:receipt", () => {
           if (myToken !== this.sockToken) return;
@@ -1463,8 +1579,7 @@ class WhatsAppSession {
         if (file === "creds.json") continue;
         if (
           file.startsWith("session-") ||
-          file.startsWith("sender-key-") ||
-          file.startsWith("app-state-sync-key-")
+          file.startsWith("sender-key-")
         ) {
           try {
             fs.unlinkSync(path.join(this.dir, file));
@@ -1828,6 +1943,7 @@ app.get("/diag", requireSecret, (req, res) => {
     ok: true,
     pid: process.pid,
     uptime: Math.round(process.uptime()),
+    baileysPkgVersion: getBaileysPackageVersion(),
     sessions: Array.from(sessions.values()).map(s => ({
       id: s.id,
       name: s.name,
@@ -1847,8 +1963,11 @@ app.get("/diag", requireSecret, (req, res) => {
       lastAnyServerPushAgoSec: s.lastAnyServerPushAt ? Math.round((now - s.lastAnyServerPushAt) / 1000) : null,
       pendingRawMessages: s.pendingRawMessages || 0,
       deafRecoveries: s.deafRecoveries || 0,
+      authStats: getSafeAuthStats(s.dir),
       lastDisconnect: s.lastDisconnect
     })),
+    recentRawMessages: recentRawMessages.slice(-15),
+    recentBaileysLogs: recentBaileysLogs.slice(-25),
     recentEvents: recentUpsertEvents.slice(-25)
   });
 });
@@ -2001,9 +2120,11 @@ app.post("/restart", requireSecret, async (req, res) => {
     return res.json({ ok: true, session: s.id, message: `${s.name} sedang direstart.` });
   }
   for (const s of sessions.values()) {
-    s.restart();
+    if (s.id === "default" || s.hasSavedSession() || s.isConnected) {
+      s.restart();
+    }
   }
-  res.json({ ok: true, message: "Semua sesi WhatsApp sedang direstart." });
+  res.json({ ok: true, message: "Semua sesi WhatsApp aktif sedang direstart." });
 });
 
 // ==========================================

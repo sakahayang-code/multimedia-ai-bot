@@ -541,8 +541,9 @@ export async function askGemini(
   pushModel(fallbackModel);
   pushModel("gemini-3.8-flash");
   pushModel("gemini-3.5-flash-lite");
+  pushModel("gemini-3.7-flash");
   pushModel("gemini-3.6-flash");
-  pushModel("gemini-2.5-flash");
+  pushModel("gemini-3.5-flash");
   // Model yang sedang cooldown tetap ditaruh di paling belakang sebagai cadangan terakhir
   for (const bm of deferredBadModels) candidateModels.push(bm);
 
@@ -585,13 +586,13 @@ export async function askGemini(
           cachedWorkingModel = { name: "", verifiedAt: 0 };
         }
 
-        // Tandai model yang 404 (tidak ada/deprecated) selama 60 menit, atau timeout/429/503 selama 10 menit
+        // Tandai model yang 404 (tidak ada/deprecated) selama 60 menit, atau timeout/429/503 selama 5 menit
         const st = Number(error.status || 0);
         if (st === 404 || /not found|not supported/i.test(error.message || "")) {
           d1BadModels[modelName] = Date.now() + 60 * 60 * 1000;
           healthDirty = true;
         } else if (st === 429 || st === 503 || st === 504 || isTemporaryError(error)) {
-          d1BadModels[modelName] = Date.now() + 10 * 60 * 1000;
+          d1BadModels[modelName] = Date.now() + 5 * 60 * 1000;
           healthDirty = true;
         }
 
@@ -645,7 +646,7 @@ export async function diagnoseGeminiModels(env) {
   }
   const discovered = await discoverGeminiModels(activeKey);
   const modelsToProbe = [];
-  for (const m of [primaryModel, fallbackModel, "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash", ...(discovered || []).slice(0, 2)]) {
+  for (const m of [primaryModel, fallbackModel, "gemini-3.5-flash-lite", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", ...(discovered || []).slice(0, 3)]) {
     const clean = String(m || "").trim().replace(/^models\//, "");
     if (clean && !modelsToProbe.includes(clean)) modelsToProbe.push(clean);
   }
