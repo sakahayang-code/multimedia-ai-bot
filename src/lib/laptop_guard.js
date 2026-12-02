@@ -598,7 +598,9 @@ export function renderWindowsInstallPs1(workerOrigin, token) {
     "",
     "# 1. Hentikan proses agen lama jika sudah pernah terpasang",
     "Write-Host '[1/5] Memeriksa instalasi sebelumnya...' -ForegroundColor Yellow",
-    "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*MultimediatamaLaptopGuard*agent.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+    "try {",
+    "  Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*MultimediatamaLaptopGuard*agent.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+    "} catch {}",
     "Start-Sleep -Milliseconds 500",
     "",
     "# 2. Buat Device ID stabil berdasarkan nama komputer",
@@ -649,17 +651,29 @@ export function renderWindowsInstallPs1(workerOrigin, token) {
     "$RunVal = \"wscript.exe `\"$VbsPath`\"\"",
     "Set-ItemProperty -Path $RunKey -Name 'MultimediatamaLaptopGuard' -Value $RunVal",
     "",
-    "# 6. Jalankan agen langsung di latar belakang",
+    "# 6. Jalankan agen langsung di latar belakang (fallback ke powershell.exe jika wscript diblokir)",
     "Write-Host '[5/5] Menjalankan agen di latar belakang...' -ForegroundColor Yellow",
-    "Start-Process -FilePath 'wscript.exe' -ArgumentList \"`\"$VbsPath`\"\" -WindowStyle Hidden",
-    "Start-Sleep -Seconds 3",
+    "try {",
+    "  Start-Process -FilePath 'wscript.exe' -ArgumentList \"`\"$VbsPath`\"\" -WindowStyle Hidden",
+    "} catch {}",
+    "Start-Sleep -Seconds 2",
+    "$running = $null",
+    "try {",
+    "  $running = Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*MultimediatamaLaptopGuard*agent.ps1*' }",
+    "} catch {}",
+    "if (-not $running) {",
+    "  $psArgs = \"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `\"$AgentPath`\"\"",
+    "  Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -WindowStyle Hidden",
+    "  $psRunVal = \"powershell.exe $psArgs\"",
+    "  Set-ItemProperty -Path $RunKey -Name 'MultimediatamaLaptopGuard' -Value $psRunVal",
+    "  Start-Sleep -Seconds 2",
+    "}",
     "",
     "Write-Host ''",
     "Write-Host 'SELESAI! Laptop Windows 10 berhasil dihubungkan ke Bot Telegram.' -ForegroundColor Green",
     "Write-Host \"Device ID : $DeviceId\" -ForegroundColor White",
     "Write-Host \"Folder    : $InstallDir\" -ForegroundColor Gray",
     "Write-Host 'Buka Telegram -> ketik /laptop untuk mencoba Lock, Sleep, atau Shutdown.' -ForegroundColor Cyan",
-    "Write-Host 'Untuk mencopot kapan saja: powershell -ExecutionPolicy Bypass -File \"$env:LOCALAPPDATA\\MultimediatamaLaptopGuard\\uninstall.ps1\"' -ForegroundColor DarkGray",
     ""
   ].join("\r\n");
 }
@@ -680,7 +694,7 @@ export async function sendAdminLaptopMenu(env, chatId) {
       "• 🔒 *Lock Layar* (kunci layar Windows 10 seketika)\n" +
       "• 💤 *Sleep* (tidurkan laptop jarak jauh)\n" +
       "• ⏻ *Shutdown* (matikan laptop dengan konfirmasi aman)\n\n" +
-      "Tekan tombol *📥 Pasang di Laptop Windows 10* di bawah untuk mendapatkan 1 baris perintah instalasi otomatis (tanpa perlu instal aplikasi tambahan).";
+      "Tekan tombol *📥 Pasang di Windows 10* di bawah untuk mendapatkan 1 baris perintah instalasi otomatis (tanpa perlu instal aplikasi tambahan).";
   } else {
     for (let i = 0; i < devices.length; i++) {
       const d = devices[i];
@@ -738,23 +752,24 @@ export async function sendLaptopSetupGuide(env, chatId, workerOrigin) {
 
   const msg =
     "📥 *Cara Pasang Kunci Laptop di Windows 10 (1 Menit)*\n\n" +
-    "✅ *Tanpa instal Node.js / Python / aplikasi tambahan* (memakai PowerShell bawaan Windows 10, berjalan senyap di latar belakang, dan otomatis aktif saat laptop dinyalakan).\n\n" +
+    "✅ *Tanpa instal aplikasi tambahan* — memakai PowerShell bawaan Windows 10, berjalan senyap di latar belakang, dan otomatis aktif saat laptop dinyalakan.\n\n" +
     "*Langkah Pemasangan:*\n" +
     "1. Di laptop Windows 10 Anda, tekan tombol *Windows + R*.\n" +
-    "2. Ketik `powershell` lalu tekan *Enter*.\n" +
-    "3. Salin dan tempel *(klik kanan)* 1 baris perintah di bawah ini lalu tekan *Enter*:\n\n" +
+    "2. Ketik *powershell* lalu tekan *Enter*.\n" +
+    "3. Salin *(tap/klik)* 1 baris perintah instalasi di bawah ini, tempel *(klik kanan)* di jendela PowerShell, lalu tekan *Enter*:\n\n" +
     "```powershell\n" + oneLiner + "\n```\n\n" +
-    "4. Tunggu 3–5 detik hingga muncul pesan *SELESAI!* dan bot ini akan langsung mengirim notifikasi *Laptop Berhasil Terhubung*.\n\n" +
-    "🔒 *Keamanan:* Perintah di atas memuat token rahasia khusus bot Anda. Jangan bagikan ke orang lain. Jika bocor, tekan *🔑 Reset Token Agen*.\n" +
-    "🗑️ *Cara mencopot:* Jalankan di PowerShell:\n" +
-    "`powershell -ExecutionPolicy Bypass -File \"$env:LOCALAPPDATA\\MultimediatamaLaptopGuard\\uninstall.ps1\"`";
+    "4. Tunggu 3–5 detik hingga muncul pesan *SELESAI!* dan bot akan langsung mengirim notifikasi *Laptop Berhasil Terhubung*.\n\n" +
+    "🔒 *Keamanan:* Perintah di atas memuat token rahasia khusus bot Anda. Jangan bagikan ke orang lain.";
 
   await sendText(env, chatId, msg, {
     parse_mode: "Markdown",
     reply_markup: {
       inline_keyboard: [
         [{ text: "🔄 Cek Status Terhubung", callback_data: "menu_admin_laptop" }],
-        [{ text: "🔑 Reset Token Keamanan", callback_data: "laptop_reset_token_confirm" }],
+        [
+          { text: "🔑 Reset Token", callback_data: "laptop_reset_token_confirm" },
+          { text: "🗑️ Cara Copot (Uninstall)", callback_data: "laptop_uninstall_guide" }
+        ],
         [{ text: "💻 Kembali ke Menu Laptop", callback_data: "menu_admin_laptop" }]
       ]
     }
@@ -783,6 +798,26 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
   if (data === "laptop_setup_guide") {
     await answerCallback(env, query.id, "Menyiapkan perintah instalasi Windows 10...");
     await sendLaptopSetupGuide(env, chatId, workerOrigin);
+    return true;
+  }
+
+  if (data === "laptop_uninstall_guide") {
+    await answerCallback(env, query.id, "Panduan copot agen");
+    await sendText(env, chatId,
+      "🗑️ *Cara Mencopot Agen Kunci Laptop dari Windows 10*\n\n" +
+      "Buka PowerShell (*Windows + R* → ketik *powershell* → Enter), lalu jalankan perintah ini:\n\n" +
+      "```powershell\npowershell -ExecutionPolicy Bypass -File \"$env:LOCALAPPDATA\\MultimediatamaLaptopGuard\\uninstall.ps1\"\n```\n\n" +
+      "Perintah ini akan menghentikan agen, menghapus auto-start, dan menghapus folder instalasi secara bersih.",
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "📥 Kembali ke Panduan Pasang", callback_data: "laptop_setup_guide" }],
+            [{ text: "💻 Menu Kunci Laptop", callback_data: "menu_admin_laptop" }]
+          ]
+        }
+      }
+    );
     return true;
   }
 
