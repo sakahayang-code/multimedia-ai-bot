@@ -1,6 +1,6 @@
 /**
  * laptop_guard.js - Modul Kunci & Kontrol Daya Laptop Jarak Jauh (Windows 10)
- * Mendukung Lock Layar, Sleep (Tidur), dan Shutdown secara aman dari Telegram Admin.
+ * Mendukung Kunci Layar + Buka Kunci (Telegram), Lock Windows, Sleep (Tidur), dan Shutdown secara aman dari Telegram Admin.
  * Menggunakan agen PowerShell 5.1 bawaan Windows 10 (tanpa perlu instal Node.js/Python/Tunnel).
  */
 
@@ -42,11 +42,15 @@ export async function ensureLaptopTables(env) {
         battery_pct INTEGER,
         is_charging INTEGER DEFAULT 0,
         local_ip TEXT,
+        shield_locked INTEGER DEFAULT 0,
         last_seen INTEGER NOT NULL DEFAULT 0,
         last_action TEXT,
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       )
     `).run();
+    await env.DB.prepare(
+      "ALTER TABLE laptop_devices ADD COLUMN shield_locked INTEGER DEFAULT 0"
+    ).run().catch(() => {});
     await env.DB.prepare(`
       CREATE TABLE IF NOT EXISTS laptop_commands (
         id TEXT PRIMARY KEY,
@@ -152,7 +156,9 @@ function formatAgoIndonesian(agoSec) {
 }
 
 function actionLabel(action) {
-  if (action === "lock") return "🔒 Lock Layar";
+  if (action === "shield") return "🛡️ Kunci Layar (Telegram)";
+  if (action === "unlock") return "🔓 Buka Kunci Layar";
+  if (action === "lock") return "🔒 Lock Windows";
   if (action === "sleep") return "💤 Sleep (Tidur)";
   if (action === "shutdown") return "⏻ Shutdown (Matikan)";
   return action;
@@ -163,9 +169,9 @@ function actionLabel(action) {
  */
 export async function queueLaptopCommand(env, deviceId, action, requestedByChatId) {
   await ensureLaptopTables(env);
-  const allowed = ["lock", "sleep", "shutdown"];
+  const allowed = ["shield", "unlock", "lock", "sleep", "shutdown"];
   if (!allowed.includes(action)) {
-    return { ok: false, error: "Aksi tidak dikenali. Gunakan lock, sleep, atau shutdown." };
+    return { ok: false, error: "Aksi tidak dikenali. Gunakan shield, unlock, lock, sleep, atau shutdown." };
   }
   const dev = await getLaptopDevice(env, deviceId);
   if (!dev) {
@@ -238,10 +244,13 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
   const now = Date.now();
   const isHeartbeat = Boolean(body.heartbeat);
 
-  const existing = await env.DB.prepare("SELECT device_id, last_seen FROM laptop_devices WHERE device_id = ?")
+  const existing = await env.DB.prepare("SELECT device_id, last_seen, shield_locked FROM laptop_devices WHERE device_id = ?")
     .bind(deviceId).first();
   const isNewDevice = !existing;
-  const shouldWriteDevice = isNewDevice || isHeartbeat || (now - Number(existing?.last_seen || 0)) >= 20000;
+  const hasShieldField = Object.prototype.hasOwnProperty.call(body, "shieldLocked");
+  const shieldLockedVal = body.shieldLocked ? 1 : 0;
+  const shieldChanged = hasShieldField && existing && Number(existing.shield_locked || 0) !== shieldLockedVal;
+  const shouldWriteDevice = isNewDevice || isHeartbeat || shieldChanged || (now - Number(existing?.last_seen || 0)) >= 20000;
 
   if (shouldWriteDevice) {
     const username = String(body.username || "").trim().slice(0, 64);
@@ -254,8 +263,8 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
     const localIp = String(body.localIp || "").trim().slice(0, 45);
 
     await env.DB.prepare(`
-      INSERT INTO laptop_devices (device_id, hostname, username, os_info, battery_pct, is_charging, local_ip, last_seen)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO laptop_devices (device_id, hostname, username, os_info, battery_pct, is_charging, local_ip, shield_locked, last_seen)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(device_id) DO UPDATE SET
         hostname = excluded.hostname,
         username = CASE WHEN excluded.username != '' THEN excluded.username ELSE laptop_devices.username END,
@@ -263,10 +272,11 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
         battery_pct = CASE WHEN ? = 1 THEN excluded.battery_pct ELSE laptop_devices.battery_pct END,
         is_charging = CASE WHEN ? = 1 THEN excluded.is_charging ELSE laptop_devices.is_charging END,
         local_ip = CASE WHEN excluded.local_ip != '' THEN excluded.local_ip ELSE laptop_devices.local_ip END,
+        shield_locked = CASE WHEN ? = 1 THEN excluded.shield_locked ELSE laptop_devices.shield_locked END,
         last_seen = excluded.last_seen
     `).bind(
-      deviceId, hostname, username, osInfo, batteryPct, isCharging, localIp, now,
-      hasBatteryField ? 1 : 0, hasBatteryField ? 1 : 0
+      deviceId, hostname, username, osInfo, batteryPct, isCharging, localIp, shieldLockedVal, now,
+      hasBatteryField ? 1 : 0, hasBatteryField ? 1 : 0, hasShieldField ? 1 : 0
     ).run();
 
     if (isNewDevice && typeof notifyAdminFn === "function") {
@@ -276,18 +286,22 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
         (username ? `• *Pengguna:* \`${escapeMd(username)}\`\n` : "") +
         `• *OS:* ${escapeMd(osInfo)}\n` +
         `• *Status:* 🟢 *ONLINE*\n\n` +
-        `Anda sekarang dapat mengunci (*Lock*), menidurkan (*Sleep*), atau mematikan (*Shutdown*) laptop ini langsung dari Telegram.`,
+        `Anda sekarang dapat mengunci & membuka layar (*🛡️ Kunci Layar / 🔓 Buka Kunci*), *Lock Windows*, *Sleep*, atau *Shutdown* langsung dari Telegram.`,
         {
           parse_mode: "Markdown",
           reply_markup: {
             inline_keyboard: [
               [
-                { text: "🔒 Lock Layar", callback_data: `laptop_act_lock_${deviceId}` },
-                { text: "💤 Sleep", callback_data: `laptop_act_sleep_${deviceId}` }
+                { text: "🛡️ Kunci Layar", callback_data: `laptop_act_shield_${deviceId}` },
+                { text: "🔓 Buka Kunci", callback_data: `laptop_act_unlock_${deviceId}` }
               ],
               [
-                { text: "⏻ Shutdown", callback_data: `laptop_confirm_shutdown_${deviceId}` },
-                { text: "💻 Menu Laptop", callback_data: "menu_admin_laptop" }
+                { text: "🔒 Lock Win", callback_data: `laptop_act_lock_${deviceId}` },
+                { text: "💤 Sleep", callback_data: `laptop_act_sleep_${deviceId}` },
+                { text: "⏻ Shutdown", callback_data: `laptop_confirm_shutdown_${deviceId}` }
+              ],
+              [
+                { text: "💻 Menu Kunci Laptop", callback_data: "menu_admin_laptop" }
               ]
             ]
           }
@@ -328,7 +342,7 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
 }
 
 /**
- * Endpoint HTTP POST /api/laptop/ack (agen melapor SEBELUM eksekusi Lock/Sleep/Shutdown)
+ * Endpoint HTTP POST /api/laptop/ack (agen melapor status eksekusi)
  */
 export async function handleLaptopAck(request, env) {
   const token = request.headers.get("x-laptop-token") || "";
@@ -382,10 +396,21 @@ export async function handleLaptopAck(request, env) {
     second: "2-digit"
   });
   const actionSummary = `${cmd.action} (${status === "DONE" ? "sukses" : "gagal"} ${timeWib} WIB)`;
-  if (deviceId || cmd.device_id) {
-    await env.DB.prepare(
-      "UPDATE laptop_devices SET last_action = ?, last_seen = ? WHERE device_id = ?"
-    ).bind(actionSummary, now, deviceId || cmd.device_id).run().catch(() => {});
+  const targetDevId = deviceId || cmd.device_id;
+  if (targetDevId) {
+    if (status === "DONE" && cmd.action === "shield") {
+      await env.DB.prepare(
+        "UPDATE laptop_devices SET last_action = ?, last_seen = ?, shield_locked = 1 WHERE device_id = ?"
+      ).bind(actionSummary, now, targetDevId).run().catch(() => {});
+    } else if (status === "DONE" && ["unlock", "lock", "sleep", "shutdown"].includes(cmd.action)) {
+      await env.DB.prepare(
+        "UPDATE laptop_devices SET last_action = ?, last_seen = ?, shield_locked = 0 WHERE device_id = ?"
+      ).bind(actionSummary, now, targetDevId).run().catch(() => {});
+    } else {
+      await env.DB.prepare(
+        "UPDATE laptop_devices SET last_action = ?, last_seen = ? WHERE device_id = ?"
+      ).bind(actionSummary, now, targetDevId).run().catch(() => {});
+    }
   }
 
   if (newlyCompleted && cmd.requested_by) {
@@ -401,11 +426,16 @@ export async function handleLaptopAck(request, env) {
       : `${icon} *Gagal Menjalankan ${actionLabel(cmd.action)}*\n\n` +
         `• 💻 *Laptop:* \`${escapeMd(devName)}\`\n` +
         `• Keterangan: ${escapeMd(message || "Kesalahan sistem Windows")}`;
+    const ackKb = [];
+    if (status === "DONE" && cmd.action === "shield") {
+      ackKb.push([{ text: "🔓 Buka Kunci Sekarang", callback_data: `laptop_act_unlock_${cmd.device_id}` }]);
+    } else if (status === "DONE" && cmd.action === "unlock") {
+      ackKb.push([{ text: "🛡️ Kunci Layar Lagi", callback_data: `laptop_act_shield_${cmd.device_id}` }]);
+    }
+    ackKb.push([{ text: "💻 Menu Kunci Laptop", callback_data: "menu_admin_laptop" }]);
     await sendText(env, cmd.requested_by, statusText, {
       parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [[{ text: "💻 Menu Kunci Laptop", callback_data: "menu_admin_laptop" }]]
-      }
+      reply_markup: { inline_keyboard: ackKb }
     }).catch(() => {});
   }
 
@@ -415,13 +445,154 @@ export async function handleLaptopAck(request, env) {
 }
 
 /**
+ * Generator skrip PowerShell layar kunci penuh Windows 10 (GET /laptop/shield.ps1)
+ * Menampilkan layar kunci fullscreen selalu-di-atas di semua monitor dan otomatis terbuka saat perintah unlock diterima.
+ */
+export function renderWindowsShieldPs1() {
+  return [
+    "# Multimediatama Laptop Guard - Fullscreen Lock Shield (Windows 10 Native WinForms)",
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    "",
+    "$mutexCreated = $false",
+    "$mutex = New-Object System.Threading.Mutex($true, 'Local\\MultimediatamaLaptopGuardShield', [ref]$mutexCreated)",
+    "if (-not $mutexCreated) { exit 0 }",
+    "",
+    "$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path",
+    "$FlagPath = Join-Path $ScriptDir 'shield.active'",
+    "$PidPath = Join-Path $ScriptDir 'shield.pid'",
+    "if (-not (Test-Path $FlagPath)) { exit 0 }",
+    "try { Set-Content -Path $PidPath -Value ([string]$PID) -Encoding ASCII } catch {}",
+    "",
+    "Add-Type -AssemblyName System.Windows.Forms",
+    "Add-Type -AssemblyName System.Drawing",
+    "[System.Windows.Forms.Application]::EnableVisualStyles()",
+    "",
+    "$script:AllowClose = $false",
+    "$bgDark = [System.Drawing.Color]::FromArgb(10, 15, 30)",
+    "$cardBg = [System.Drawing.Color]::FromArgb(20, 30, 52)",
+    "$accentRed = [System.Drawing.Color]::FromArgb(239, 68, 68)",
+    "$accentBlue = [System.Drawing.Color]::FromArgb(56, 189, 248)",
+    "$textWhite = [System.Drawing.Color]::FromArgb(248, 250, 252)",
+    "$textMuted = [System.Drawing.Color]::FromArgb(148, 163, 184)",
+    "",
+    "$screens = [System.Windows.Forms.Screen]::AllScreens",
+    "$primaryForm = $null",
+    "$secondaryForms = @()",
+    "",
+    "foreach ($scr in $screens) {",
+    "  $f = New-Object System.Windows.Forms.Form",
+    "  $f.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None",
+    "  $f.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual",
+    "  $f.Bounds = $scr.Bounds",
+    "  $f.BackColor = $bgDark",
+    "  $f.TopMost = $true",
+    "  $f.ShowInTaskbar = $false",
+    "  $f.ControlBox = $false",
+    "  $f.KeyPreview = $true",
+    "  $f.Add_FormClosing({ param($s, $e) if (-not $script:AllowClose) { $e.Cancel = $true } })",
+    "  $f.Add_KeyDown({ param($s, $e) $e.Handled = $true; $e.SuppressKeyPress = $true })",
+    "  if ($scr.Primary -or (-not $primaryForm)) {",
+    "    $primaryForm = $f",
+    "  } else {",
+    "    $secondaryForms += $f",
+    "  }",
+    "}",
+    "",
+    "$cardW = [Math]::Min(680, [Math]::Max(360, $primaryForm.Width - 60))",
+    "$cardH = 360",
+    "$card = New-Object System.Windows.Forms.Panel",
+    "$card.Size = New-Object System.Drawing.Size($cardW, $cardH)",
+    "$card.Location = New-Object System.Drawing.Point(([int](($primaryForm.Width - $cardW) / 2)), ([int](($primaryForm.Height - $cardH) / 2)))",
+    "$card.BackColor = $cardBg",
+    "$primaryForm.Controls.Add($card)",
+    "",
+    "$bar = New-Object System.Windows.Forms.Panel",
+    "$bar.Size = New-Object System.Drawing.Size($cardW, 6)",
+    "$bar.Location = New-Object System.Drawing.Point(0, 0)",
+    "$bar.BackColor = $accentRed",
+    "$card.Controls.Add($bar)",
+    "",
+    "$lblBadge = New-Object System.Windows.Forms.Label",
+    "$lblBadge.Text = '[  LAYAR TERKUNCI / LOCKED  ]'",
+    "$lblBadge.Font = New-Object System.Drawing.Font('Segoe UI', 12, [System.Drawing.FontStyle]::Bold)",
+    "$lblBadge.ForeColor = $accentRed",
+    "$lblBadge.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter",
+    "$lblBadge.Size = New-Object System.Drawing.Size($cardW, 34)",
+    "$lblBadge.Location = New-Object System.Drawing.Point(0, 32)",
+    "$card.Controls.Add($lblBadge)",
+    "",
+    "$lblTitle = New-Object System.Windows.Forms.Label",
+    "$lblTitle.Text = 'LAPTOP DIKUNCI OLEH PEMILIK'",
+    "$lblTitle.Font = New-Object System.Drawing.Font('Segoe UI', 22, [System.Drawing.FontStyle]::Bold)",
+    "$lblTitle.ForeColor = $textWhite",
+    "$lblTitle.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter",
+    "$lblTitle.Size = New-Object System.Drawing.Size($cardW, 48)",
+    "$lblTitle.Location = New-Object System.Drawing.Point(0, 76)",
+    "$card.Controls.Add($lblTitle)",
+    "",
+    "$lblClock = New-Object System.Windows.Forms.Label",
+    "$lblClock.Text = (Get-Date).ToString('HH:mm:ss')",
+    "$lblClock.Font = New-Object System.Drawing.Font('Segoe UI', 34, [System.Drawing.FontStyle]::Bold)",
+    "$lblClock.ForeColor = $accentBlue",
+    "$lblClock.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter",
+    "$lblClock.Size = New-Object System.Drawing.Size($cardW, 68)",
+    "$lblClock.Location = New-Object System.Drawing.Point(0, 138)",
+    "$card.Controls.Add($lblClock)",
+    "",
+    "$lblHost = New-Object System.Windows.Forms.Label",
+    "$lblHost.Text = \"Perangkat: $env:COMPUTERNAME  |  Pengguna: $env:USERNAME\"",
+    "$lblHost.Font = New-Object System.Drawing.Font('Segoe UI', 10.5, [System.Drawing.FontStyle]::Regular)",
+    "$lblHost.ForeColor = $textMuted",
+    "$lblHost.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter",
+    "$lblHost.Size = New-Object System.Drawing.Size($cardW, 28)",
+    "$lblHost.Location = New-Object System.Drawing.Point(0, 224)",
+    "$card.Controls.Add($lblHost)",
+    "",
+    "$lblSub = New-Object System.Windows.Forms.Label",
+    "$lblSub.Text = 'Buka kunci layar ini melalui Bot Telegram Multimediatama AI'",
+    "$lblSub.Font = New-Object System.Drawing.Font('Segoe UI', 11.5, [System.Drawing.FontStyle]::Bold)",
+    "$lblSub.ForeColor = $textWhite",
+    "$lblSub.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter",
+    "$lblSub.Size = New-Object System.Drawing.Size($cardW, 34)",
+    "$lblSub.Location = New-Object System.Drawing.Point(0, 276)",
+    "$card.Controls.Add($lblSub)",
+    "",
+    "$timer = New-Object System.Windows.Forms.Timer",
+    "$timer.Interval = 300",
+    "$timer.Add_Tick({",
+    "  if (-not (Test-Path $FlagPath)) {",
+    "    $script:AllowClose = $true",
+    "    $timer.Stop()",
+    "    foreach ($sf in $secondaryForms) { try { $sf.Close() } catch {} }",
+    "    try { $primaryForm.Close() } catch {}",
+    "    [System.Windows.Forms.Application]::Exit()",
+    "    return",
+    "  }",
+    "  $lblClock.Text = (Get-Date).ToString('HH:mm:ss')",
+    "  foreach ($sf in $secondaryForms) { try { $sf.TopMost = $true } catch {} }",
+    "  try {",
+    "    $primaryForm.TopMost = $true",
+    "    $primaryForm.BringToFront()",
+    "    $primaryForm.Activate()",
+    "  } catch {}",
+    "})",
+    "$timer.Start()",
+    "",
+    "foreach ($sf in $secondaryForms) { $sf.Show() }",
+    "[System.Windows.Forms.Application]::Run($primaryForm)",
+    "try { Remove-Item -Path $PidPath -Force -ErrorAction SilentlyContinue } catch {}",
+    ""
+  ].join("\r\n");
+}
+
+/**
  * Generator skrip PowerShell agen Windows 10 (GET /laptop/agent.ps1)
  * Kompatibel penuh dengan Windows 10 PowerShell 5.1 tanpa dependensi tambahan.
  */
 export function renderWindowsAgentPs1() {
   return [
     "# Multimediatama Laptop Guard Agent (Windows 10 Native PowerShell)",
-    "# Mendukung: Lock Layar, Sleep (Tidur), dan Shutdown jarak jauh dari Telegram",
+    "# Mendukung: Kunci Layar + Buka Kunci (Telegram), Lock Windows, Sleep, dan Shutdown",
     "$ErrorActionPreference = 'SilentlyContinue'",
     "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072",
     "",
@@ -433,6 +604,9 @@ export function renderWindowsAgentPs1() {
     "$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path",
     "$ConfigPath = Join-Path $ScriptDir 'config.json'",
     "$LogPath = Join-Path $ScriptDir 'agent.log'",
+    "$ShieldPath = Join-Path $ScriptDir 'shield.ps1'",
+    "$LockFlagPath = Join-Path $ScriptDir 'shield.active'",
+    "$ShieldPidPath = Join-Path $ScriptDir 'shield.pid'",
     "",
     "function Write-AgentLog([string]$msg) {",
     "  try {",
@@ -450,11 +624,64 @@ export function renderWindowsAgentPs1() {
     "  exit 1",
     "}",
     "",
+    "# Bersihkan sisa flag kunci saat Windows baru menyala agar tidak terkunci permanen setelah restart",
+    "try { Remove-Item -Path $LockFlagPath -Force -ErrorAction SilentlyContinue } catch {}",
+    "try { Remove-Item -Path $ShieldPidPath -Force -ErrorAction SilentlyContinue } catch {}",
+    "",
     "$cfg = Get-Content -Path $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json",
     "$WorkerOrigin = ([string]$cfg.workerOrigin).TrimEnd('/')",
     "$Token = [string]$cfg.token",
     "$DeviceId = [string]$cfg.deviceId",
     "$PollSec = if ($cfg.pollIntervalSec -and [int]$cfg.pollIntervalSec -ge 3) { [int]$cfg.pollIntervalSec } else { 5 }",
+    "",
+    "function Test-ShieldRunning {",
+    "  if (-not (Test-Path $LockFlagPath)) { return $false }",
+    "  try {",
+    "    if (Test-Path $ShieldPidPath) {",
+    "      $spid = [int]((Get-Content $ShieldPidPath -Raw).Trim())",
+    "      if ($spid -gt 0 -and (Get-Process -Id $spid -ErrorAction SilentlyContinue)) { return $true }",
+    "    }",
+    "  } catch {}",
+    "  try {",
+    "    $p = Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*MultimediatamaLaptopGuard*shield.ps1*' }",
+    "    if ($p) { return $true }",
+    "  } catch {}",
+    "  return $false",
+    "}",
+    "",
+    "function Start-ShieldScreen {",
+    "  if (-not (Test-Path $ShieldPath)) {",
+    "    try {",
+    "      $sUrl = \"$WorkerOrigin/laptop/shield.ps1?token=$Token\"",
+    "      Invoke-WebRequest -Uri $sUrl -OutFile $ShieldPath -UseBasicParsing -TimeoutSec 20",
+    "    } catch {",
+    "      Write-AgentLog \"Gagal mengunduh shield.ps1: $($_.Exception.Message)\"",
+    "      return $false",
+    "    }",
+    "  }",
+    "  Set-Content -Path $LockFlagPath -Value (Get-Date).ToString('o') -Encoding ASCII",
+    "  if (-not (Test-ShieldRunning)) {",
+    "    $shArgs = \"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File `\"$ShieldPath`\"\"",
+    "    Start-Process -FilePath 'powershell.exe' -ArgumentList $shArgs -WindowStyle Hidden",
+    "    Start-Sleep -Milliseconds 600",
+    "  }",
+    "  return $true",
+    "}",
+    "",
+    "function Stop-ShieldScreen {",
+    "  try { Remove-Item -Path $LockFlagPath -Force -ErrorAction SilentlyContinue } catch {}",
+    "  Start-Sleep -Milliseconds 500",
+    "  try {",
+    "    if (Test-Path $ShieldPidPath) {",
+    "      $spid = [int]((Get-Content $ShieldPidPath -Raw).Trim())",
+    "      if ($spid -gt 0) { Stop-Process -Id $spid -Force -ErrorAction SilentlyContinue }",
+    "      Remove-Item -Path $ShieldPidPath -Force -ErrorAction SilentlyContinue",
+    "    }",
+    "  } catch {}",
+    "  try {",
+    "    Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*MultimediatamaLaptopGuard*shield.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+    "  } catch {}",
+    "}",
     "",
     "function Get-SysSnapshot {",
     "  $osCaption = 'Windows 10'",
@@ -496,6 +723,18 @@ export function renderWindowsAgentPs1() {
     "",
     "function Execute-LaptopAction([string]$CommandId, [string]$Action) {",
     "  Write-AgentLog \"Menerima perintah: $Action (id=$CommandId)\"",
+    "  if ($Action -eq 'shield') {",
+    "    $ok = Start-ShieldScreen",
+    "    $st = if ($ok) { 'DONE' } else { 'FAILED' }",
+    "    $msg = if ($ok) { 'Layar dikunci penuh (mode Telegram). Tekan Buka Kunci di Telegram kapan saja untuk membuka kembali.' } else { 'Gagal menampilkan layar kunci shield.ps1.' }",
+    "    try { Invoke-WorkerJson '/api/laptop/ack' @{ commandId = $CommandId; deviceId = $DeviceId; status = $st; message = $msg } | Out-Null } catch {}",
+    "    return",
+    "  }",
+    "  if ($Action -eq 'unlock') {",
+    "    Stop-ShieldScreen",
+    "    try { Invoke-WorkerJson '/api/laptop/ack' @{ commandId = $CommandId; deviceId = $DeviceId; status = 'DONE'; message = 'Layar laptop berhasil dibuka kembali.' } | Out-Null } catch {}",
+    "    return",
+    "  }",
     "  $ackMsg = ''",
     "  switch ($Action) {",
     "    'lock'     { $ackMsg = 'Layar Windows 10 langsung dikunci (LockWorkStation).' }",
@@ -512,9 +751,10 @@ export function renderWindowsAgentPs1() {
     "  } catch {",
     "    Write-AgentLog \"Peringatan ACK gagal: $($_.Exception.Message)\"",
     "  }",
-    "  Start-Sleep -Milliseconds 700",
+    "  Start-Sleep -Milliseconds 600",
     "",
     "  try {",
+    "    Stop-ShieldScreen",
     "    if ($Action -eq 'lock') {",
     "      & rundll32.exe 'user32.dll,LockWorkStation'",
     "    } elseif ($Action -eq 'sleep') {",
@@ -553,6 +793,7 @@ export function renderWindowsAgentPs1() {
     "      deviceId = $DeviceId",
     "      hostname = $sysInfo.hostname",
     "      heartbeat = $sendHb",
+    "      shieldLocked = (Test-ShieldRunning)",
     "    }",
     "    if ($sendHb) {",
     "      $payload.username = $sysInfo.username",
@@ -565,6 +806,7 @@ export function renderWindowsAgentPs1() {
     "    if ($sendHb) { $lastHeartbeat = $now }",
     "    if ($resp -and $resp.ok -and $resp.command -and $resp.command.id) {",
     "      Execute-LaptopAction -CommandId ([string]$resp.command.id) -Action ([string]$resp.command.action)",
+    "      $lastHeartbeat = (Get-Date).AddMinutes(-5)",
     "    }",
     "    Start-Sleep -Seconds $PollSec",
     "  } catch {",
@@ -587,19 +829,20 @@ export function renderWindowsInstallPs1(workerOrigin, token) {
     "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072",
     "",
     "Write-Host ''",
-    "Write-Host '======================================================' -ForegroundColor Cyan",
+    "Write-Host '==========================================================' -ForegroundColor Cyan",
     "Write-Host '  Multimediatama Laptop Guard (Windows 10 Installer)' -ForegroundColor Cyan",
-    "Write-Host '  Fitur: Remote Lock, Sleep & Shutdown via Telegram' -ForegroundColor Cyan",
-    "Write-Host '======================================================' -ForegroundColor Cyan",
+    "Write-Host '  Fitur: Kunci/Buka Layar, Lock Win, Sleep & Shutdown' -ForegroundColor Cyan",
+    "Write-Host '==========================================================' -ForegroundColor Cyan",
     "Write-Host ''",
     "",
     "$InstallDir = Join-Path $env:LOCALAPPDATA 'MultimediatamaLaptopGuard'",
     "if (-not (Test-Path $InstallDir)) { New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null }",
     "",
-    "# 1. Hentikan proses agen lama jika sudah pernah terpasang",
+    "# 1. Hentikan proses agen lama & layar kunci lama jika sudah pernah terpasang",
     "Write-Host '[1/5] Memeriksa instalasi sebelumnya...' -ForegroundColor Yellow",
     "try {",
-    "  Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*MultimediatamaLaptopGuard*agent.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+    "  Remove-Item -Path (Join-Path $InstallDir 'shield.active') -Force -ErrorAction SilentlyContinue",
+    "  Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*MultimediatamaLaptopGuard*agent.ps1*' -or $_.CommandLine -like '*MultimediatamaLaptopGuard*shield.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
     "} catch {}",
     "Start-Sleep -Milliseconds 500",
     "",
@@ -620,11 +863,14 @@ export function renderWindowsInstallPs1(workerOrigin, token) {
     "$cfgJson = $cfgObj | ConvertTo-Json",
     "Set-Content -Path (Join-Path $InstallDir 'config.json') -Value $cfgJson -Encoding UTF8",
     "",
-    "# 4. Unduh skrip agen resmi dari server bot",
-    "Write-Host '[3/5] Mengunduh agen Windows 10...' -ForegroundColor Yellow",
+    "# 4. Unduh skrip agen & layar kunci resmi dari server bot",
+    "Write-Host '[3/5] Mengunduh agen & modul kunci layar Windows 10...' -ForegroundColor Yellow",
     "$AgentPath = Join-Path $InstallDir 'agent.ps1'",
+    "$ShieldPath = Join-Path $InstallDir 'shield.ps1'",
     "$agentUrl = \"$WorkerOrigin/laptop/agent.ps1?token=$Token\"",
+    "$shieldUrl = \"$WorkerOrigin/laptop/shield.ps1?token=$Token\"",
     "Invoke-WebRequest -Uri $agentUrl -OutFile $AgentPath -UseBasicParsing -TimeoutSec 20",
+    "Invoke-WebRequest -Uri $shieldUrl -OutFile $ShieldPath -UseBasicParsing -TimeoutSec 20",
     "",
     "# 5. Buat peluncur senyap (tanpa jendela hitam) + uninstaller + Auto-Start Windows",
     "Write-Host '[4/5] Memasang auto-start saat login Windows 10...' -ForegroundColor Yellow",
@@ -640,7 +886,8 @@ export function renderWindowsInstallPs1(workerOrigin, token) {
     "$UninstallPath = Join-Path $InstallDir 'uninstall.ps1'",
     "$unLines = @(",
     "  'Remove-ItemProperty -Path \"HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" -Name \"MultimediatamaLaptopGuard\" -ErrorAction SilentlyContinue',",
-    "  'Get-CimInstance Win32_Process -Filter \"Name=''powershell.exe''\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like ''*MultimediatamaLaptopGuard*agent.ps1*'' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',",
+    "  'Remove-Item -Path (Join-Path $env:LOCALAPPDATA \"MultimediatamaLaptopGuard\\shield.active\") -Force -ErrorAction SilentlyContinue',",
+    "  'Get-CimInstance Win32_Process -Filter \"Name=''powershell.exe''\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like ''*MultimediatamaLaptopGuard*agent.ps1*'' -or $_.CommandLine -like ''*MultimediatamaLaptopGuard*shield.ps1*'' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',",
     "  'Start-Sleep -Milliseconds 600',",
     "  'Remove-Item -Path (Join-Path $env:LOCALAPPDATA \"MultimediatamaLaptopGuard\") -Recurse -Force -ErrorAction SilentlyContinue',",
     "  'Write-Host \"Multimediatama Laptop Guard berhasil dicopot.\" -ForegroundColor Green'",
@@ -673,7 +920,7 @@ export function renderWindowsInstallPs1(workerOrigin, token) {
     "Write-Host 'SELESAI! Laptop Windows 10 berhasil dihubungkan ke Bot Telegram.' -ForegroundColor Green",
     "Write-Host \"Device ID : $DeviceId\" -ForegroundColor White",
     "Write-Host \"Folder    : $InstallDir\" -ForegroundColor Gray",
-    "Write-Host 'Buka Telegram -> ketik /laptop untuk mencoba Lock, Sleep, atau Shutdown.' -ForegroundColor Cyan",
+    "Write-Host 'Buka Telegram -> ketik /laptop untuk mencoba Kunci Layar, Buka Kunci, Lock, Sleep, atau Shutdown.' -ForegroundColor Cyan",
     ""
   ].join("\r\n");
 }
@@ -691,7 +938,8 @@ export async function sendAdminLaptopMenu(env, chatId) {
     text +=
       "⚠️ *Belum ada laptop yang terhubung.*\n\n" +
       "Fitur ini memungkinkan Anda melakukan:\n" +
-      "• 🔒 *Lock Layar* (kunci layar Windows 10 seketika)\n" +
+      "• 🛡️ *Kunci Layar & 🔓 Buka Kunci* (kunci layar penuh & buka kembali dari Telegram)\n" +
+      "• 🔒 *Lock Windows* (kunci layar password/PIN bawaan Windows 10)\n" +
       "• 💤 *Sleep* (tidurkan laptop jarak jauh)\n" +
       "• ⏻ *Shutdown* (matikan laptop dengan konfirmasi aman)\n\n" +
       "Tekan tombol *📥 Pasang di Windows 10* di bawah untuk mendapatkan 1 baris perintah instalasi otomatis (tanpa perlu instal aplikasi tambahan).";
@@ -699,25 +947,30 @@ export async function sendAdminLaptopMenu(env, chatId) {
     for (let i = 0; i < devices.length; i++) {
       const d = devices[i];
       const badge = d.online ? "🟢 *ONLINE*" : "🔴 *OFFLINE*";
+      const shieldBadge = d.shield_locked ? " | 🛡️ *LAYAR TERKUNCI*" : "";
       const batText = (d.battery_pct !== null && d.battery_pct !== undefined)
         ? ` | 🔋 ${d.battery_pct}%${d.is_charging ? "⚡" : ""}`
         : "";
       text +=
-        `*${i + 1}. ${escapeMd(d.hostname)}* (${badge})\n` +
+        `*${i + 1}. ${escapeMd(d.hostname)}* (${badge}${shieldBadge})\n` +
         `• 👤 User: \`${escapeMd(d.username || "-")}\`${batText}\n` +
         `• 🌐 IP Lokal: \`${escapeMd(d.local_ip || "-")}\`\n` +
         `• ⏱️ Sinyal: ${formatAgoIndonesian(d.agoSec)}\n` +
         (d.last_action ? `• 📝 Aksi terakhir: ${escapeMd(d.last_action)}\n` : "") +
         "\n";
 
-      const prefix = devices.length > 1 ? `${d.hostname.slice(0, 12)}: ` : "";
+      const prefix = devices.length > 1 ? `${d.hostname.slice(0, 10)}: ` : "";
       kb.push([
-        { text: `🔒 ${prefix}Lock`, callback_data: `laptop_act_lock_${d.device_id}` },
+        { text: `🛡️ ${prefix}Kunci Layar`, callback_data: `laptop_act_shield_${d.device_id}` },
+        { text: `🔓 ${prefix}Buka Kunci`, callback_data: `laptop_act_unlock_${d.device_id}` }
+      ]);
+      kb.push([
+        { text: `🔒 ${prefix}Lock Win`, callback_data: `laptop_act_lock_${d.device_id}` },
         { text: `💤 ${prefix}Sleep`, callback_data: `laptop_act_sleep_${d.device_id}` },
         { text: `⏻ ${prefix}Shutdown`, callback_data: `laptop_confirm_shutdown_${d.device_id}` }
       ]);
     }
-    text += "_Perintah otomatis kedaluwarsa setelah 90 detik jika laptop sedang offline agar aman._";
+    text += "_Gunakan *🛡️ Kunci Layar* jika ingin bisa *🔓 Buka Kunci* langsung dari Telegram._";
   }
 
   kb.push([
@@ -938,7 +1191,7 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
 }
 
 /**
- * Handler perintah teks /laptop [lock|sleep|shutdown|setup|status]
+ * Handler perintah teks /laptop [shield|unlock|buka|lock|sleep|shutdown|setup|status]
  */
 export async function handleLaptopCommand(env, chatId, userId, text, admin, workerOrigin) {
   if (!admin) {
@@ -956,8 +1209,20 @@ export async function handleLaptopCommand(env, chatId, userId, text, admin, work
     await sendLaptopSetupGuide(env, chatId, workerOrigin);
     return;
   }
-  if (["lock", "kunci", "sleep", "tidur", "shutdown", "matikan"].includes(sub)) {
-    const normAction = (sub === "kunci") ? "lock" : ((sub === "tidur") ? "sleep" : ((sub === "matikan") ? "shutdown" : sub));
+  const actionMap = {
+    shield: "shield",
+    "kunci-layar": "shield",
+    unlock: "unlock",
+    buka: "unlock",
+    lock: "lock",
+    kunci: "lock",
+    sleep: "sleep",
+    tidur: "sleep",
+    shutdown: "shutdown",
+    matikan: "shutdown"
+  };
+  const normAction = actionMap[sub];
+  if (normAction) {
     const devices = await listLaptopDevices(env);
     if (devices.length === 0) {
       await sendLaptopSetupGuide(env, chatId, workerOrigin);

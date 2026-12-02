@@ -59,6 +59,7 @@ import {
   handleLaptopCommand,
   verifyLaptopToken,
   renderWindowsAgentPs1,
+  renderWindowsShieldPs1,
   renderWindowsInstallPs1
 } from "./lib/laptop_guard.js";
 
@@ -20209,6 +20210,18 @@ export default {
         });
       }
       return new Response(renderWindowsAgentPs1(), {
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
+      });
+    }
+    if (url.pathname === "/laptop/shield.ps1" && request.method === "GET") {
+      const token = url.searchParams.get("token") || request.headers.get("x-laptop-token") || "";
+      if (!(await verifyLaptopToken(env, token))) {
+        return new Response("Access Denied: Token tidak valid.", {
+          status: 403,
+          headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
+        });
+      }
+      return new Response(renderWindowsShieldPs1(), {
         headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
       });
     }
