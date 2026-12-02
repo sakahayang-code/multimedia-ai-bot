@@ -196,6 +196,7 @@ function actionLabel(action) {
   if (action === "app_upgrade_all") return "⬆️ Update Semua Aplikasi";
   if (action === "driver_scan") return "🔍 Pemindaian Driver Resmi";
   if (action === "driver_update") return "🧩 Update Driver Resmi";
+  if (action === "sys_health") return "📊 Cek Kondisi Laptop";
   return action;
 }
 
@@ -207,7 +208,7 @@ export async function queueLaptopCommand(env, deviceId, action, requestedByChatI
   const allowed = [
     "shield", "unlock", "lock", "sleep", "shutdown",
     "app_install", "app_bundle", "app_search", "app_upgrade_all",
-    "driver_scan", "driver_update"
+    "driver_scan", "driver_update", "sys_health"
   ];
   if (!allowed.includes(action)) {
     return { ok: false, error: "Aksi tidak dikenali." };
@@ -410,7 +411,12 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
       if (cmd.payload) {
         try { parsedPayload = JSON.parse(cmd.payload); } catch { parsedPayload = null; }
       }
-      dispatchedCmd = { id: cmd.id, action: cmd.action, payload: parsedPayload };
+      const agentVer = Number(body.agentVer || 1);
+      if (cmd.action === "sys_health" && agentVer < 2) {
+        dispatchedCmd = { id: cmd.id, action: "driver_scan", payload: { mode: "sys_health" } };
+      } else {
+        dispatchedCmd = { id: cmd.id, action: cmd.action, payload: parsedPayload };
+      }
     }
   }
 
@@ -557,6 +563,11 @@ export async function handleLaptopAck(request, env) {
           `\n\nTekan salah satu tombol di bawah untuk langsung memasang di laptop:`;
       }
       ackKb.push([{ text: "🔍 Cari Aplikasi Lain", callback_data: `laptop_srch_${cmd.device_id}` }]);
+    } else if (status === "DONE" && cmd.action === "sys_health") {
+      ackKb.push([
+        { text: "🔄 Cek Ulang Kondisi", callback_data: `laptop_hlth_${cmd.device_id}` },
+        { text: "🧩 Driver & Update", callback_data: `laptop_drv_${cmd.device_id}` }
+      ]);
     } else if (status === "DONE" && cmd.action === "driver_scan" && Number(body.driverCount || 0) > 0) {
       ackKb.push([{ text: `⬇️ Pasang Semua (${body.driverCount} Driver)`, callback_data: `laptop_drvupd_${cmd.device_id}` }]);
     } else if (status === "DONE" && cmd.action === "shield") {
@@ -875,7 +886,7 @@ export function renderWindowsAgentPs1() {
     "",
     "function Execute-LaptopAction([string]$CommandId, [string]$Action, $CmdPayload) {",
     "  Write-AgentLog \"Menerima perintah: $Action (id=$CommandId)\"",
-    "  if ($Action -in @('app_install', 'app_bundle', 'app_search', 'app_upgrade_all', 'driver_scan', 'driver_update')) {",
+    "  if ($Action -notin @('shield', 'unlock', 'lock', 'sleep', 'shutdown')) {",
     "    Start-BackgroundTask -CommandId $CommandId -Action $Action -CmdPayload $CmdPayload",
     "    return",
     "  }",
@@ -951,6 +962,7 @@ export function renderWindowsAgentPs1() {
     "      heartbeat = $sendHb",
     "      shieldLocked = (Test-ShieldRunning)",
     "      isAdmin = $IsAdminMode",
+    "      agentVer = 2",
     "    }",
     "    if ($sendHb) {",
     "      $payload.username = $sysInfo.username",
@@ -1173,7 +1185,8 @@ export async function sendAdminLaptopMenu(env, chatId) {
       "• 🛡️ *Kunci Layar & 🔓 Buka Kunci* (dari Telegram)\n" +
       "• 🔒 *Lock Windows*, 💤 *Sleep*, & ⏻ *Shutdown*\n" +
       "• 📦 *Install Aplikasi 1-Klik & Cari Bebas* (WinGet resmi)\n" +
-      "• 🧩 *Update Driver Resmi & Update Semua Aplikasi*\n\n" +
+      "• 🧩 *Update Driver Resmi & Update Semua Aplikasi*\n" +
+      "• 📊 *Cek Kondisi Laptop Lengkap* (CPU, RAM, SSD/SMART, Baterai, Suhu, Wi-Fi, Defender)\n\n" +
       "Tekan tombol *📥 Pasang di Windows 10* di bawah untuk mendapatkan 1 baris perintah instalasi otomatis.";
   } else {
     for (let i = 0; i < devices.length; i++) {
@@ -1193,6 +1206,9 @@ export async function sendAdminLaptopMenu(env, chatId) {
         "\n";
 
       const prefix = devices.length > 1 ? `${d.hostname.slice(0, 9)}: ` : "";
+      kb.push([
+        { text: `📊 ${prefix}Cek Kondisi Laptop`, callback_data: `laptop_hlth_${d.device_id}` }
+      ]);
       kb.push([
         { text: `🛡️ ${prefix}Kunci Layar`, callback_data: `laptop_act_shield_${d.device_id}` },
         { text: `🔓 ${prefix}Buka Kunci`, callback_data: `laptop_act_unlock_${d.device_id}` }
@@ -1711,6 +1727,27 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
     return true;
   }
 
+  // Cek seluruh kondisi laptop (laptop_hlth_<devId>)
+  if (data.startsWith("laptop_hlth_")) {
+    const devId = data.slice("laptop_hlth_".length);
+    await answerCallback(env, query.id, "Memeriksa seluruh kondisi laptop...");
+    const res = await queueLaptopCommand(env, devId, "sys_health", chatId);
+    if (!res.ok) {
+      await sendText(env, chatId, `⚠️ ${res.error}`, {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: [[{ text: "🔄 Refresh Status", callback_data: "menu_admin_laptop" }]] }
+      });
+      return true;
+    }
+    await sendText(env, chatId,
+      `📊 *Memeriksa Seluruh Kondisi Laptop...*\n\n` +
+      `• 💻 *Target:* \`${escapeMd(res.device.hostname)}\`\n` +
+      `• ⏳ Mengambil data CPU, RAM, Disk/SMART, Baterai, Suhu, Wi-Fi, Top Aplikasi & Defender (~5–15 detik).`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
   if (data.startsWith("laptop_confirm_shutdown_")) {
     const devId = data.slice("laptop_confirm_shutdown_".length);
     const dev = await getLaptopDevice(env, devId);
@@ -1770,7 +1807,7 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
 }
 
 /**
- * Handler perintah teks /laptop [shield|unlock|buka|lock|sleep|shutdown|apps|cari|install|driver|upgrade|setup|status]
+ * Handler perintah teks /laptop [cek|shield|unlock|buka|lock|sleep|shutdown|apps|cari|install|driver|upgrade|setup|status]
  */
 export async function handleLaptopCommand(env, chatId, userId, text, admin, workerOrigin) {
   if (!admin) {
@@ -1799,6 +1836,13 @@ export async function handleLaptopCommand(env, chatId, userId, text, admin, work
   }
   const target = devices.find(d => d.online) || devices[0];
 
+  if (["cek", "health", "kondisi", "info", "spek"].includes(sub)) {
+    const res = await queueLaptopCommand(env, target.device_id, "sys_health", chatId);
+    await sendText(env, chatId, res.ok
+      ? `📊 *Memeriksa Seluruh Kondisi Laptop* \`${escapeMd(res.device.hostname)}\`...\n⏳ Laporan lengkap akan dikirim dalam ~5–15 detik.`
+      : `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+    return;
+  }
   if (sub === "apps" || sub === "aplikasi") {
     await sendLaptopAppsMenu(env, chatId, target);
     return;
