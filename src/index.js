@@ -5608,26 +5608,30 @@ async function handleWhatsAppWebhook(env, payload, origin, ctx = null) {
   if (payload.event === "register_gateway") {
     const newUrl = String(payload.url || "").trim();
     if (newUrl) {
+      const prevCfg = await getWaGatewayConfig(env);
+      const isSameUrl = Boolean(prevCfg?.url && prevCfg.url.replace(/\/+$/, "") === newUrl.replace(/\/+$/, ""));
       await setWaGatewayConfig(env, newUrl, undefined);
       const patrolSyncTask = syncCctvPatrolToGateway(env).catch(() => {});
       if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(patrolSyncTask);
       const currentPhone = await getWaConnectedPhone(env, "default");
       if (currentPhone) {
-        await broadcastToAdmins(env,
-          "🌐 *WhatsApp Gateway Berhasil Re-koneksi!*\n\n" +
-          `URL Tunnel: \`${newUrl}\`\n` +
-          `Status: ✅ Terhubung dengan nomor \`+${currentPhone}\`\n` +
-          "Sesi WhatsApp tetap aktif & bot siap melayani chat.",
-          {
-            parse_mode: "Markdown",
-            reply_markup: {
-              inline_keyboard: [
-                [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
-              ]
+        if (!isSameUrl) {
+          await broadcastToAdmins(env,
+            "🌐 *WhatsApp Gateway Berhasil Re-koneksi!*\n\n" +
+            `URL Tunnel: \`${newUrl}\`\n` +
+            `Status: ✅ Terhubung dengan nomor \`+${currentPhone}\`\n` +
+            "Sesi WhatsApp tetap aktif & bot siap melayani chat.",
+            {
+              parse_mode: "Markdown",
+              reply_markup: {
+                inline_keyboard: [
+                  [{ text: "📱 Menu WhatsApp", callback_data: "menu_whatsapp" }]
+                ]
+              }
             }
-          }
-        );
-        return json({ ok: true, registered: newUrl });
+          );
+        }
+        return json({ ok: true, registered: newUrl, unchanged: isSameUrl });
       }
 
       await broadcastToAdmins(env,
@@ -5705,6 +5709,10 @@ async function handleWhatsAppWebhook(env, payload, origin, ctx = null) {
           ON CONFLICT(key) DO UPDATE SET value=excluded.value
         `).bind(String(payload.lid)).run();
       }
+    }
+
+    if (payload.silent) {
+      return json({ ok: true, silent: true });
     }
 
     const sessionLabel = payload.sessionName || (sessId === "bot2" ? "Bot WhatsApp Ke-2" : "Bot WhatsApp Utama");
@@ -20592,8 +20600,8 @@ termux-wake-lock || true
 mkdir -p ~/wa-gateway
 
 grep -q "wa-gateway/start.sh" ~/.bashrc 2>/dev/null || cat <<'BASHRC' >> ~/.bashrc
-# Auto-start WhatsApp Gateway saat Termux dibuka
-if [ -f ~/wa-gateway/start.sh ] && ! pgrep -f "node index.js" > /dev/null; then
+# Auto-start WhatsApp Gateway saat Termux dibuka (hanya jika belum aktif)
+if [ -f ~/wa-gateway/start.sh ] && ! curl -s --max-time 2 http://127.0.0.1:7860/ping > /dev/null 2>&1 && ! pgrep -f "wa-gateway/index.js|node.*index.js" > /dev/null; then
     bash ~/wa-gateway/start.sh
 fi
 BASHRC
@@ -20650,9 +20658,10 @@ if [ ! -d ~/wa-gateway/node_modules/@whiskeysockets ]; then
   npm install --omit=dev --allow-git=all
 fi
 pkill -f "daemon.sh" || true
-pkill -f "node index.js" || true
+pkill -f "wa-gateway/index.js|node.*index.js" || true
 pkill -f "cloudflared tunnel" || true
-nohup node index.js > ~/wa-gateway/gateway.log 2>&1 &
+sleep 1
+nohup node ~/wa-gateway/index.js > ~/wa-gateway/gateway.log 2>&1 &
 sleep 2
 rm -f ~/wa-gateway/tunnel.log
 nohup cloudflared tunnel --url http://127.0.0.1:7860 > ~/wa-gateway/tunnel.log 2>&1 &

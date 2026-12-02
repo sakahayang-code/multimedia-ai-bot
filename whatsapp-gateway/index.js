@@ -212,6 +212,10 @@ process.on("unhandledRejection", (reason) => {
   logger.error({ err: reason?.message || String(reason) }, "Unhandled Promise Rejection tertangkap (proses tetap aman berjalan)");
 });
 process.on("uncaughtException", (err) => {
+  if (err?.code === "EADDRINUSE") {
+    logger.error({ err: err.message, port: PORT }, "Port sudah dipakai instance gateway lain — proses duplikat keluar bersih agar tidak menjadi zombie");
+    process.exit(1);
+  }
   logger.error({ err: err?.message || String(err) }, "Uncaught Exception tertangkap (proses tetap aman berjalan)");
 });
 
@@ -366,6 +370,14 @@ class WhatsAppSession {
     this.consecutive405 = 0;
     this.lastPongAt = 0;
     this.lastInboundAt = 0;
+    this.connectedAt = 0;
+    this.lastRawMessageAt = 0;
+    this.lastAnyServerPushAt = 0;
+    this.pendingRawMessages = 0;
+    this.deafRecoveries = 0;
+    this.lastSilentRefreshAt = 0;
+    this.lastPresenceAt = 0;
+    this.silentReconnect = false;
     this.missedPings = 0;
     this.pingInFlight = false;
 
@@ -398,6 +410,40 @@ class WhatsAppSession {
     if (typeof ws.socket?.readyState === "number") return ws.socket.readyState;
     if (typeof ws.isOpen === "boolean") return ws.isOpen ? 1 : 3;
     return null;
+  }
+
+  /**
+   * Pulihkan "Deaf Session" Baileys secara senyap (tanpa spam Telegram & tanpa hapus creds.json).
+   * Jika mutex internal Baileys tetap macet setelah soft-refresh, lakukan clean process recycle
+   * agar daemon.sh segera menyalakan ulang proses baru yang benar-benar bersih (<15 detik).
+   */
+  triggerSilentDeafRecovery(reason, forceProcessRecycle = false) {
+    const now = Date.now();
+    this.deafRecoveries = (this.deafRecoveries || 0) + 1;
+    this.lastSilentRefreshAt = now;
+    const inboundAgoSec = this.lastInboundAt ? Math.round((now - this.lastInboundAt) / 1000) : null;
+    const rawAgoSec = this.lastRawMessageAt ? Math.round((now - this.lastRawMessageAt) / 1000) : null;
+
+    if (forceProcessRecycle) {
+      logger.warn(
+        { session: this.id, reason, inboundAgoSec, rawAgoSec, pendingRawMessages: this.pendingRawMessages, deafRecoveries: this.deafRecoveries },
+        `🔄 [${this.name}] Anti-Deaf: mendeteksi deadlock/deaf persisten (${reason}), melakukan clean process recycle agar mutex Baileys segar...`
+      );
+      setTimeout(() => process.exit(0), 600);
+      return;
+    }
+
+    logger.warn(
+      { session: this.id, reason, inboundAgoSec, rawAgoSec, pendingRawMessages: this.pendingRawMessages, deafRecoveries: this.deafRecoveries },
+      `🔄 [${this.name}] Anti-Deaf: menyegarkan socket WhatsApp secara senyap (${reason}) tanpa scan QR ulang...`
+    );
+    this.silentReconnect = true;
+    this.pendingRawMessages = 0;
+    this.stopKeepAlive();
+    this.isConnected = false;
+    this.connectionStatus = "reconnecting";
+    this.lastDisconnect = { statusCode: 408, message: `Anti-Deaf silent refresh (${reason})`, at: new Date().toISOString() };
+    this.start();
   }
 
   /**
@@ -440,8 +486,11 @@ class WhatsAppSession {
         this.missedPings = 0;
         this.lastPongAt = Date.now();
 
-        // Pertahankan presence online (non-fatal jika gagal sesaat)
-        withTimeout(this.sock.sendPresenceUpdate("available"), 10000, "WA Presence").catch(() => {});
+        // Pertahankan presence online dengan batas maksimal 1x tiap 3 menit (hindari spam presence ke WA)
+        if ((Date.now() - (this.lastPresenceAt || 0)) >= 180000) {
+          this.lastPresenceAt = Date.now();
+          withTimeout(this.sock.sendPresenceUpdate("available"), 10000, "WA Presence").catch(() => {});
+        }
         logger.debug({ session: this.id }, `[${this.name}] Ping-pong sehat & presence aktif`);
       } catch (e) {
         if (myToken !== this.sockToken) return;
@@ -592,17 +641,50 @@ class WhatsAppSession {
         syncFullHistory: false, // JANGAN download riwayat lama agar stabil dan hemat RAM
         markOnlineOnConnect: true, // Pastikan WhatsApp server mencatat status online
         keepAliveIntervalMs: 20000, // Ping Baileys WS setiap 20 detik agar koneksi TCP tidak putus
-        connectTimeoutMs: 60000,
-        defaultQueryTimeoutMs: 60000,
+        connectTimeoutMs: 45000,
+        defaultQueryTimeoutMs: 25000, // Batas tegas agar query/prekey inside messageMutex tidak pernah hang 60d
+        transactionOpts: { maxCommitRetries: 3, delayBetweenTriesMs: 400 }, // Cegah lock transaksi Signal terlalu lama di Termux
         retryRequestDelayMs: 250,
         generateHighQualityLinkPreview: false,
         emitOwnEvents: true,
+        shouldIgnoreJid: (jid) => !jid || jid === "status@broadcast", // Abaikan ratusan status@broadcast terenkripsi agar tidak memicu deadlock messageMutex
         getMessage: async (key) => {
           if (key?.id && messageCache.has(key.id)) {
             return messageCache.get(key.id);
           }
           return undefined;
         }
+      });
+
+      // Detektor "Deaf Session" & deadlock messageMutex Baileys:
+      // Pantau stanza mentah CB:message / CB:receipt / CB:notification langsung dari WebSocket
+      // SEBELUM masuk ke messageMutex Baileys.
+      if (this.sock.ws && typeof this.sock.ws.on === "function") {
+        this.sock.ws.on("CB:message", (node) => {
+          if (myToken !== this.sockToken) return;
+          const fromJid = String(node?.attrs?.from || "");
+          if (fromJid === "status@broadcast") return;
+          const ts = Date.now();
+          this.lastRawMessageAt = ts;
+          this.lastAnyServerPushAt = ts;
+          this.pendingRawMessages = (this.pendingRawMessages || 0) + 1;
+        });
+        this.sock.ws.on("CB:receipt", () => {
+          if (myToken !== this.sockToken) return;
+          this.lastAnyServerPushAt = Date.now();
+        });
+        this.sock.ws.on("CB:notification", () => {
+          if (myToken !== this.sockToken) return;
+          this.lastAnyServerPushAt = Date.now();
+        });
+      }
+      this.sock.ev.on("messages.update", () => {
+        if (myToken !== this.sockToken) return;
+        this.lastAnyServerPushAt = Date.now();
+      });
+      this.sock.ev.on("message-receipt.update", () => {
+        if (myToken !== this.sockToken) return;
+        this.lastAnyServerPushAt = Date.now();
       });
 
       this.sock.ev.on("creds.update", async () => {
@@ -685,7 +767,7 @@ class WhatsAppSession {
             this.consecutive405 = 0;
           }
 
-          if (wasConnected && statusCode !== 515 && statusCode !== DisconnectReason.restartRequired) {
+          if (wasConnected && !this.silentReconnect && statusCode !== 515 && statusCode !== DisconnectReason.restartRequired) {
             await notifyWorker({
               event: "disconnected",
               session: this.id,
@@ -718,6 +800,7 @@ class WhatsAppSession {
               this.currentQr = null;
               this.currentQrBuffer = null;
               this.logoutAttempts = 0;
+              this.silentReconnect = false;
 
               // Backup direktori daripada menghapus permanen
               try {
@@ -750,13 +833,20 @@ class WhatsAppSession {
 
           // 3. Kasus belum pernah login, dan waktu scan QR kedaluwarsa (408 / QR refs ended)
           if (errMessage.includes("QR refs attempts ended") || statusCode === 408) {
-            logger.info({ session: this.id }, `[${this.name}] QR scan kedaluwarsa. Menyiapkan QR baru...`);
             this.currentQr = null;
             this.currentQrBuffer = null;
             try {
               fs.rmSync(this.dir, { recursive: true, force: true });
               fs.mkdirSync(this.dir, { recursive: true });
             } catch {}
+            // Untuk sesi sekunder (bot2) yang tidak pernah dipairing, berhenti idle agar tidak spam QR tiap 20 detik
+            if (this.id !== "default") {
+              this.connectionStatus = "idle";
+              this.sock = null;
+              logger.info({ session: this.id }, `[${this.name}] QR scan selesai tanpa pairing — masuk mode idle (siap diaktifkan saat diminta QR).`);
+              return;
+            }
+            logger.info({ session: this.id }, `[${this.name}] QR scan kedaluwarsa. Menyiapkan QR baru...`);
             this.reconnectTimer = setTimeout(() => this.start(), 2000);
             return;
           }
@@ -767,7 +857,13 @@ class WhatsAppSession {
             : 4000;
           this.reconnectTimer = setTimeout(() => this.start(), defaultDelay);
         } else if (connection === "open") {
+          const nowOpen = Date.now();
+          const wasSilent = Boolean(this.silentReconnect);
+          this.silentReconnect = false;
           this.isConnected = true;
+          this.connectedAt = nowOpen;
+          this.lastAnyServerPushAt = nowOpen;
+          this.pendingRawMessages = 0;
           this.currentQr = null;
           this.currentQrBuffer = null;
           this.connectionStatus = "connected";
@@ -800,7 +896,7 @@ class WhatsAppSession {
             name: this.sock.user?.name || state.creds?.me?.name || this.name
           };
 
-          logger.info({ session: this.id, connectedUser: this.connectedUser }, `🎉 [${this.name}] WhatsApp berhasil terhubung & stabil! (+${phone})`);
+          logger.info({ session: this.id, connectedUser: this.connectedUser, silent: wasSilent }, `🎉 [${this.name}] WhatsApp berhasil terhubung & stabil! (+${phone})`);
 
           await notifyWorker({
             event: "connected",
@@ -809,7 +905,8 @@ class WhatsAppSession {
             phone,
             lid,
             id: rawUserId,
-            name: this.connectedUser.name
+            name: this.connectedUser.name,
+            silent: wasSilent
           });
 
           // Backup kredensial ke D1 saat koneksi berhasil dibuka
@@ -820,9 +917,13 @@ class WhatsAppSession {
       // Menerima pesan masuk dari pengguna WhatsApp untuk sesi ini
       this.sock.ev.on("messages.upsert", async (upsertEvent) => {
         if (myToken !== this.sockToken) return; // abaikan event dari socket lama
-        this.lastInboundAt = Date.now();
-        this.lastPongAt = Date.now();
+        const nowMsg = Date.now();
+        this.lastInboundAt = nowMsg;
+        this.lastAnyServerPushAt = nowMsg;
+        this.lastPongAt = nowMsg;
         this.missedPings = 0;
+        this.pendingRawMessages = 0;
+        this.deafRecoveries = 0;
 
         const evType = upsertEvent?.type;
         const msgList = upsertEvent?.messages || [];
@@ -1484,7 +1585,7 @@ app.get("/", (req, res) => {
  */
 app.get("/ping", (req, res) => {
   const now = Date.now();
-  // Trigger presence pada sesi aktif & otomatis pulihkan sesi yang macet terputus
+  // Cek kesehatan sesi aktif (batasi presence update maksimal 1x tiap 3 menit agar tidak spam WA setiap 15d)
   for (const s of sessions.values()) {
     if (s.isConnected && s.sock) {
       const wsState = s.getWsReadyState();
@@ -1494,7 +1595,8 @@ app.get("/ping", (req, res) => {
         s.isConnected = false;
         s.connectionStatus = "reconnecting";
         s.start();
-      } else {
+      } else if ((now - (s.lastPresenceAt || 0)) >= 180000) {
+        s.lastPresenceAt = now;
         withTimeout(s.sock.sendPresenceUpdate("available"), 8000, "Ping Presence").catch(() => {});
       }
     } else if (s.hasSavedSession() && !s.isConnected && !s.reconnectTimer && (now - (s.lastStartAt || 0)) > 60000) {
@@ -1513,7 +1615,9 @@ app.get("/ping", (req, res) => {
       connected: s.isConnected,
       wsReadyState: s.getWsReadyState(),
       missedPings: s.missedPings || 0,
-      lastPongAgoSec: s.lastPongAt ? Math.round((now - s.lastPongAt) / 1000) : null
+      lastPongAgoSec: s.lastPongAt ? Math.round((now - s.lastPongAt) / 1000) : null,
+      lastInboundAgoSec: s.lastInboundAt ? Math.round((now - s.lastInboundAt) / 1000) : null,
+      pendingRawMessages: s.pendingRawMessages || 0
     }))
   });
 });
@@ -1590,10 +1694,10 @@ app.get("/qr.png", requireSecret, async (req, res) => {
     return res.status(400).send(`${sess.name} sudah terhubung (+${sess.connectedUser?.phone}). Tidak memerlukan scan QR.`);
   }
 
-  // Pastikan sesi benar-benar berjalan; jika macet >25 detik tanpa QR, mulai ulang bersih
+  // Pastikan sesi benar-benar berjalan; jika idle/macet >25 detik tanpa QR, mulai ulang bersih
   const stuckMs = Date.now() - (sess.lastStartAt || 0);
   if (!sess.currentQr && !sess.currentQrBuffer) {
-    if (!sess.sock || sess.connectionStatus === "disconnected" || sess.connectionStatus === "initializing") {
+    if (!sess.sock || sess.connectionStatus === "idle" || sess.connectionStatus === "disconnected" || sess.connectionStatus === "initializing") {
       sess.start();
     } else if (stuckMs > 25000 && !sess.hasSavedSession()) {
       logger.warn({ session: sess.id, stuckMs }, `[${sess.name}] Tidak ada QR >25 detik, memulai ulang sesi...`);
@@ -1653,6 +1757,23 @@ app.get("/qr", requireSecret, async (req, res) => {
     });
   }
 
+  if (!sess.currentQr && (!sess.sock || sess.connectionStatus === "idle" || sess.connectionStatus === "disconnected" || sess.connectionStatus === "initializing")) {
+    sess.start();
+    for (let i = 0; i < 12 && !sess.currentQr && !sess.isConnected; i++) {
+      await new Promise(r => setTimeout(r, 500));
+    }
+    if (sess.isConnected) {
+      return res.json({
+        ok: false,
+        session: sess.id,
+        name: sess.name,
+        connected: true,
+        phone: sess.connectedUser?.phone,
+        message: `${sess.name} sudah terhubung.`
+      });
+    }
+  }
+
   if (!sess.currentQr) {
     return res.json({
       ok: false,
@@ -1679,6 +1800,7 @@ app.get("/qr", requireSecret, async (req, res) => {
  */
 app.get("/logs", requireSecret, (req, res) => {
   try {
+    const maxLines = Math.max(20, Math.min(500, parseInt(req.query.lines || "120", 10) || 120));
     const possiblePaths = [
       path.join(process.env.HOME || "/data/data/com.termux/files/home", "wa-gateway", "gateway.log"),
       path.join(__dirname, "gateway.log"),
@@ -1687,7 +1809,7 @@ app.get("/logs", requireSecret, (req, res) => {
     for (const p of possiblePaths) {
       if (fs.existsSync(p)) {
         const content = fs.readFileSync(p, "utf8");
-        const lines = content.trim().split("\n").slice(-80).join("\n");
+        const lines = content.trim().split("\n").slice(-maxLines).join("\n");
         return res.type("text/plain").send(lines);
       }
     }
@@ -1718,8 +1840,13 @@ app.get("/diag", requireSecret, (req, res) => {
       waVersionSource: s.waVersionSource || null,
       wsReadyState: s.getWsReadyState(),
       missedPings: s.missedPings || 0,
+      connectedAgoSec: s.connectedAt ? Math.round((now - s.connectedAt) / 1000) : null,
       lastPongAgoSec: s.lastPongAt ? Math.round((now - s.lastPongAt) / 1000) : null,
       lastInboundAgoSec: s.lastInboundAt ? Math.round((now - s.lastInboundAt) / 1000) : null,
+      lastRawMessageAgoSec: s.lastRawMessageAt ? Math.round((now - s.lastRawMessageAt) / 1000) : null,
+      lastAnyServerPushAgoSec: s.lastAnyServerPushAt ? Math.round((now - s.lastAnyServerPushAt) / 1000) : null,
+      pendingRawMessages: s.pendingRawMessages || 0,
+      deafRecoveries: s.deafRecoveries || 0,
       lastDisconnect: s.lastDisconnect
     })),
     recentEvents: recentUpsertEvents.slice(-25)
@@ -4423,11 +4550,57 @@ app.use((err, req, res, next) => {
   res.status(err?.status || 500).json({ ok: false, error: err?.message || "Internal gateway error" });
 });
 
-// Jalankan HTTP Server dan aktifkan semua sesi Baileys
-app.listen(PORT, () => {
-  logger.info(`🚀 WhatsApp Gateway (Multi-Session Anti-Logout & Anti-Zombie) berjalan di port ${PORT}`);
+// Perbaiki otomatis pola lama pgrep/pkill "node index.js" di Termux start.sh & ~/.bashrc
+// agar membuka Termux tidak pernah memunculkan proses duplikat EADDRINUSE atau mereset tunnel berulang.
+function repairTermuxScriptsIfNeeded() {
+  try {
+    const homeDir = process.env.HOME || "/data/data/com.termux/files/home";
+    const startPath = path.join(homeDir, "wa-gateway", "start.sh");
+    if (fs.existsSync(startPath)) {
+      const orig = fs.readFileSync(startPath, "utf8");
+      let updated = orig;
+      if (updated.includes('pkill -f "node index.js"')) {
+        updated = updated.replace('pkill -f "node index.js"', 'pkill -f "wa-gateway/index.js|node.*index.js"');
+      }
+      if (updated.includes("nohup node index.js >")) {
+        updated = updated.replace("nohup node index.js >", "sleep 1\nnohup node ~/wa-gateway/index.js >");
+      }
+      if (updated !== orig) {
+        fs.writeFileSync(startPath, updated, "utf8");
+        logger.info("🔧 [Self-Repair] start.sh Termux diperbaiki otomatis (anti-EADDRINUSE & anti-duplikat)");
+      }
+    }
+    const bashrcPath = path.join(homeDir, ".bashrc");
+    if (fs.existsSync(bashrcPath)) {
+      const origRc = fs.readFileSync(bashrcPath, "utf8");
+      if (origRc.includes('! pgrep -f "node index.js" > /dev/null')) {
+        const updatedRc = origRc.replace(
+          '! pgrep -f "node index.js" > /dev/null',
+          '! curl -s --max-time 2 http://127.0.0.1:7860/ping > /dev/null 2>&1 && ! pgrep -f "wa-gateway/index.js|node.*index.js" > /dev/null'
+        );
+        fs.writeFileSync(bashrcPath, updatedRc, "utf8");
+        logger.info("🔧 [Self-Repair] ~/.bashrc Termux diperbaiki otomatis (anti-relaunch saat gateway aktif)");
+      }
+    }
+  } catch (err) {
+    logger.debug({ err: err?.message }, "Termux script self-repair skipped");
+  }
+}
+
+// Jalankan HTTP Server dan aktifkan sesi Baileys
+const server = app.listen(PORT, () => {
+  logger.info(`🚀 WhatsApp Gateway (Multi-Session Anti-Logout, Anti-Zombie & Anti-Deaf) berjalan di port ${PORT}`);
+  repairTermuxScriptsIfNeeded();
+
   for (const s of sessions.values()) {
-    s.start();
+    // Selalu jalankan Bot Utama; untuk Bot Kedua (bot2), hanya auto-start jika sudah punya sesi tersimpan
+    // agar tidak looping spam QR tiap 20 detik ketika tidak digunakan.
+    if (s.id === "default" || s.hasSavedSession()) {
+      s.start();
+    } else {
+      s.connectionStatus = "idle";
+      logger.info({ session: s.id }, `[${s.name}] Mode idle (belum dipairing — otomatis aktif saat diminta QR).`);
+    }
   }
 
   // Lapisan 1: Muat cache Patroli CCTV lokal seketika saat startup (0 detik recovery setelah restart/update)
@@ -4437,7 +4610,7 @@ app.listen(PORT, () => {
     pullCctvPatrolConfigFromWorker().catch(() => {});
   }, 4000);
 
-  // Global Watchdog setiap 60 detik: tangkap sesi macet/zombie, sinkronkan Patroli CCTV & jaga ukuran file log tetap ramping
+  // Global Watchdog setiap 60 detik: tangkap sesi zombie/deaf Baileys, sinkronkan Patroli CCTV & jaga ukuran file log tetap ramping
   setInterval(() => {
     const now = Date.now();
     for (const s of sessions.values()) {
@@ -4452,6 +4625,36 @@ app.listen(PORT, () => {
             s.connectionStatus = "reconnecting";
             s.lastDisconnect = { statusCode: 408, message: "Watchdog zombie recovery", at: new Date().toISOString() };
             s.start();
+            continue;
+          }
+
+          // Anti-Deaf Tier A (Instan): Stanza mentah CB:message masuk di WebSocket, tapi messages.upsert tidak pernah terpanggil (>25d)
+          // Ini bukti 100% deadlock messageMutex / retryMutex Baileys.
+          const lastUpsertOrConn = Math.max(s.lastInboundAt || 0, s.connectedAt || 0);
+          if ((s.pendingRawMessages || 0) >= 2 && s.lastRawMessageAt && (now - lastUpsertOrConn) > 25000) {
+            const needRecycle = (s.deafRecoveries || 0) >= 1;
+            s.triggerSilentDeafRecovery(needRecycle ? "raw_message_mutex_deadlock_persistent" : "raw_message_mutex_deadlock", needRecycle);
+            continue;
+          }
+
+          // Anti-Deaf Tier B (Aliran pesan senyap / Server ACK flow-control cutoff, Baileys #2491/#2908):
+          // Socket masih OPEN dan IQ ping masih sukses, namun server WA berhenti mengirim messages.upsert.
+          const sinceConnectedMs = now - (s.connectedAt || s.lastStartAt || now);
+          const inboundSilentMs = now - lastUpsertOrConn;
+          const pushSilentMs = now - Math.max(s.lastAnyServerPushAt || 0, s.connectedAt || 0);
+          const sinceLastRefreshMs = now - (s.lastSilentRefreshAt || 0);
+          if (
+            s.hasSavedSession() &&
+            sinceConnectedMs >= 15 * 60 * 1000 &&
+            sinceLastRefreshMs >= 15 * 60 * 1000 &&
+            (pushSilentMs >= 20 * 60 * 1000 || inboundSilentMs >= 30 * 60 * 1000)
+          ) {
+            const hasBgPushWithoutUpsert = (s.lastAnyServerPushAt || 0) > ((s.lastInboundAt || 0) + 60000);
+            const needRecycle = (s.deafRecoveries || 0) >= 2 && process.uptime() >= 1800 && (hasBgPushWithoutUpsert || process.uptime() >= 4 * 3600);
+            const reason = pushSilentMs >= 20 * 60 * 1000
+              ? `no_server_push_${Math.round(pushSilentMs / 60000)}m`
+              : `no_upsert_${Math.round(inboundSilentMs / 60000)}m`;
+            s.triggerSilentDeafRecovery(reason, needRecycle);
           }
         } else if (s.hasSavedSession() && !s.reconnectTimer && (now - (s.lastStartAt || 0)) > 75000) {
           logger.warn({ session: s.id }, `🚨 [${s.name}] Watchdog mendeteksi sesi tersimpan tidak aktif >75 detik, menyambungkan ulang...`);
@@ -4479,4 +4682,12 @@ app.listen(PORT, () => {
       }
     } catch {}
   }, 60000);
+});
+
+server.on("error", (err) => {
+  if (err?.code === "EADDRINUSE") {
+    logger.error({ port: PORT }, "Port gateway sudah digunakan oleh instance aktif lain — keluar bersih agar tidak menjadi proses zombie.");
+    process.exit(1);
+  }
+  logger.error({ err: err?.message || String(err) }, "HTTP server error");
 });
