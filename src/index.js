@@ -57,9 +57,11 @@ import {
   handleLaptopAck,
   handleLaptopCallback,
   handleLaptopCommand,
+  handleLaptopSearchInput,
   verifyLaptopToken,
   renderWindowsAgentPs1,
   renderWindowsShieldPs1,
+  renderWindowsTaskRunnerPs1,
   renderWindowsInstallPs1
 } from "./lib/laptop_guard.js";
 
@@ -12156,6 +12158,12 @@ async function handleMessage(env, message) {
       }
     }
 
+    if (adminState && adminState.startsWith("awaiting_laptop_search_")) {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      await handleLaptopSearchInput(env, chatId, adminState.slice("awaiting_laptop_search_".length), text);
+      return;
+    }
+
     if (adminState === "awaiting_factory_bot_token") {
       await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
       if (text.startsWith("/cancel")) {
@@ -20222,6 +20230,18 @@ export default {
         });
       }
       return new Response(renderWindowsShieldPs1(), {
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
+      });
+    }
+    if (url.pathname === "/laptop/task_runner.ps1" && request.method === "GET") {
+      const token = url.searchParams.get("token") || request.headers.get("x-laptop-token") || "";
+      if (!(await verifyLaptopToken(env, token))) {
+        return new Response("Access Denied: Token tidak valid.", {
+          status: 403,
+          headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
+        });
+      }
+      return new Response(renderWindowsTaskRunnerPs1(), {
         headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
       });
     }

@@ -1,10 +1,21 @@
 /**
- * laptop_guard.js - Modul Kunci & Kontrol Daya Laptop Jarak Jauh (Windows 10)
- * Mendukung Kunci Layar + Buka Kunci (Telegram), Lock Windows, Sleep (Tidur), dan Shutdown secara aman dari Telegram Admin.
- * Menggunakan agen PowerShell 5.1 bawaan Windows 10 (tanpa perlu instal Node.js/Python/Tunnel).
+ * laptop_guard.js - Modul Kunci, Installer Aplikasi & Kontrol Daya Laptop Jarak Jauh (Windows 10)
+ * Mendukung Kunci/Buka Layar (Telegram), Lock Windows, Sleep, Shutdown, Install Aplikasi 1-Klik & Bebas (WinGet),
+ * serta Scan & Update Driver Resmi Windows Update.
  */
 
 import { sendText, answerCallback } from "./telegram.js";
+import {
+  APP_BUNDLES,
+  APP_CATEGORIES,
+  POPULAR_APPS,
+  getAppsByCategory,
+  isValidWingetId,
+  sanitizeSearchQuery,
+  renderWindowsTaskRunnerPs1
+} from "./laptop_software.js";
+
+export { renderWindowsTaskRunnerPs1 };
 
 const ONLINE_THRESHOLD_MS = 45 * 1000;
 const COMMAND_TTL_MS = 90 * 1000;
@@ -43,6 +54,7 @@ export async function ensureLaptopTables(env) {
         is_charging INTEGER DEFAULT 0,
         local_ip TEXT,
         shield_locked INTEGER DEFAULT 0,
+        is_admin INTEGER DEFAULT 0,
         last_seen INTEGER NOT NULL DEFAULT 0,
         last_action TEXT,
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -51,11 +63,15 @@ export async function ensureLaptopTables(env) {
     await env.DB.prepare(
       "ALTER TABLE laptop_devices ADD COLUMN shield_locked INTEGER DEFAULT 0"
     ).run().catch(() => {});
+    await env.DB.prepare(
+      "ALTER TABLE laptop_devices ADD COLUMN is_admin INTEGER DEFAULT 0"
+    ).run().catch(() => {});
     await env.DB.prepare(`
       CREATE TABLE IF NOT EXISTS laptop_commands (
         id TEXT PRIMARY KEY,
         device_id TEXT NOT NULL,
         action TEXT NOT NULL,
+        payload TEXT,
         status TEXT NOT NULL DEFAULT 'PENDING',
         requested_by TEXT,
         result_msg TEXT,
@@ -65,8 +81,20 @@ export async function ensureLaptopTables(env) {
       )
     `).run();
     await env.DB.prepare(
+      "ALTER TABLE laptop_commands ADD COLUMN payload TEXT"
+    ).run().catch(() => {});
+    await env.DB.prepare(
       "CREATE INDEX IF NOT EXISTS idx_laptop_cmd_dev_status ON laptop_commands(device_id, status, expires_at_ms)"
     ).run().catch(() => {});
+    await env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS laptop_search_cache (
+        code TEXT PRIMARY KEY,
+        device_id TEXT NOT NULL,
+        pkg_id TEXT NOT NULL,
+        pkg_name TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      )
+    `).run().catch(() => {});
   } catch (e) {
     console.warn("ensureLaptopTables warning:", e?.message || e);
   }
@@ -143,6 +171,7 @@ export async function deleteLaptopDevice(env, deviceId) {
   await ensureLaptopTables(env);
   if (!env.DB || !deviceId) return false;
   await env.DB.prepare("DELETE FROM laptop_commands WHERE device_id = ?").bind(String(deviceId)).run().catch(() => {});
+  await env.DB.prepare("DELETE FROM laptop_search_cache WHERE device_id = ?").bind(String(deviceId)).run().catch(() => {});
   await env.DB.prepare("DELETE FROM laptop_devices WHERE device_id = ?").bind(String(deviceId)).run();
   return true;
 }
@@ -161,18 +190,56 @@ function actionLabel(action) {
   if (action === "lock") return "🔒 Lock Windows";
   if (action === "sleep") return "💤 Sleep (Tidur)";
   if (action === "shutdown") return "⏻ Shutdown (Matikan)";
+  if (action === "app_install") return "📥 Instalasi Aplikasi";
+  if (action === "app_bundle") return "📦 Instalasi Paket Aplikasi";
+  if (action === "app_search") return "🔍 Pencarian Aplikasi WinGet";
+  if (action === "app_upgrade_all") return "⬆️ Update Semua Aplikasi";
+  if (action === "driver_scan") return "🔍 Pemindaian Driver Resmi";
+  if (action === "driver_update") return "🧩 Update Driver Resmi";
   return action;
 }
 
 /**
- * Buat antrean perintah untuk laptop (dengan TTL 90 detik agar tidak mengeksekusi perintah basi).
+ * Buat antrean perintah untuk laptop (dengan TTL 90 detik & validasi payload ketat).
  */
-export async function queueLaptopCommand(env, deviceId, action, requestedByChatId) {
+export async function queueLaptopCommand(env, deviceId, action, requestedByChatId, payloadObj = null) {
   await ensureLaptopTables(env);
-  const allowed = ["shield", "unlock", "lock", "sleep", "shutdown"];
+  const allowed = [
+    "shield", "unlock", "lock", "sleep", "shutdown",
+    "app_install", "app_bundle", "app_search", "app_upgrade_all",
+    "driver_scan", "driver_update"
+  ];
   if (!allowed.includes(action)) {
-    return { ok: false, error: "Aksi tidak dikenali. Gunakan shield, unlock, lock, sleep, atau shutdown." };
+    return { ok: false, error: "Aksi tidak dikenali." };
   }
+
+  let cleanPayload = null;
+  if (action === "app_install") {
+    const pkgId = String(payloadObj?.id || "").trim();
+    if (!isValidWingetId(pkgId)) {
+      return { ok: false, error: "ID paket WinGet tidak valid." };
+    }
+    cleanPayload = { id: pkgId, name: String(payloadObj?.name || pkgId).trim().slice(0, 64) };
+  } else if (action === "app_bundle") {
+    const ids = Array.isArray(payloadObj?.ids)
+      ? payloadObj.ids.map(x => String(x || "").trim()).filter(isValidWingetId).slice(0, 12)
+      : [];
+    if (ids.length === 0) {
+      return { ok: false, error: "Daftar paket bundel kosong atau tidak valid." };
+    }
+    cleanPayload = {
+      bundleId: String(payloadObj?.bundleId || "custom").slice(0, 32),
+      name: String(payloadObj?.name || "Paket Aplikasi").slice(0, 64),
+      ids
+    };
+  } else if (action === "app_search") {
+    const q = sanitizeSearchQuery(payloadObj?.query);
+    if (q.length < 2) {
+      return { ok: false, error: "Kata kunci pencarian minimal 2 karakter." };
+    }
+    cleanPayload = { query: q };
+  }
+
   const dev = await getLaptopDevice(env, deviceId);
   if (!dev) {
     return { ok: false, error: "Perangkat laptop tidak ditemukan." };
@@ -184,7 +251,7 @@ export async function queueLaptopCommand(env, deviceId, action, requestedByChatI
       ok: false,
       offline: true,
       device: dev,
-      error: `Laptop *${escapeMd(dev.hostname)}* sedang OFFLINE (terakhir aktif ${formatAgoIndonesian(dev.agoSec)}). Perintah dibatalkan agar laptop tidak terkunci/mati mendadak saat nanti dinyalakan.`
+      error: `Laptop *${escapeMd(dev.hostname)}* sedang OFFLINE (terakhir aktif ${formatAgoIndonesian(dev.agoSec)}). Perintah dibatalkan agar laptop tidak mengeksekusi perintah lama saat nanti dinyalakan.`
     };
   }
 
@@ -194,19 +261,21 @@ export async function queueLaptopCommand(env, deviceId, action, requestedByChatI
   ).bind(dev.device_id).run().catch(() => {});
 
   const cmdId = crypto.randomUUID();
+  const payloadJson = cleanPayload ? JSON.stringify(cleanPayload) : null;
   await env.DB.prepare(`
-    INSERT INTO laptop_commands (id, device_id, action, status, requested_by, created_at_ms, expires_at_ms)
-    VALUES (?, ?, ?, 'PENDING', ?, ?, ?)
+    INSERT INTO laptop_commands (id, device_id, action, payload, status, requested_by, created_at_ms, expires_at_ms)
+    VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?)
   `).bind(
     cmdId,
     dev.device_id,
     action,
+    payloadJson,
     String(requestedByChatId || ""),
     now,
     now + COMMAND_TTL_MS
   ).run();
 
-  return { ok: true, commandId: cmdId, device: dev, action };
+  return { ok: true, commandId: cmdId, device: dev, action, payload: cleanPayload };
 }
 
 /**
@@ -244,13 +313,16 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
   const now = Date.now();
   const isHeartbeat = Boolean(body.heartbeat);
 
-  const existing = await env.DB.prepare("SELECT device_id, last_seen, shield_locked FROM laptop_devices WHERE device_id = ?")
+  const existing = await env.DB.prepare("SELECT device_id, last_seen, shield_locked, is_admin FROM laptop_devices WHERE device_id = ?")
     .bind(deviceId).first();
   const isNewDevice = !existing;
   const hasShieldField = Object.prototype.hasOwnProperty.call(body, "shieldLocked");
   const shieldLockedVal = body.shieldLocked ? 1 : 0;
+  const hasAdminField = Object.prototype.hasOwnProperty.call(body, "isAdmin");
+  const isAdminVal = body.isAdmin ? 1 : 0;
   const shieldChanged = hasShieldField && existing && Number(existing.shield_locked || 0) !== shieldLockedVal;
-  const shouldWriteDevice = isNewDevice || isHeartbeat || shieldChanged || (now - Number(existing?.last_seen || 0)) >= 20000;
+  const adminChanged = hasAdminField && existing && Number(existing.is_admin || 0) !== isAdminVal;
+  const shouldWriteDevice = isNewDevice || isHeartbeat || shieldChanged || adminChanged || (now - Number(existing?.last_seen || 0)) >= 20000;
 
   if (shouldWriteDevice) {
     const username = String(body.username || "").trim().slice(0, 64);
@@ -263,8 +335,8 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
     const localIp = String(body.localIp || "").trim().slice(0, 45);
 
     await env.DB.prepare(`
-      INSERT INTO laptop_devices (device_id, hostname, username, os_info, battery_pct, is_charging, local_ip, shield_locked, last_seen)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO laptop_devices (device_id, hostname, username, os_info, battery_pct, is_charging, local_ip, shield_locked, is_admin, last_seen)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(device_id) DO UPDATE SET
         hostname = excluded.hostname,
         username = CASE WHEN excluded.username != '' THEN excluded.username ELSE laptop_devices.username END,
@@ -273,10 +345,11 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
         is_charging = CASE WHEN ? = 1 THEN excluded.is_charging ELSE laptop_devices.is_charging END,
         local_ip = CASE WHEN excluded.local_ip != '' THEN excluded.local_ip ELSE laptop_devices.local_ip END,
         shield_locked = CASE WHEN ? = 1 THEN excluded.shield_locked ELSE laptop_devices.shield_locked END,
+        is_admin = CASE WHEN ? = 1 THEN excluded.is_admin ELSE laptop_devices.is_admin END,
         last_seen = excluded.last_seen
     `).bind(
-      deviceId, hostname, username, osInfo, batteryPct, isCharging, localIp, shieldLockedVal, now,
-      hasBatteryField ? 1 : 0, hasBatteryField ? 1 : 0, hasShieldField ? 1 : 0
+      deviceId, hostname, username, osInfo, batteryPct, isCharging, localIp, shieldLockedVal, isAdminVal, now,
+      hasBatteryField ? 1 : 0, hasBatteryField ? 1 : 0, hasShieldField ? 1 : 0, hasAdminField ? 1 : 0
     ).run();
 
     if (isNewDevice && typeof notifyAdminFn === "function") {
@@ -285,8 +358,9 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
         `• *Nama Perangkat:* \`${escapeMd(hostname)}\`\n` +
         (username ? `• *Pengguna:* \`${escapeMd(username)}\`\n` : "") +
         `• *OS:* ${escapeMd(osInfo)}\n` +
+        `• *Mode:* ${isAdminVal ? "👑 Administrator (Auto-Install Aktif)" : "👤 User Biasa"}\n` +
         `• *Status:* 🟢 *ONLINE*\n\n` +
-        `Anda sekarang dapat mengunci & membuka layar (*🛡️ Kunci Layar / 🔓 Buka Kunci*), *Lock Windows*, *Sleep*, atau *Shutdown* langsung dari Telegram.`,
+        `Anda sekarang dapat mengontrol layar, daya, instalasi aplikasi, dan pembaruan driver langsung dari Telegram.`,
         {
           parse_mode: "Markdown",
           reply_markup: {
@@ -294,6 +368,10 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
               [
                 { text: "🛡️ Kunci Layar", callback_data: `laptop_act_shield_${deviceId}` },
                 { text: "🔓 Buka Kunci", callback_data: `laptop_act_unlock_${deviceId}` }
+              ],
+              [
+                { text: "📦 Install Aplikasi", callback_data: `laptop_apps_${deviceId}` },
+                { text: "🧩 Driver & Update", callback_data: `laptop_drv_${deviceId}` }
               ],
               [
                 { text: "🔒 Lock Win", callback_data: `laptop_act_lock_${deviceId}` },
@@ -318,7 +396,7 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
   // Ambil 1 perintah aktif tertua dan tandai DISPATCHED secara atomik (at-most-once agar Sleep/Shutdown tidak pernah jalan 2x)
   let dispatchedCmd = null;
   const cmd = await env.DB.prepare(`
-    SELECT id, action FROM laptop_commands
+    SELECT id, action, payload FROM laptop_commands
     WHERE device_id = ? AND status = 'PENDING' AND expires_at_ms >= ?
     ORDER BY created_at_ms ASC LIMIT 1
   `).bind(deviceId, now).first();
@@ -328,7 +406,11 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
       "UPDATE laptop_commands SET status = 'DISPATCHED' WHERE id = ? AND status = 'PENDING'"
     ).bind(cmd.id).run();
     if ((claim?.meta?.changes ?? 1) > 0) {
-      dispatchedCmd = { id: cmd.id, action: cmd.action };
+      let parsedPayload = null;
+      if (cmd.payload) {
+        try { parsedPayload = JSON.parse(cmd.payload); } catch { parsedPayload = null; }
+      }
+      dispatchedCmd = { id: cmd.id, action: cmd.action, payload: parsedPayload };
     }
   }
 
@@ -342,7 +424,7 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
 }
 
 /**
- * Endpoint HTTP POST /api/laptop/ack (agen melapor status eksekusi)
+ * Endpoint HTTP POST /api/laptop/ack (agen melapor status RUNNING / DONE / FAILED)
  */
 export async function handleLaptopAck(request, env) {
   const token = request.headers.get("x-laptop-token") || "";
@@ -365,8 +447,8 @@ export async function handleLaptopAck(request, env) {
 
   const commandId = String(body.commandId || "").trim();
   const deviceId = String(body.deviceId || "").trim();
-  const status = body.status === "FAILED" ? "FAILED" : "DONE";
-  const message = String(body.message || "").trim().slice(0, 240);
+  const status = body.status === "FAILED" ? "FAILED" : (body.status === "RUNNING" ? "RUNNING" : "DONE");
+  const message = String(body.message || "").trim().slice(0, 2400);
   if (!commandId) {
     return new Response(JSON.stringify({ ok: false, error: "Missing commandId" }), {
       status: 400,
@@ -384,8 +466,29 @@ export async function handleLaptopAck(request, env) {
   }
 
   const now = Date.now();
+  const targetDevId = deviceId || cmd.device_id;
+
+  // Status RUNNING: kirim update progres ke Telegram tanpa menutup perintah
+  if (status === "RUNNING") {
+    await env.DB.prepare(
+      "UPDATE laptop_commands SET status = 'RUNNING', result_msg = ? WHERE id = ? AND status IN ('PENDING', 'DISPATCHED')"
+    ).bind(message, commandId).run().catch(() => {});
+    if (cmd.requested_by && message) {
+      const dev = await env.DB.prepare("SELECT hostname FROM laptop_devices WHERE device_id = ?")
+        .bind(cmd.device_id).first().catch(() => null);
+      const devName = dev?.hostname || cmd.device_id;
+      await sendText(env, cmd.requested_by,
+        `⚙️ *Sedang Diproses di \`${escapeMd(devName)}\`*\n\n${escapeMd(message)}`,
+        { parse_mode: "Markdown" }
+      ).catch(() => {});
+    }
+    return new Response(JSON.stringify({ ok: true, status: "RUNNING" }), {
+      headers: { "content-type": "application/json; charset=utf-8" }
+    });
+  }
+
   const updateRes = await env.DB.prepare(
-    "UPDATE laptop_commands SET status = ?, result_msg = ?, executed_at_ms = ? WHERE id = ? AND status IN ('PENDING', 'DISPATCHED')"
+    "UPDATE laptop_commands SET status = ?, result_msg = ?, executed_at_ms = ? WHERE id = ? AND status IN ('PENDING', 'DISPATCHED', 'RUNNING')"
   ).bind(status, message, now, commandId).run();
 
   const newlyCompleted = (updateRes?.meta?.changes ?? 1) > 0;
@@ -396,7 +499,6 @@ export async function handleLaptopAck(request, env) {
     second: "2-digit"
   });
   const actionSummary = `${cmd.action} (${status === "DONE" ? "sukses" : "gagal"} ${timeWib} WIB)`;
-  const targetDevId = deviceId || cmd.device_id;
   if (targetDevId) {
     if (status === "DONE" && cmd.action === "shield") {
       await env.DB.prepare(
@@ -418,21 +520,52 @@ export async function handleLaptopAck(request, env) {
       .bind(cmd.device_id).first().catch(() => null);
     const devName = dev?.hostname || cmd.device_id;
     const icon = status === "DONE" ? "✅" : "⚠️";
-    const statusText = status === "DONE"
-      ? `${icon} *Perintah ${actionLabel(cmd.action)} Dijalankan!*\n\n` +
+    let statusText = status === "DONE"
+      ? `${icon} *${actionLabel(cmd.action)} Selesai!*\n\n` +
         `• 💻 *Laptop:* \`${escapeMd(devName)}\`\n` +
         `• 🕒 *Waktu:* ${timeWib} WIB\n` +
-        (message ? `• 📝 *Info:* ${escapeMd(message)}` : "")
+        (message ? `\n${escapeMd(message)}` : "")
       : `${icon} *Gagal Menjalankan ${actionLabel(cmd.action)}*\n\n` +
         `• 💻 *Laptop:* \`${escapeMd(devName)}\`\n` +
         `• Keterangan: ${escapeMd(message || "Kesalahan sistem Windows")}`;
+
     const ackKb = [];
-    if (status === "DONE" && cmd.action === "shield") {
+
+    // Jika hasil pencarian aplikasi WinGet, simpan ke cache pendek & buat tombol klik langsung
+    if (status === "DONE" && cmd.action === "app_search" && Array.isArray(body.searchResults)) {
+      const results = body.searchResults.filter(r => r && isValidWingetId(String(r.id || ""))).slice(0, 6);
+      if (results.length > 0) {
+        await env.DB.prepare("DELETE FROM laptop_search_cache WHERE created_at_ms < ?")
+          .bind(now - 24 * 60 * 60 * 1000).run().catch(() => {});
+        const lines = [];
+        for (let i = 0; i < results.length; i++) {
+          const item = results[i];
+          const pkgId = String(item.id).trim();
+          const pkgName = String(item.name || pkgId).trim().slice(0, 42);
+          const pkgVer = String(item.version || "").trim().slice(0, 20);
+          const code = crypto.randomUUID().replace(/-/g, "").slice(0, 8);
+          await env.DB.prepare(
+            "INSERT OR REPLACE INTO laptop_search_cache (code, device_id, pkg_id, pkg_name, created_at_ms) VALUES (?, ?, ?, ?, ?)"
+          ).bind(code, cmd.device_id, pkgId, pkgName, now).run().catch(() => {});
+          lines.push(`${i + 1}. *${escapeMd(pkgName)}* (\`${escapeMd(pkgId)}\`${pkgVer ? ` v${escapeMd(pkgVer)}` : ""})`);
+          ackKb.push([{ text: `📥 Pasang ${pkgName.slice(0, 34)}`, callback_data: `laptop_si_${code}` }]);
+        }
+        statusText =
+          `🔍 *Hasil Pencarian WinGet di \`${escapeMd(devName)}\`*\n` +
+          `Kata kunci: \`${escapeMd(body.searchQuery || "")}\`\n\n` +
+          lines.join("\n") +
+          `\n\nTekan salah satu tombol di bawah untuk langsung memasang di laptop:`;
+      }
+      ackKb.push([{ text: "🔍 Cari Aplikasi Lain", callback_data: `laptop_srch_${cmd.device_id}` }]);
+    } else if (status === "DONE" && cmd.action === "driver_scan" && Number(body.driverCount || 0) > 0) {
+      ackKb.push([{ text: `⬇️ Pasang Semua (${body.driverCount} Driver)`, callback_data: `laptop_drvupd_${cmd.device_id}` }]);
+    } else if (status === "DONE" && cmd.action === "shield") {
       ackKb.push([{ text: "🔓 Buka Kunci Sekarang", callback_data: `laptop_act_unlock_${cmd.device_id}` }]);
     } else if (status === "DONE" && cmd.action === "unlock") {
       ackKb.push([{ text: "🛡️ Kunci Layar Lagi", callback_data: `laptop_act_shield_${cmd.device_id}` }]);
     }
-    ackKb.push([{ text: "💻 Menu Kunci Laptop", callback_data: "menu_admin_laptop" }]);
+
+    ackKb.push([{ text: "💻 Menu Kunci & Aplikasi Laptop", callback_data: "menu_admin_laptop" }]);
     await sendText(env, cmd.requested_by, statusText, {
       parse_mode: "Markdown",
       reply_markup: { inline_keyboard: ackKb }
@@ -592,7 +725,7 @@ export function renderWindowsShieldPs1() {
 export function renderWindowsAgentPs1() {
   return [
     "# Multimediatama Laptop Guard Agent (Windows 10 Native PowerShell)",
-    "# Mendukung: Kunci Layar + Buka Kunci (Telegram), Lock Windows, Sleep, dan Shutdown",
+    "# Mendukung: Kunci/Buka Layar, Lock Win, Sleep, Shutdown, Install Aplikasi (WinGet) & Update Driver",
     "$ErrorActionPreference = 'SilentlyContinue'",
     "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072",
     "",
@@ -605,6 +738,7 @@ export function renderWindowsAgentPs1() {
     "$ConfigPath = Join-Path $ScriptDir 'config.json'",
     "$LogPath = Join-Path $ScriptDir 'agent.log'",
     "$ShieldPath = Join-Path $ScriptDir 'shield.ps1'",
+    "$TaskRunnerPath = Join-Path $ScriptDir 'task_runner.ps1'",
     "$LockFlagPath = Join-Path $ScriptDir 'shield.active'",
     "$ShieldPidPath = Join-Path $ScriptDir 'shield.pid'",
     "",
@@ -633,6 +767,13 @@ export function renderWindowsAgentPs1() {
     "$Token = [string]$cfg.token",
     "$DeviceId = [string]$cfg.deviceId",
     "$PollSec = if ($cfg.pollIntervalSec -and [int]$cfg.pollIntervalSec -ge 3) { [int]$cfg.pollIntervalSec } else { 5 }",
+    "",
+    "function Test-IsAdmin {",
+    "  try {",
+    "    return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+    "  } catch { return $false }",
+    "}",
+    "$IsAdminMode = Test-IsAdmin",
     "",
     "function Test-ShieldRunning {",
     "  if (-not (Test-Path $LockFlagPath)) { return $false }",
@@ -683,6 +824,26 @@ export function renderWindowsAgentPs1() {
     "  } catch {}",
     "}",
     "",
+    "function Start-BackgroundTask([string]$CommandId, [string]$Action, $CmdPayload) {",
+    "  if (-not (Test-Path $TaskRunnerPath)) {",
+    "    try {",
+    "      $tUrl = \"$WorkerOrigin/laptop/task_runner.ps1?token=$Token\"",
+    "      Invoke-WebRequest -Uri $tUrl -OutFile $TaskRunnerPath -UseBasicParsing -TimeoutSec 20",
+    "    } catch {",
+    "      Write-AgentLog \"Gagal mengunduh task_runner.ps1: $($_.Exception.Message)\"",
+    "      try { Invoke-WorkerJson '/api/laptop/ack' @{ commandId = $CommandId; deviceId = $DeviceId; status = 'FAILED'; message = 'Gagal mengunduh modul task_runner.ps1.' } | Out-Null } catch {}",
+    "      return",
+    "    }",
+    "  }",
+    "  $safeCmdId = ($CommandId -replace '[^a-zA-Z0-9_-]', '')",
+    "  $taskFile = Join-Path $ScriptDir \"task_${safeCmdId}.json\"",
+    "  $taskObj = @{ commandId = $CommandId; action = $Action; payload = $CmdPayload }",
+    "  $taskJson = $taskObj | ConvertTo-Json -Depth 6",
+    "  Set-Content -Path $taskFile -Value $taskJson -Encoding UTF8",
+    "  $trArgs = \"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `\"$TaskRunnerPath`\" -TaskFile `\"$taskFile`\"\"",
+    "  Start-Process -FilePath 'powershell.exe' -ArgumentList $trArgs -WindowStyle Hidden",
+    "}",
+    "",
     "function Get-SysSnapshot {",
     "  $osCaption = 'Windows 10'",
     "  try {",
@@ -721,8 +882,12 @@ export function renderWindowsAgentPs1() {
     "  return Invoke-RestMethod -Uri $uri -Method Post -Headers $headers -Body $bytes -ContentType 'application/json; charset=utf-8' -TimeoutSec 12 -UseBasicParsing",
     "}",
     "",
-    "function Execute-LaptopAction([string]$CommandId, [string]$Action) {",
+    "function Execute-LaptopAction([string]$CommandId, [string]$Action, $CmdPayload) {",
     "  Write-AgentLog \"Menerima perintah: $Action (id=$CommandId)\"",
+    "  if ($Action -in @('app_install', 'app_bundle', 'app_search', 'app_upgrade_all', 'driver_scan', 'driver_update')) {",
+    "    Start-BackgroundTask -CommandId $CommandId -Action $Action -CmdPayload $CmdPayload",
+    "    return",
+    "  }",
     "  if ($Action -eq 'shield') {",
     "    $ok = Start-ShieldScreen",
     "    $st = if ($ok) { 'DONE' } else { 'FAILED' }",
@@ -776,7 +941,7 @@ export function renderWindowsAgentPs1() {
     "  }",
     "}",
     "",
-    "Write-AgentLog \"Agen Laptop Guard aktif (DeviceId=$DeviceId, Poll=${PollSec}s)\"",
+    "Write-AgentLog \"Agen Laptop Guard aktif (DeviceId=$DeviceId, Admin=$IsAdminMode, Poll=${PollSec}s)\"",
     "$sysInfo = Get-SysSnapshot",
     "$lastSysRefresh = Get-Date",
     "$lastHeartbeat = (Get-Date).AddMinutes(-5)",
@@ -794,6 +959,7 @@ export function renderWindowsAgentPs1() {
     "      hostname = $sysInfo.hostname",
     "      heartbeat = $sendHb",
     "      shieldLocked = (Test-ShieldRunning)",
+    "      isAdmin = $IsAdminMode",
     "    }",
     "    if ($sendHb) {",
     "      $payload.username = $sysInfo.username",
@@ -805,7 +971,7 @@ export function renderWindowsAgentPs1() {
     "    $resp = Invoke-WorkerJson '/api/laptop/poll' $payload",
     "    if ($sendHb) { $lastHeartbeat = $now }",
     "    if ($resp -and $resp.ok -and $resp.command -and $resp.command.id) {",
-    "      Execute-LaptopAction -CommandId ([string]$resp.command.id) -Action ([string]$resp.command.action)",
+    "      Execute-LaptopAction -CommandId ([string]$resp.command.id) -Action ([string]$resp.command.action) -CmdPayload $resp.command.payload",
     "      $lastHeartbeat = (Get-Date).AddMinutes(-5)",
     "    }",
     "    Start-Sleep -Seconds $PollSec",
@@ -819,7 +985,8 @@ export function renderWindowsAgentPs1() {
 
 /**
  * Generator skrip installer 1-perintah untuk Windows 10 (GET /laptop/install.ps1?token=...)
- * Tidak membutuhkan hak Administrator (UAC) — memasang autostart di HKCU & menjalankan senyap di background.
+ * Otomatis meminta UAC 1x untuk memasang Scheduled Task Mode Administrator (Auto-Install Aplikasi & Driver tanpa UAC),
+ * dan otomatis fallback ke Mode User Biasa jika UAC dibatalkan.
  */
 export function renderWindowsInstallPs1(workerOrigin, token) {
   const cleanOrigin = String(workerOrigin || "https://multimedia-ai-bot.info-sakahayang.workers.dev").replace(/\/+$/, "");
@@ -828,51 +995,103 @@ export function renderWindowsInstallPs1(workerOrigin, token) {
     "$ErrorActionPreference = 'Stop'",
     "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072",
     "",
-    "Write-Host ''",
-    "Write-Host '==========================================================' -ForegroundColor Cyan",
-    "Write-Host '  Multimediatama Laptop Guard (Windows 10 Installer)' -ForegroundColor Cyan",
-    "Write-Host '  Fitur: Kunci/Buka Layar, Lock Win, Sleep & Shutdown' -ForegroundColor Cyan",
-    "Write-Host '==========================================================' -ForegroundColor Cyan",
-    "Write-Host ''",
-    "",
-    "$InstallDir = Join-Path $env:LOCALAPPDATA 'MultimediatamaLaptopGuard'",
+    `$WorkerOrigin = '${cleanOrigin}'`,
+    `$Token = '${safeToken}'`,
+    "$InstallDir = if ($global:MLG_INSTALL_DIR) { [string]$global:MLG_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'MultimediatamaLaptopGuard' }",
+    "$TargetUser = if ($global:MLG_TARGET_USER) { [string]$global:MLG_TARGET_USER } else { [System.Security.Principal.WindowsIdentity]::GetCurrent().Name }",
     "if (-not (Test-Path $InstallDir)) { New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null }",
     "",
-    "# 1. Hentikan proses agen lama & layar kunci lama jika sudah pernah terpasang",
+    "$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+    "",
+    "# Minta izin Administrator (UAC) 1x secara otomatis agar Install Aplikasi & Update Driver berjalan 100% tanpa pop-up",
+    "if ((-not $isAdmin) -and (-not $global:MLG_ELEVATION_TRIED)) {",
+    "  Write-Host ''",
+    "  Write-Host '================================================================' -ForegroundColor Cyan",
+    "  Write-Host '  Multimediatama Laptop Guard (Windows 10 Installer)' -ForegroundColor Cyan",
+    "  Write-Host '  Fitur: Kunci/Buka Layar, Lock, Sleep, Shutdown, App & Driver' -ForegroundColor Cyan",
+    "  Write-Host '================================================================' -ForegroundColor Cyan",
+    "  Write-Host ''",
+    "  Write-Host '[Info] Meminta izin Administrator (UAC) 1x agar Auto-Install Aplikasi & Driver aktif penuh...' -ForegroundColor Yellow",
+    "  Write-Host '       Klik YES pada jendela UAC (atau klik NO untuk Mode User Biasa).' -ForegroundColor Gray",
+    "  $elevRun = Join-Path $InstallDir 'install-elev.ps1'",
+    "  $elevWrap = Join-Path $InstallDir 'elev-wrap.ps1'",
+    "  $elevMarker = Join-Path $InstallDir 'elev.ok'",
+    "  try { Remove-Item -Path $elevMarker -Force -ErrorAction SilentlyContinue } catch {}",
+    "  try {",
+    "    Invoke-WebRequest -Uri \"$WorkerOrigin/laptop/install.ps1?token=$Token\" -OutFile $elevRun -UseBasicParsing -TimeoutSec 20",
+    "    $safeDir = $InstallDir.Replace(\"'\", \"''\")",
+    "    $safeUser = $TargetUser.Replace(\"'\", \"''\")",
+    "    $safeRun = $elevRun.Replace(\"'\", \"''\")",
+    "    $wrapLines = @(",
+    "      \"`$global:MLG_INSTALL_DIR = '$safeDir'\",",
+    "      \"`$global:MLG_TARGET_USER = '$safeUser'\",",
+    "      \"`$global:MLG_ELEVATION_TRIED = `$true\",",
+    "      \"& '$safeRun'\"",
+    "    )",
+    "    Set-Content -Path $elevWrap -Value ($wrapLines -join \"`r`n\") -Encoding UTF8",
+    "    $wArgs = \"-NoProfile -ExecutionPolicy Bypass -File `\"$elevWrap`\"\"",
+    "    Start-Process -FilePath 'powershell.exe' -ArgumentList $wArgs -Verb RunAs -Wait",
+    "    if (Test-Path $elevMarker) {",
+    "      try { Remove-Item -Path $elevMarker, $elevWrap, $elevRun -Force -ErrorAction SilentlyContinue } catch {}",
+    "      Write-Host ''",
+    "      Write-Host 'SELESAI! Laptop Windows 10 terhubung dalam MODE ADMINISTRATOR.' -ForegroundColor Green",
+    "      Write-Host \"Folder : $InstallDir\" -ForegroundColor Gray",
+    "      Write-Host 'Auto-Install Aplikasi (WinGet) & Update Driver Resmi aktif 100% otomatis!' -ForegroundColor Cyan",
+    "      Write-Host 'Buka Telegram -> ketik /laptop untuk mulai mencoba.' -ForegroundColor White",
+    "      return",
+    "    }",
+    "  } catch {",
+    "    Write-Host '[Info] UAC dibatalkan -> melanjutkan pemasangan Mode User Biasa...' -ForegroundColor Yellow",
+    "  }",
+    "  try { Remove-Item -Path $elevWrap, $elevRun -Force -ErrorAction SilentlyContinue } catch {}",
+    "}",
+    "",
+    "Write-Host ''",
+    "Write-Host '================================================================' -ForegroundColor Cyan",
+    "Write-Host '  Multimediatama Laptop Guard (Windows 10 Installer)' -ForegroundColor Cyan",
+    "if ($isAdmin) {",
+    "  Write-Host '  Mode: ADMINISTRATOR (Auto-Install Aplikasi & Driver Aktif)' -ForegroundColor Green",
+    "} else {",
+    "  Write-Host '  Mode: USER BIASA (Lock, Sleep, Shutdown & Shield Aktif)' -ForegroundColor Yellow",
+    "}",
+    "Write-Host '================================================================' -ForegroundColor Cyan",
+    "Write-Host ''",
+    "",
+    "# 1. Hentikan proses agen lama, layar kunci lama, dan task runner lama",
     "Write-Host '[1/5] Memeriksa instalasi sebelumnya...' -ForegroundColor Yellow",
     "try {",
     "  Remove-Item -Path (Join-Path $InstallDir 'shield.active') -Force -ErrorAction SilentlyContinue",
-    "  Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*MultimediatamaLaptopGuard*agent.ps1*' -or $_.CommandLine -like '*MultimediatamaLaptopGuard*shield.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+    "  Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*MultimediatamaLaptopGuard*agent.ps1*' -or $_.CommandLine -like '*MultimediatamaLaptopGuard*shield.ps1*' -or $_.CommandLine -like '*MultimediatamaLaptopGuard*task_runner.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
     "} catch {}",
     "Start-Sleep -Milliseconds 500",
     "",
-    "# 2. Buat Device ID stabil berdasarkan nama komputer",
+    "# 2. Buat Device ID stabil berdasarkan nama komputer & user target",
+    "$leafUser = ($TargetUser -split '\\\\')[-1]",
+    "if (-not $leafUser) { $leafUser = $env:USERNAME }",
     "$rawHost = ($env:COMPUTERNAME -replace '[^a-zA-Z0-9]', '').ToLower()",
     "if (-not $rawHost) { $rawHost = 'win10' }",
     "if ($rawHost.Length -gt 20) { $rawHost = $rawHost.Substring(0, 20) }",
     "$sha = [System.Security.Cryptography.SHA256]::Create()",
-    "$hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(\"$env:COMPUTERNAME-$env:USERNAME\"))",
+    "$hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(\"$env:COMPUTERNAME-$leafUser\"))",
     "$shortHash = ([System.BitConverter]::ToString($hashBytes) -replace '-', '').Substring(0, 6).ToLower()",
     "$DeviceId = \"win_${rawHost}_${shortHash}\"",
     "",
     "# 3. Simpan konfigurasi",
     "Write-Host '[2/5] Menyimpan konfigurasi aman...' -ForegroundColor Yellow",
-    `$WorkerOrigin = '${cleanOrigin}'`,
-    `$Token = '${safeToken}'`,
     "$cfgObj = @{ workerOrigin = $WorkerOrigin; token = $Token; deviceId = $DeviceId; pollIntervalSec = 5 }",
     "$cfgJson = $cfgObj | ConvertTo-Json",
     "Set-Content -Path (Join-Path $InstallDir 'config.json') -Value $cfgJson -Encoding UTF8",
     "",
-    "# 4. Unduh skrip agen & layar kunci resmi dari server bot",
-    "Write-Host '[3/5] Mengunduh agen & modul kunci layar Windows 10...' -ForegroundColor Yellow",
+    "# 4. Unduh agen utama, modul layar kunci, dan task runner aplikasi/driver",
+    "Write-Host '[3/5] Mengunduh modul agen, layar kunci & installer aplikasi/driver...' -ForegroundColor Yellow",
     "$AgentPath = Join-Path $InstallDir 'agent.ps1'",
     "$ShieldPath = Join-Path $InstallDir 'shield.ps1'",
-    "$agentUrl = \"$WorkerOrigin/laptop/agent.ps1?token=$Token\"",
-    "$shieldUrl = \"$WorkerOrigin/laptop/shield.ps1?token=$Token\"",
-    "Invoke-WebRequest -Uri $agentUrl -OutFile $AgentPath -UseBasicParsing -TimeoutSec 20",
-    "Invoke-WebRequest -Uri $shieldUrl -OutFile $ShieldPath -UseBasicParsing -TimeoutSec 20",
+    "$TaskRunnerPath = Join-Path $InstallDir 'task_runner.ps1'",
+    "Invoke-WebRequest -Uri \"$WorkerOrigin/laptop/agent.ps1?token=$Token\" -OutFile $AgentPath -UseBasicParsing -TimeoutSec 20",
+    "Invoke-WebRequest -Uri \"$WorkerOrigin/laptop/shield.ps1?token=$Token\" -OutFile $ShieldPath -UseBasicParsing -TimeoutSec 20",
+    "Invoke-WebRequest -Uri \"$WorkerOrigin/laptop/task_runner.ps1?token=$Token\" -OutFile $TaskRunnerPath -UseBasicParsing -TimeoutSec 20",
     "",
-    "# 5. Buat peluncur senyap (tanpa jendela hitam) + uninstaller + Auto-Start Windows",
+    "# 5. Buat peluncur senyap + uninstaller + Auto-Start (Scheduled Task Highest jika Admin, HKCU Run jika User)",
     "Write-Host '[4/5] Memasang auto-start saat login Windows 10...' -ForegroundColor Yellow",
     "$VbsPath = Join-Path $InstallDir 'run-hidden.vbs'",
     "$vbsLines = @(",
@@ -885,9 +1104,11 @@ export function renderWindowsInstallPs1(workerOrigin, token) {
     "",
     "$UninstallPath = Join-Path $InstallDir 'uninstall.ps1'",
     "$unLines = @(",
+    "  'try { Unregister-ScheduledTask -TaskName \"MultimediatamaLaptopGuard\" -Confirm:$false -ErrorAction SilentlyContinue } catch {}',",
+    "  'try { & schtasks.exe /Delete /TN \"MultimediatamaLaptopGuard\" /F 2>$null | Out-Null } catch {}',",
     "  'Remove-ItemProperty -Path \"HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" -Name \"MultimediatamaLaptopGuard\" -ErrorAction SilentlyContinue',",
     "  'Remove-Item -Path (Join-Path $env:LOCALAPPDATA \"MultimediatamaLaptopGuard\\shield.active\") -Force -ErrorAction SilentlyContinue',",
-    "  'Get-CimInstance Win32_Process -Filter \"Name=''powershell.exe''\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like ''*MultimediatamaLaptopGuard*agent.ps1*'' -or $_.CommandLine -like ''*MultimediatamaLaptopGuard*shield.ps1*'' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',",
+    "  'Get-CimInstance Win32_Process -Filter \"Name=''powershell.exe''\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like ''*MultimediatamaLaptopGuard*agent.ps1*'' -or $_.CommandLine -like ''*MultimediatamaLaptopGuard*shield.ps1*'' -or $_.CommandLine -like ''*MultimediatamaLaptopGuard*task_runner.ps1*'' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',",
     "  'Start-Sleep -Milliseconds 600',",
     "  'Remove-Item -Path (Join-Path $env:LOCALAPPDATA \"MultimediatamaLaptopGuard\") -Recurse -Force -ErrorAction SilentlyContinue',",
     "  'Write-Host \"Multimediatama Laptop Guard berhasil dicopot.\" -ForegroundColor Green'",
@@ -895,71 +1116,92 @@ export function renderWindowsInstallPs1(workerOrigin, token) {
     "Set-Content -Path $UninstallPath -Value ($unLines -join \"`r`n\") -Encoding UTF8",
     "",
     "$RunKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'",
-    "$RunVal = \"wscript.exe `\"$VbsPath`\"\"",
-    "Set-ItemProperty -Path $RunKey -Name 'MultimediatamaLaptopGuard' -Value $RunVal",
+    "$TaskName = 'MultimediatamaLaptopGuard'",
     "",
-    "# 6. Jalankan agen langsung di latar belakang (fallback ke powershell.exe jika wscript diblokir)",
+    "# 6. Daftarkan & jalankan agen di latar belakang",
     "Write-Host '[5/5] Menjalankan agen di latar belakang...' -ForegroundColor Yellow",
-    "try {",
-    "  Start-Process -FilePath 'wscript.exe' -ArgumentList \"`\"$VbsPath`\"\" -WindowStyle Hidden",
-    "} catch {}",
-    "Start-Sleep -Seconds 2",
-    "$running = $null",
-    "try {",
-    "  $running = Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*MultimediatamaLaptopGuard*agent.ps1*' }",
-    "} catch {}",
-    "if (-not $running) {",
-    "  $psArgs = \"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `\"$AgentPath`\"\"",
-    "  Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -WindowStyle Hidden",
-    "  $psRunVal = \"powershell.exe $psArgs\"",
-    "  Set-ItemProperty -Path $RunKey -Name 'MultimediatamaLaptopGuard' -Value $psRunVal",
+    "if ($isAdmin) {",
+    "  try { Remove-ItemProperty -Path $RunKey -Name 'MultimediatamaLaptopGuard' -ErrorAction SilentlyContinue } catch {}",
+    "  $tAct = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument \"`\"$VbsPath`\"\"",
+    "  $tTrg = New-ScheduledTaskTrigger -AtLogOn -User $TargetUser",
+    "  $tPrn = New-ScheduledTaskPrincipal -UserId $TargetUser -LogonType Interactive -RunLevel Highest",
+    "  $tSet = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew",
+    "  Register-ScheduledTask -TaskName $TaskName -Action $tAct -Trigger $tTrg -Principal $tPrn -Settings $tSet -Force | Out-Null",
+    "  Start-ScheduledTask -TaskName $TaskName",
     "  Start-Sleep -Seconds 2",
+    "  $running = $null",
+    "  try { $running = Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*MultimediatamaLaptopGuard*agent.ps1*' } } catch {}",
+    "  if (-not $running) {",
+    "    $psArgs = \"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `\"$AgentPath`\"\"",
+    "    $tAct2 = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $psArgs",
+    "    Register-ScheduledTask -TaskName $TaskName -Action $tAct2 -Trigger $tTrg -Principal $tPrn -Settings $tSet -Force | Out-Null",
+    "    Start-ScheduledTask -TaskName $TaskName",
+    "    Start-Sleep -Seconds 2",
+    "  }",
+    "  if ($global:MLG_ELEVATION_TRIED) {",
+    "    Set-Content -Path (Join-Path $InstallDir 'elev.ok') -Value 'ok' -Encoding ASCII",
+    "  }",
+    "} else {",
+    "  $RunVal = \"wscript.exe `\"$VbsPath`\"\"",
+    "  Set-ItemProperty -Path $RunKey -Name 'MultimediatamaLaptopGuard' -Value $RunVal",
+    "  try { Start-Process -FilePath 'wscript.exe' -ArgumentList \"`\"$VbsPath`\"\" -WindowStyle Hidden } catch {}",
+    "  Start-Sleep -Seconds 2",
+    "  $running = $null",
+    "  try { $running = Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*MultimediatamaLaptopGuard*agent.ps1*' } } catch {}",
+    "  if (-not $running) {",
+    "    $psArgs = \"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `\"$AgentPath`\"\"",
+    "    Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -WindowStyle Hidden",
+    "    Set-ItemProperty -Path $RunKey -Name 'MultimediatamaLaptopGuard' -Value \"powershell.exe $psArgs\"",
+    "    Start-Sleep -Seconds 2",
+    "  }",
     "}",
     "",
     "Write-Host ''",
     "Write-Host 'SELESAI! Laptop Windows 10 berhasil dihubungkan ke Bot Telegram.' -ForegroundColor Green",
     "Write-Host \"Device ID : $DeviceId\" -ForegroundColor White",
+    "Write-Host \"Mode      : $(if ($isAdmin) { 'Administrator (Auto-Install Aktif)' } else { 'User Biasa' })\" -ForegroundColor Cyan",
     "Write-Host \"Folder    : $InstallDir\" -ForegroundColor Gray",
-    "Write-Host 'Buka Telegram -> ketik /laptop untuk mencoba Kunci Layar, Buka Kunci, Lock, Sleep, atau Shutdown.' -ForegroundColor Cyan",
+    "Write-Host 'Buka Telegram -> ketik /laptop untuk mencoba Kunci/Buka Layar, Install Aplikasi & Update Driver.' -ForegroundColor Cyan",
     ""
   ].join("\r\n");
 }
 
 /**
- * Tampilkan Menu Utama Kunci Laptop di Telegram (Khusus Admin)
+ * Tampilkan Menu Utama Kunci & Kontrol Laptop di Telegram (Khusus Admin)
  */
 export async function sendAdminLaptopMenu(env, chatId) {
   const devices = await listLaptopDevices(env);
 
-  let text = "💻 *Kunci & Kontrol Daya Laptop (Windows 10)*\n\n";
+  let text = "💻 *Kunci, Aplikasi & Kontrol Laptop (Windows 10)*\n\n";
   const kb = [];
 
   if (devices.length === 0) {
     text +=
       "⚠️ *Belum ada laptop yang terhubung.*\n\n" +
-      "Fitur ini memungkinkan Anda melakukan:\n" +
-      "• 🛡️ *Kunci Layar & 🔓 Buka Kunci* (kunci layar penuh & buka kembali dari Telegram)\n" +
-      "• 🔒 *Lock Windows* (kunci layar password/PIN bawaan Windows 10)\n" +
-      "• 💤 *Sleep* (tidurkan laptop jarak jauh)\n" +
-      "• ⏻ *Shutdown* (matikan laptop dengan konfirmasi aman)\n\n" +
-      "Tekan tombol *📥 Pasang di Windows 10* di bawah untuk mendapatkan 1 baris perintah instalasi otomatis (tanpa perlu instal aplikasi tambahan).";
+      "Fitur yang tersedia:\n" +
+      "• 🛡️ *Kunci Layar & 🔓 Buka Kunci* (dari Telegram)\n" +
+      "• 🔒 *Lock Windows*, 💤 *Sleep*, & ⏻ *Shutdown*\n" +
+      "• 📦 *Install Aplikasi 1-Klik & Cari Bebas* (WinGet resmi)\n" +
+      "• 🧩 *Update Driver Resmi & Update Semua Aplikasi*\n\n" +
+      "Tekan tombol *📥 Pasang di Windows 10* di bawah untuk mendapatkan 1 baris perintah instalasi otomatis.";
   } else {
     for (let i = 0; i < devices.length; i++) {
       const d = devices[i];
       const badge = d.online ? "🟢 *ONLINE*" : "🔴 *OFFLINE*";
       const shieldBadge = d.shield_locked ? " | 🛡️ *LAYAR TERKUNCI*" : "";
+      const modeBadge = d.is_admin ? "👑 Admin (Auto-Install)" : "👤 User Biasa";
       const batText = (d.battery_pct !== null && d.battery_pct !== undefined)
         ? ` | 🔋 ${d.battery_pct}%${d.is_charging ? "⚡" : ""}`
         : "";
       text +=
         `*${i + 1}. ${escapeMd(d.hostname)}* (${badge}${shieldBadge})\n` +
         `• 👤 User: \`${escapeMd(d.username || "-")}\`${batText}\n` +
-        `• 🌐 IP Lokal: \`${escapeMd(d.local_ip || "-")}\`\n` +
+        `• 🔐 Mode: ${modeBadge} | 🌐 \`${escapeMd(d.local_ip || "-")}\`\n` +
         `• ⏱️ Sinyal: ${formatAgoIndonesian(d.agoSec)}\n` +
         (d.last_action ? `• 📝 Aksi terakhir: ${escapeMd(d.last_action)}\n` : "") +
         "\n";
 
-      const prefix = devices.length > 1 ? `${d.hostname.slice(0, 10)}: ` : "";
+      const prefix = devices.length > 1 ? `${d.hostname.slice(0, 9)}: ` : "";
       kb.push([
         { text: `🛡️ ${prefix}Kunci Layar`, callback_data: `laptop_act_shield_${d.device_id}` },
         { text: `🔓 ${prefix}Buka Kunci`, callback_data: `laptop_act_unlock_${d.device_id}` }
@@ -969,13 +1211,17 @@ export async function sendAdminLaptopMenu(env, chatId) {
         { text: `💤 ${prefix}Sleep`, callback_data: `laptop_act_sleep_${d.device_id}` },
         { text: `⏻ ${prefix}Shutdown`, callback_data: `laptop_confirm_shutdown_${d.device_id}` }
       ]);
+      kb.push([
+        { text: `📦 ${prefix}Install Aplikasi`, callback_data: `laptop_apps_${d.device_id}` },
+        { text: `🧩 ${prefix}Driver & Update`, callback_data: `laptop_drv_${d.device_id}` }
+      ]);
     }
-    text += "_Gunakan *🛡️ Kunci Layar* jika ingin bisa *🔓 Buka Kunci* langsung dari Telegram._";
+    text += "_Gunakan *🛡️ Kunci Layar* jika ingin bisa *🔓 Buka Kunci* dari Telegram. Untuk auto-install tanpa UAC, jalankan ulang installer & klik Yes 1x._";
   }
 
   kb.push([
     { text: "🔄 Refresh Status", callback_data: "menu_admin_laptop" },
-    { text: "📥 Pasang di Windows 10", callback_data: "laptop_setup_guide" }
+    { text: "📥 Pasang / Update Agen", callback_data: "laptop_setup_guide" }
   ]);
   if (devices.length > 0) {
     kb.push([
@@ -995,7 +1241,107 @@ export async function sendAdminLaptopMenu(env, chatId) {
 }
 
 /**
- * Kirim Panduan Pemasangan 1-Perintah untuk Windows 10
+ * Menu Installer Aplikasi (Bundel 1-Klik, Kategori Populer, & Pencarian Bebas WinGet)
+ */
+export async function sendLaptopAppsMenu(env, chatId, dev) {
+  const modeNote = dev.is_admin
+    ? "👑 *Mode Administrator aktif* — instalasi berjalan 100% otomatis tanpa pop-up UAC."
+    : "⚠️ *Mode User Biasa* — beberapa aplikasi mungkin menampilkan pop-up UAC di laptop. Untuk 100% otomatis, jalankan ulang perintah pasang di *📥 Pasang / Update Agen* lalu klik *Yes*.";
+
+  const kb = [
+    [{ text: APP_BUNDLES.standar.label, callback_data: `laptop_pb_standar_${dev.device_id}` }],
+    [{ text: APP_BUNDLES.teknisi.label, callback_data: `laptop_pb_teknisi_${dev.device_id}` }],
+    [{ text: APP_BUNDLES.komunikasi.label, callback_data: `laptop_pb_komunikasi_${dev.device_id}` }],
+    [{ text: APP_BUNDLES.runtime.label, callback_data: `laptop_pb_runtime_${dev.device_id}` }],
+    [
+      { text: APP_CATEGORIES.web.label, callback_data: `laptop_cat_web_${dev.device_id}` },
+      { text: APP_CATEGORIES.doc.label, callback_data: `laptop_cat_doc_${dev.device_id}` }
+    ],
+    [
+      { text: APP_CATEGORIES.util.label, callback_data: `laptop_cat_util_${dev.device_id}` },
+      { text: APP_CATEGORIES.media.label, callback_data: `laptop_cat_media_${dev.device_id}` }
+    ],
+    [
+      { text: APP_CATEGORIES.comm.label, callback_data: `laptop_cat_comm_${dev.device_id}` },
+      { text: "🔍 Cari Aplikasi Bebas", callback_data: `laptop_srch_${dev.device_id}` }
+    ],
+    [{ text: "⬆️ Update Semua Aplikasi (WinGet)", callback_data: `laptop_upg_${dev.device_id}` }],
+    [{ text: "🔙 Kembali ke Menu Laptop", callback_data: "menu_admin_laptop" }]
+  ];
+
+  await sendText(env, chatId,
+    `📦 *Installer Aplikasi Jarak Jauh (WinGet Resmi)*\n\n` +
+    `• 💻 *Target:* \`${escapeMd(dev.hostname)}\` (${dev.online ? "🟢 ONLINE" : "🔴 OFFLINE"})\n` +
+    `• ${modeNote}\n\n` +
+    `*Paket Bundel 1-Klik:*\n` +
+    `• *Standar Kantor:* ${APP_BUNDLES.standar.description}\n` +
+    `• *Teknisi & Remote:* ${APP_BUNDLES.teknisi.description}\n` +
+    `• *Meeting & Konten:* ${APP_BUNDLES.komunikasi.description}\n` +
+    `• *Runtime Windows:* ${APP_BUNDLES.runtime.description}\n\n` +
+    `Pilih paket bundel, kategori aplikasi satuan, atau tekan *🔍 Cari Aplikasi Bebas* (bisa juga ketik \`/laptop cari nama_app\`):`,
+    {
+      parse_mode: "Markdown",
+      reply_markup: { inline_keyboard: kb }
+    }
+  );
+}
+
+/**
+ * Menu Daftar Aplikasi Satuan per Kategori
+ */
+async function sendLaptopCategoryMenu(env, chatId, dev, catKey) {
+  const cat = APP_CATEGORIES[catKey];
+  if (!cat) return;
+  const apps = getAppsByCategory(catKey);
+  const kb = [];
+  for (let i = 0; i < apps.length; i += 2) {
+    const row = [{ text: `📥 ${apps[i].name}`, callback_data: `laptop_pi_${apps[i].key}_${dev.device_id}` }];
+    if (apps[i + 1]) {
+      row.push({ text: `📥 ${apps[i + 1].name}`, callback_data: `laptop_pi_${apps[i + 1].key}_${dev.device_id}` });
+    }
+    kb.push(row);
+  }
+  kb.push([{ text: "🔙 Kembali ke Installer Aplikasi", callback_data: `laptop_apps_${dev.device_id}` }]);
+
+  await sendText(env, chatId,
+    `${cat.label} — *Pasang Aplikasi di \`${escapeMd(dev.hostname)}\`*\n\n` +
+    `Tekan salah satu aplikasi di bawah ini untuk memasang secara otomatis dari repositori resmi Microsoft WinGet:`,
+    {
+      parse_mode: "Markdown",
+      reply_markup: { inline_keyboard: kb }
+    }
+  );
+}
+
+/**
+ * Menu Update Driver Resmi (Windows Update) & Upgrade Semua Aplikasi
+ */
+export async function sendLaptopDriversMenu(env, chatId, dev) {
+  const modeNote = dev.is_admin
+    ? "👑 *Mode Administrator aktif* — siap memindai & memasang driver otomatis."
+    : "⚠️ *Mode User Biasa* — pemindaian bisa jalan, tetapi *Update Driver otomatis* memerlukan Mode Administrator (jalankan ulang perintah di *📥 Pasang / Update Agen* lalu klik *Yes* pada UAC).";
+
+  await sendText(env, chatId,
+    `🧩 *Driver Resmi & Pembaruan Sistem*\n\n` +
+    `• 💻 *Target:* \`${escapeMd(dev.hostname)}\` (${dev.online ? "🟢 ONLINE" : "🔴 OFFLINE"})\n` +
+    `• ${modeNote}\n\n` +
+    `Menggunakan **Microsoft Windows Update API** resmi bawaan Windows 10 (aman, bebas iklan/bloatware) untuk VGA, Wi-Fi, Audio, Chipset, dan Printer.`,
+    {
+      parse_mode: "Markdown",
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "🔍 Cek Driver Tersedia (Scan)", callback_data: `laptop_drvscan_${dev.device_id}` }],
+          [{ text: "⬇️ Update Semua Driver Resmi", callback_data: `laptop_drvupd_${dev.device_id}` }],
+          [{ text: "⬆️ Update Semua Aplikasi (WinGet)", callback_data: `laptop_upg_${dev.device_id}` }],
+          [{ text: "🔙 Kembali ke Menu Laptop", callback_data: "menu_admin_laptop" }]
+        ]
+      }
+    }
+  );
+}
+
+/**
+ * Kirim Panduan Pemasangan / Update 1-Perintah untuk Windows 10 (Otomatis Mode Administrator)
  */
 export async function sendLaptopSetupGuide(env, chatId, workerOrigin) {
   const token = await getOrCreateLaptopToken(env);
@@ -1004,14 +1350,15 @@ export async function sendLaptopSetupGuide(env, chatId, workerOrigin) {
   const oneLiner = `[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; iex (irm -UseBasicParsing "${installUrl}")`;
 
   const msg =
-    "📥 *Cara Pasang Kunci Laptop di Windows 10 (1 Menit)*\n\n" +
-    "✅ *Tanpa instal aplikasi tambahan* — memakai PowerShell bawaan Windows 10, berjalan senyap di latar belakang, dan otomatis aktif saat laptop dinyalakan.\n\n" +
+    "📥 *Cara Pasang / Update Agen Laptop Windows 10 (1 Menit)*\n\n" +
+    "✅ Mendukung penuh: *Kunci/Buka Layar*, *Lock Win*, *Sleep*, *Shutdown*, *Install Aplikasi 1-Klik (WinGet)*, dan *Update Driver Resmi*.\n\n" +
     "*Langkah Pemasangan:*\n" +
     "1. Di laptop Windows 10 Anda, tekan tombol *Windows + R*.\n" +
     "2. Ketik *powershell* lalu tekan *Enter*.\n" +
-    "3. Salin *(tap/klik)* 1 baris perintah instalasi di bawah ini, tempel *(klik kanan)* di jendela PowerShell, lalu tekan *Enter*:\n\n" +
+    "3. Salin *(tap/klik)* 1 baris perintah instalasi di bawah ini, tempel *(klik kanan)* di PowerShell, lalu tekan *Enter*:\n\n" +
     "```powershell\n" + oneLiner + "\n```\n\n" +
-    "4. Tunggu 3–5 detik hingga muncul pesan *SELESAI!* dan bot akan langsung mengirim notifikasi *Laptop Berhasil Terhubung*.\n\n" +
+    "4. Saat muncul jendela *User Account Control (UAC)*, klik **Yes** sekali saja agar fitur *Auto-Install Aplikasi & Update Driver* berjalan 100% otomatis tanpa pop-up lagi *(jika klik No, agen tetap terpasang dalam Mode User Biasa)*.\n" +
+    "5. Tunggu hingga muncul pesan *SELESAI!* dan cek status di `/laptop`.\n\n" +
     "🔒 *Keamanan:* Perintah di atas memuat token rahasia khusus bot Anda. Jangan bagikan ke orang lain.";
 
   await sendText(env, chatId, msg, {
@@ -1030,6 +1377,34 @@ export async function sendLaptopSetupGuide(env, chatId, workerOrigin) {
 }
 
 /**
+ * Handler input teks pencarian aplikasi dari state interaktif (awaiting_laptop_search_<devId>)
+ */
+export async function handleLaptopSearchInput(env, chatId, devId, rawQuery) {
+  const query = sanitizeSearchQuery(rawQuery);
+  if (query.length < 2) {
+    await sendText(env, chatId, "⚠️ Kata kunci terlalu pendek (minimal 2 huruf/angka). Contoh: `winrar` atau `chrome`.", {
+      parse_mode: "Markdown",
+      reply_markup: { inline_keyboard: [[{ text: "💻 Menu Laptop", callback_data: "menu_admin_laptop" }]] }
+    });
+    return;
+  }
+  const res = await queueLaptopCommand(env, devId, "app_search", chatId, { query });
+  if (!res.ok) {
+    await sendText(env, chatId, `⚠️ ${res.error}`, {
+      parse_mode: "Markdown",
+      reply_markup: { inline_keyboard: [[{ text: "🔄 Refresh Status", callback_data: "menu_admin_laptop" }]] }
+    });
+    return;
+  }
+  await sendText(env, chatId,
+    `🔍 *Mencari \`${escapeMd(query)}\` di WinGet...*\n\n` +
+    `• 💻 *Laptop:* \`${escapeMd(res.device.hostname)}\`\n` +
+    `• ⏳ Hasil pencarian beserta tombol instalasi akan dikirim dalam ~5–15 detik.`,
+    { parse_mode: "Markdown" }
+  );
+}
+
+/**
  * Handler callback tombol menu Laptop di Telegram (return true jika ditangani)
  */
 export async function handleLaptopCallback(env, query, chatId, admin, workerOrigin) {
@@ -1041,6 +1416,7 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
     await answerCallback(env, query.id, "Fitur Kunci Laptop khusus administrator!", true);
     return true;
   }
+  const userId = String(query?.from?.id || chatId);
 
   if (data === "menu_admin_laptop") {
     await answerCallback(env, query.id, "Memuat status laptop...");
@@ -1057,10 +1433,10 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
   if (data === "laptop_uninstall_guide") {
     await answerCallback(env, query.id, "Panduan copot agen");
     await sendText(env, chatId,
-      "🗑️ *Cara Mencopot Agen Kunci Laptop dari Windows 10*\n\n" +
+      "🗑️ *Cara Mencopot Agen Laptop Guard dari Windows 10*\n\n" +
       "Buka PowerShell (*Windows + R* → ketik *powershell* → Enter), lalu jalankan perintah ini:\n\n" +
       "```powershell\npowershell -ExecutionPolicy Bypass -File \"$env:LOCALAPPDATA\\MultimediatamaLaptopGuard\\uninstall.ps1\"\n```\n\n" +
-      "Perintah ini akan menghentikan agen, menghapus auto-start, dan menghapus folder instalasi secara bersih.",
+      "Perintah ini akan menghentikan agen, menghapus Scheduled Task & auto-start, serta menghapus folder instalasi secara bersih.",
       {
         parse_mode: "Markdown",
         reply_markup: {
@@ -1132,6 +1508,218 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
     return true;
   }
 
+  // --- SUBMENU INSTALLER APLIKASI & DRIVER ---
+  if (data.startsWith("laptop_apps_")) {
+    const devId = data.slice("laptop_apps_".length);
+    const dev = await getLaptopDevice(env, devId);
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    await answerCallback(env, query.id, "Membuka Installer Aplikasi...");
+    await sendLaptopAppsMenu(env, chatId, dev);
+    return true;
+  }
+
+  if (data.startsWith("laptop_cat_")) {
+    const rest = data.slice("laptop_cat_".length);
+    const sep = rest.indexOf("_");
+    const catKey = sep > 0 ? rest.slice(0, sep) : "";
+    const devId = sep > 0 ? rest.slice(sep + 1) : "";
+    const dev = await getLaptopDevice(env, devId);
+    if (!dev || !APP_CATEGORIES[catKey]) {
+      await answerCallback(env, query.id, "Kategori atau laptop tidak ditemukan", true);
+      return true;
+    }
+    await answerCallback(env, query.id, APP_CATEGORIES[catKey].label);
+    await sendLaptopCategoryMenu(env, chatId, dev, catKey);
+    return true;
+  }
+
+  if (data.startsWith("laptop_drv_")) {
+    const devId = data.slice("laptop_drv_".length);
+    const dev = await getLaptopDevice(env, devId);
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    await answerCallback(env, query.id, "Membuka menu Driver & Update...");
+    await sendLaptopDriversMenu(env, chatId, dev);
+    return true;
+  }
+
+  if (data.startsWith("laptop_srch_")) {
+    const devId = data.slice("laptop_srch_".length);
+    const dev = await getLaptopDevice(env, devId);
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    await env.DB.prepare(
+      "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+    ).bind(`admin_state_${userId}`, `awaiting_laptop_search_${devId}`).run();
+    await answerCallback(env, query.id, "Ketik nama aplikasi...");
+    await sendText(env, chatId,
+      `🔍 *Cari & Pasang Aplikasi Bebas*\n\n` +
+      `Target: \`${escapeMd(dev.hostname)}\`\n\n` +
+      `Silakan ketik **nama aplikasi** yang ingin dicari di katalog resmi WinGet (contoh: \`winrar\`, \`vlc\`, \`python\`, \`capcut\`, \`vscode\`, \`telegram\`).\n\n` +
+      `_Ketik \`/cancel\` untuk membatalkan._`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  // Install paket bundel 1-klik (laptop_pb_<bundleKey>_<devId>)
+  if (data.startsWith("laptop_pb_")) {
+    const rest = data.slice("laptop_pb_".length);
+    const sep = rest.indexOf("_");
+    const bundleKey = sep > 0 ? rest.slice(0, sep) : "";
+    const devId = sep > 0 ? rest.slice(sep + 1) : "";
+    const bundle = APP_BUNDLES[bundleKey];
+    if (!bundle || !devId) {
+      await answerCallback(env, query.id, "Paket bundel tidak ditemukan", true);
+      return true;
+    }
+    await answerCallback(env, query.id, `Mengirim ${bundle.shortLabel}...`);
+    const res = await queueLaptopCommand(env, devId, "app_bundle", chatId, {
+      bundleId: bundle.key,
+      name: bundle.shortLabel,
+      ids: bundle.apps.map(a => a.id)
+    });
+    if (!res.ok) {
+      await sendText(env, chatId, `⚠️ ${res.error}`, {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: [[{ text: "🔄 Refresh Status", callback_data: "menu_admin_laptop" }]] }
+      });
+      return true;
+    }
+    await sendText(env, chatId,
+      `⏳ *Instalasi ${escapeMd(bundle.label)} Dikirim!*\n\n` +
+      `• 💻 *Target:* \`${escapeMd(res.device.hostname)}\`\n` +
+      `• 📋 *Isi Paket:* ${escapeMd(bundle.description)}\n` +
+      `• ⚡ Agen akan mengunduh & memasang otomatis di latar belakang (1–5 menit) lalu mengirim laporan lengkap ke sini.`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  // Install aplikasi satuan dari katalog (laptop_pi_<appKey>_<devId>)
+  if (data.startsWith("laptop_pi_")) {
+    const rest = data.slice("laptop_pi_".length);
+    const sep = rest.indexOf("_");
+    const appKey = sep > 0 ? rest.slice(0, sep) : "";
+    const devId = sep > 0 ? rest.slice(sep + 1) : "";
+    const app = POPULAR_APPS[appKey];
+    if (!app || !devId) {
+      await answerCallback(env, query.id, "Aplikasi tidak ditemukan", true);
+      return true;
+    }
+    await answerCallback(env, query.id, `Memasang ${app.name}...`);
+    const res = await queueLaptopCommand(env, devId, "app_install", chatId, {
+      id: app.id,
+      name: app.name
+    });
+    if (!res.ok) {
+      await sendText(env, chatId, `⚠️ ${res.error}`, {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: [[{ text: "🔄 Refresh Status", callback_data: "menu_admin_laptop" }]] }
+      });
+      return true;
+    }
+    await sendText(env, chatId,
+      `⏳ *Perintah Pasang \`${escapeMd(app.name)}\` Dikirim!*\n\n` +
+      `• 💻 *Target:* \`${escapeMd(res.device.hostname)}\`\n` +
+      `• 🆔 *WinGet ID:* \`${escapeMd(app.id)}\`\n` +
+      `• ⚡ Instalasi berjalan senyap di latar belakang, bot akan melapor saat selesai.`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  // Install aplikasi dari hasil pencarian bebas (laptop_si_<8charCode>)
+  if (data.startsWith("laptop_si_")) {
+    const code = data.slice("laptop_si_".length).trim();
+    await ensureLaptopTables(env);
+    const row = await env.DB.prepare(
+      "SELECT device_id, pkg_id, pkg_name FROM laptop_search_cache WHERE code = ?"
+    ).bind(code).first().catch(() => null);
+    if (!row || !isValidWingetId(row.pkg_id)) {
+      await answerCallback(env, query.id, "Hasil pencarian sudah kedaluwarsa, silakan cari ulang.", true);
+      return true;
+    }
+    await answerCallback(env, query.id, `Memasang ${row.pkg_name}...`);
+    const res = await queueLaptopCommand(env, row.device_id, "app_install", chatId, {
+      id: row.pkg_id,
+      name: row.pkg_name
+    });
+    if (!res.ok) {
+      await sendText(env, chatId, `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+      return true;
+    }
+    await sendText(env, chatId,
+      `⏳ *Perintah Pasang \`${escapeMd(row.pkg_name)}\` Dikirim!*\n\n` +
+      `• 💻 *Target:* \`${escapeMd(res.device.hostname)}\`\n` +
+      `• 🆔 *WinGet ID:* \`${escapeMd(row.pkg_id)}\`\n` +
+      `• ⚡ Instalasi berjalan otomatis di latar belakang, bot akan mengirim hasil begitu selesai.`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  // Upgrade semua aplikasi (laptop_upg_<devId>)
+  if (data.startsWith("laptop_upg_")) {
+    const devId = data.slice("laptop_upg_".length);
+    await answerCallback(env, query.id, "Mengirim perintah Update Semua Aplikasi...");
+    const res = await queueLaptopCommand(env, devId, "app_upgrade_all", chatId);
+    if (!res.ok) {
+      await sendText(env, chatId, `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+      return true;
+    }
+    await sendText(env, chatId,
+      `⏳ *Perintah Update Semua Aplikasi Dikirim!*\n\n` +
+      `• 💻 *Target:* \`${escapeMd(res.device.hostname)}\`\n` +
+      `• ⚡ WinGet akan memeriksa dan memperbarui aplikasi yang terpasang lalu melapor ke sini.`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  // Scan driver resmi Windows Update (laptop_drvscan_<devId>)
+  if (data.startsWith("laptop_drvscan_")) {
+    const devId = data.slice("laptop_drvscan_".length);
+    await answerCallback(env, query.id, "Memindai driver resmi Windows Update...");
+    const res = await queueLaptopCommand(env, devId, "driver_scan", chatId);
+    if (!res.ok) {
+      await sendText(env, chatId, `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+      return true;
+    }
+    await sendText(env, chatId,
+      `🔍 *Pemindaian Driver Windows Update Dikirim!*\n\n` +
+      `• 💻 *Target:* \`${escapeMd(res.device.hostname)}\`\n` +
+      `• ⏳ Daftar driver resmi yang tersedia akan dikirim dalam ~15–60 detik.`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  // Update semua driver resmi Windows Update (laptop_drvupd_<devId>)
+  if (data.startsWith("laptop_drvupd_")) {
+    const devId = data.slice("laptop_drvupd_".length);
+    await answerCallback(env, query.id, "Mengirim perintah Update Driver Resmi...");
+    const res = await queueLaptopCommand(env, devId, "driver_update", chatId);
+    if (!res.ok) {
+      await sendText(env, chatId, `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+      return true;
+    }
+    await sendText(env, chatId,
+      `⏳ *Perintah Update Driver Resmi Dikirim!*\n\n` +
+      `• 💻 *Target:* \`${escapeMd(res.device.hostname)}\`\n` +
+      `• ⚡ Laptop akan mengunduh & memasang driver resmi dari Microsoft Windows Update lalu mengirim laporan lengkap ke sini.`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
   if (data.startsWith("laptop_confirm_shutdown_")) {
     const devId = data.slice("laptop_confirm_shutdown_".length);
     const dev = await getLaptopDevice(env, devId);
@@ -1191,7 +1779,7 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
 }
 
 /**
- * Handler perintah teks /laptop [shield|unlock|buka|lock|sleep|shutdown|setup|status]
+ * Handler perintah teks /laptop [shield|unlock|buka|lock|sleep|shutdown|apps|cari|install|driver|upgrade|setup|status]
  */
 export async function handleLaptopCommand(env, chatId, userId, text, admin, workerOrigin) {
   if (!admin) {
@@ -1200,15 +1788,70 @@ export async function handleLaptopCommand(env, chatId, userId, text, admin, work
     });
     return;
   }
-  const sub = (text.split(/\s+/)[1] || "").toLowerCase();
+  const tokens = text.trim().split(/\s+/);
+  const sub = (tokens[1] || "").toLowerCase();
+  const restArg = tokens.slice(2).join(" ").trim();
+
   if (!sub || sub === "menu" || sub === "status") {
     await sendAdminLaptopMenu(env, chatId);
     return;
   }
-  if (sub === "setup" || sub === "install" || sub === "pasang") {
+  if (sub === "setup" || (sub === "pasang" && !restArg) || (sub === "install" && !restArg)) {
     await sendLaptopSetupGuide(env, chatId, workerOrigin);
     return;
   }
+
+  const devices = await listLaptopDevices(env);
+  if (devices.length === 0) {
+    await sendLaptopSetupGuide(env, chatId, workerOrigin);
+    return;
+  }
+  const target = devices.find(d => d.online) || devices[0];
+
+  if (sub === "apps" || sub === "aplikasi") {
+    await sendLaptopAppsMenu(env, chatId, target);
+    return;
+  }
+  if (sub === "driver" || sub === "drivers") {
+    await sendLaptopDriversMenu(env, chatId, target);
+    return;
+  }
+  if (sub === "upgrade" || sub === "update") {
+    const res = await queueLaptopCommand(env, target.device_id, "app_upgrade_all", chatId);
+    await sendText(env, chatId, res.ok
+      ? `⏳ *Update Semua Aplikasi Dikirim* ke \`${escapeMd(res.device.hostname)}\`!`
+      : `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+    return;
+  }
+  if (sub === "cari" || sub === "search") {
+    if (!restArg) {
+      await sendText(env, chatId, "🔍 Contoh pemakaian: `/laptop cari winrar` atau `/laptop cari chrome`.", { parse_mode: "Markdown" });
+      return;
+    }
+    await handleLaptopSearchInput(env, chatId, target.device_id, restArg);
+    return;
+  }
+  if ((sub === "install" || sub === "pasang") && restArg) {
+    // Jika argumen cocok dengan key katalog (misal "chrome") atau WinGet ID langsung ("Google.Chrome"), langsung pasang; selain itu cari dulu
+    const byKey = POPULAR_APPS[restArg.toLowerCase()];
+    if (byKey) {
+      const res = await queueLaptopCommand(env, target.device_id, "app_install", chatId, { id: byKey.id, name: byKey.name });
+      await sendText(env, chatId, res.ok
+        ? `⏳ *Memasang ${escapeMd(byKey.name)}* (\`${escapeMd(byKey.id)}\`) di \`${escapeMd(res.device.hostname)}\`...`
+        : `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+      return;
+    }
+    if (restArg.includes(".") && isValidWingetId(restArg)) {
+      const res = await queueLaptopCommand(env, target.device_id, "app_install", chatId, { id: restArg, name: restArg });
+      await sendText(env, chatId, res.ok
+        ? `⏳ *Memasang paket \`${escapeMd(restArg)}\`* di \`${escapeMd(res.device.hostname)}\`...`
+        : `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+      return;
+    }
+    await handleLaptopSearchInput(env, chatId, target.device_id, restArg);
+    return;
+  }
+
   const actionMap = {
     shield: "shield",
     "kunci-layar": "shield",
@@ -1223,12 +1866,6 @@ export async function handleLaptopCommand(env, chatId, userId, text, admin, work
   };
   const normAction = actionMap[sub];
   if (normAction) {
-    const devices = await listLaptopDevices(env);
-    if (devices.length === 0) {
-      await sendLaptopSetupGuide(env, chatId, workerOrigin);
-      return;
-    }
-    const target = devices.find(d => d.online) || devices[0];
     if (normAction === "shutdown") {
       await sendText(env, chatId,
         `⚠️ *Konfirmasi Shutdown Laptop*\n\nMatikan laptop \`${escapeMd(target.hostname)}\` sekarang?`,
