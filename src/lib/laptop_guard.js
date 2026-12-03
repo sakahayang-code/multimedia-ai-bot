@@ -37,6 +37,11 @@ import {
   sendLaptopPrintHome,
   sendPrinterListTelegramResult
 } from "./laptop_print.js";
+import {
+  sendWifiScanTelegramResult,
+  trustLastScannedWifiDevices,
+  resetKnownWifiDevices
+} from "./laptop_wifi.js";
 
 export { renderWindowsTaskRunnerPs1 };
 
@@ -229,6 +234,7 @@ function actionLabel(action) {
   if (action === "print_printers") return "📋 Cek Daftar Printer";
   if (action === "print_file") return "🖨️ Cetak Dokumen / Foto";
   if (action === "print_clear_queue") return "🧹 Bersihkan Antrean Cetak";
+  if (action === "wifi_scan") return "📡 Scan Perangkat Wi-Fi";
   return action;
 }
 
@@ -242,7 +248,7 @@ export async function queueLaptopCommand(env, deviceId, action, requestedByChatI
     "app_install", "app_bundle", "app_search", "app_upgrade_all",
     "driver_scan", "driver_update", "sys_health",
     "file_list", "file_search", "file_upload", "file_download",
-    "print_printers", "print_file", "print_clear_queue"
+    "print_printers", "print_file", "print_clear_queue", "wifi_scan"
   ];
   if (!allowed.includes(action)) {
     return { ok: false, error: "Aksi tidak dikenali." };
@@ -486,7 +492,7 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
       const agentVer = Number(body.agentVer || 1);
       const compatV1Actions = [
         "sys_health", "file_list", "file_search", "file_upload", "file_download",
-        "print_printers", "print_file", "print_clear_queue"
+        "print_printers", "print_file", "print_clear_queue", "wifi_scan"
       ];
       if (compatV1Actions.includes(cmd.action) && agentVer < 2) {
         dispatchedCmd = { id: cmd.id, action: "driver_scan", payload: { mode: cmd.action, data: parsedPayload } };
@@ -608,6 +614,8 @@ export async function handleLaptopAck(request, env) {
       await sendFileSearchTelegramResult(env, cmd.requested_by, cmd.device_id, devName, body.fileSearch).catch(() => {});
     } else if (status === "DONE" && cmd.action === "print_printers" && body.printerList) {
       await sendPrinterListTelegramResult(env, cmd.requested_by, cmd.device_id, devName, body.printerList).catch(() => {});
+    } else if (status === "DONE" && cmd.action === "wifi_scan" && body.wifiScan) {
+      await sendWifiScanTelegramResult(env, cmd.requested_by, cmd.device_id, devName, body.wifiScan).catch(() => {});
     } else {
       const icon = status === "DONE" ? "✅" : "⚠️";
       let statusText = status === "DONE"
@@ -1289,7 +1297,8 @@ export async function sendAdminLaptopMenu(env, chatId) {
       "• 🧩 *Update Driver Resmi & Update Semua Aplikasi*\n" +
       "• 📊 *Cek Kondisi Laptop Lengkap* (CPU, RAM, SSD/SMART, Baterai, Suhu, Wi-Fi, Defender)\n" +
       "• 📁 *Transfer File 2 Arah* (Laptop ↔ Telegram, jelajah folder/drive & kirim/ambil file)\n" +
-      "• 🖨️ *Cetak Jarak Jauh* (kirim PDF/Word/Excel/Foto dari Telegram langsung ke printer laptop)\n\n" +
+      "• 🖨️ *Cetak Jarak Jauh* (kirim PDF/Word/Excel/Foto dari Telegram langsung ke printer laptop)\n" +
+      "• 📡 *Scan Perangkat Wi-Fi* (deteksi seluruh HP/laptop/device di jaringan Wi-Fi yang sama)\n\n" +
       "Tekan tombol *📥 Pasang di Windows 10* di bawah untuk mendapatkan 1 baris perintah instalasi otomatis.";
   } else {
     for (let i = 0; i < devices.length; i++) {
@@ -1314,7 +1323,8 @@ export async function sendAdminLaptopMenu(env, chatId) {
         { text: `📁 ${prefix}Transfer File`, callback_data: `laptop_fm_${d.device_id}` }
       ]);
       kb.push([
-        { text: `🖨️ ${prefix}Cetak Jarak Jauh (Printer)`, callback_data: `laptop_pr_${d.device_id}` }
+        { text: `🖨️ ${prefix}Cetak (Printer)`, callback_data: `laptop_pr_${d.device_id}` },
+        { text: `📡 ${prefix}Scan Wi-Fi`, callback_data: `laptop_wf_scan_${d.device_id}` }
       ]);
       kb.push([
         { text: `🛡️ ${prefix}Kunci Layar`, callback_data: `laptop_act_shield_${d.device_id}` },
@@ -2222,6 +2232,67 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
     return true;
   }
 
+  // --- SCAN PERANGKAT WI-FI / LAN LOKAL ---
+  if (data.startsWith("laptop_wf_scan_")) {
+    const devId = data.slice("laptop_wf_scan_".length);
+    await answerCallback(env, query.id, "Memindai perangkat di Wi-Fi...");
+    const res = await queueLaptopCommand(env, devId, "wifi_scan", chatId);
+    if (!res.ok) {
+      await sendText(env, chatId, `⚠️ ${res.error}`, {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: [[{ text: "🔄 Refresh Status", callback_data: "menu_admin_laptop" }]] }
+      });
+      return true;
+    }
+    await sendText(env, chatId,
+      `📡 *Memindai Perangkat di Wi-Fi / LAN yang Sama...*\n\n` +
+      `• 💻 *Pemindai:* \`${escapeMd(res.device.hostname)}\`\n` +
+      `• ⏳ Memeriksa seluruh perangkat aktif (IP, MAC, merek, & perangkat baru) dalam ~5–10 detik.`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  if (data.startsWith("laptop_wf_trust_")) {
+    const devId = data.slice("laptop_wf_trust_".length);
+    const added = await trustLastScannedWifiDevices(env, devId);
+    await answerCallback(env, query.id, "Semua perangkat ditandai dikenal");
+    await sendText(env, chatId,
+      `✅ *Daftar Perangkat Dikenal Diperbarui!*\n\n` +
+      `${added > 0 ? `*${added} perangkat baru* telah ditambahkan ke daftar dikenal.` : "Semua perangkat dari hasil scan terakhir sudah tercatat sebagai dikenal."}\n` +
+      `Scan berikutnya hanya akan memberi peringatan jika muncul perangkat baru lainnya.`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🔄 Scan Ulang Wi-Fi", callback_data: `laptop_wf_scan_${devId}` }],
+            [{ text: "💻 Menu Laptop", callback_data: "menu_admin_laptop" }]
+          ]
+        }
+      }
+    );
+    return true;
+  }
+
+  if (data.startsWith("laptop_wf_reset_")) {
+    const devId = data.slice("laptop_wf_reset_".length);
+    await resetKnownWifiDevices(env, devId);
+    await answerCallback(env, query.id, "Daftar perangkat dikenal direset");
+    await sendText(env, chatId,
+      "🗑️ *Daftar Perangkat Wi-Fi Dikenal Telah Direset.*\n\nScan berikutnya akan mencatat perangkat yang sedang terhubung saat itu sebagai daftar awal (baseline) baru.",
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "📡 Scan Wi-Fi Sekarang", callback_data: `laptop_wf_scan_${devId}` }],
+            [{ text: "💻 Menu Laptop", callback_data: "menu_admin_laptop" }]
+          ]
+        }
+      }
+    );
+    return true;
+  }
+
   if (data.startsWith("laptop_confirm_shutdown_")) {
     const devId = data.slice("laptop_confirm_shutdown_".length);
     const dev = await getLaptopDevice(env, devId);
@@ -2470,6 +2541,13 @@ export async function handleLaptopCommand(env, chatId, userId, text, admin, work
   }
   if (["print", "cetak", "printer"].includes(sub)) {
     await sendLaptopPrintHome(env, chatId, target);
+    return;
+  }
+  if (["wifi", "scanwifi", "jaringan", "lan"].includes(sub)) {
+    const res = await queueLaptopCommand(env, target.device_id, "wifi_scan", chatId);
+    await sendText(env, chatId, res.ok
+      ? `📡 *Memindai Perangkat di Wi-Fi / LAN yang Sama...*\n\n• 💻 *Pemindai:* \`${escapeMd(res.device.hostname)}\`\n• ⏳ Daftar IP, MAC, merek, dan deteksi perangkat baru akan dikirim dalam ~5–10 detik.`
+      : `⚠️ ${res.error}`, { parse_mode: "Markdown" });
     return;
   }
   if (sub === "carifile" || sub === "findfile") {
