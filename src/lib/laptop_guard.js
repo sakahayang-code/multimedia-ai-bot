@@ -55,6 +55,15 @@ import {
   sendLaptopConfigMenu,
   sendLaptopBulkMenu
 } from "./laptop_fleet.js";
+import {
+  parseTunnelTarget,
+  clampTunnelDuration,
+  formatDurationId,
+  getLaptopTunnelPrefs,
+  setLaptopTunnelPrefs,
+  sendLaptopTunnelHome,
+  sendTunnelTelegramResult
+} from "./laptop_tunnel.js";
 
 export { renderWindowsTaskRunnerPs1 };
 
@@ -217,8 +226,14 @@ export async function deleteLaptopDevice(env, deviceId) {
   await env.DB.prepare("DELETE FROM laptop_search_cache WHERE device_id = ?").bind(id).run().catch(() => {});
   await env.DB.prepare("DELETE FROM laptop_path_cache WHERE device_id = ?").bind(id).run().catch(() => {});
   await deleteLaptopProfile(env, id);
-  await env.DB.prepare("DELETE FROM settings WHERE key IN (?, ?, ?)")
-    .bind(`laptop_print_prefs_${id}`, `laptop_wifi_known_${id}`, `laptop_wifi_last_${id}`)
+  await env.DB.prepare("DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?)")
+    .bind(
+      `laptop_print_prefs_${id}`,
+      `laptop_wifi_known_${id}`,
+      `laptop_wifi_last_${id}`,
+      `laptop_tunnel_prefs_${id}`,
+      `laptop_tunnel_state_${id}`
+    )
     .run().catch(() => {});
   await env.DB.prepare("DELETE FROM laptop_devices WHERE device_id = ?").bind(id).run();
   return true;
@@ -253,6 +268,10 @@ function actionLabel(action) {
   if (action === "print_file") return "🖨️ Cetak Dokumen / Foto";
   if (action === "print_clear_queue") return "🧹 Bersihkan Antrean Cetak";
   if (action === "wifi_scan") return "📡 Scan Perangkat Wi-Fi";
+  if (action === "tunnel_start") return "🌐 Nyalakan Mini-Tunnel";
+  if (action === "tunnel_stop") return "🛑 Matikan Mini-Tunnel";
+  if (action === "tunnel_status") return "🔄 Cek Status Mini-Tunnel";
+  if (action === "tunnel_scan") return "🔍 Scan Port Web Aktif";
   return action;
 }
 
@@ -266,7 +285,8 @@ export async function queueLaptopCommand(env, deviceId, action, requestedByChatI
     "app_install", "app_bundle", "app_search", "app_upgrade_all",
     "driver_scan", "driver_update", "sys_health",
     "file_list", "file_search", "file_upload", "file_download",
-    "print_printers", "print_file", "print_clear_queue", "wifi_scan"
+    "print_printers", "print_file", "print_clear_queue", "wifi_scan",
+    "tunnel_start", "tunnel_stop", "tunnel_status", "tunnel_scan"
   ];
   if (!allowed.includes(action)) {
     return { ok: false, error: "Aksi tidak dikenali." };
@@ -335,6 +355,18 @@ export async function queueLaptopCommand(env, deviceId, action, requestedByChatI
   } else if (action === "print_clear_queue") {
     const printerName = String(payloadObj?.printerName || "").trim().slice(0, 140);
     cleanPayload = { printerName };
+  } else if (action === "tunnel_start") {
+    const parsed = parseTunnelTarget(payloadObj?.targetUrl || payloadObj?.port || "");
+    if (!parsed.ok) {
+      return { ok: false, error: parsed.error };
+    }
+    cleanPayload = {
+      targetUrl: parsed.targetUrl,
+      host: parsed.host,
+      port: parsed.port,
+      label: String(payloadObj?.label || parsed.label).slice(0, 64),
+      durationMin: clampTunnelDuration(payloadObj?.durationMin)
+    };
   }
 
   const dev = await getLaptopDevice(env, deviceId);
@@ -510,7 +542,8 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
       const agentVer = Number(body.agentVer || 1);
       const compatV1Actions = [
         "sys_health", "file_list", "file_search", "file_upload", "file_download",
-        "print_printers", "print_file", "print_clear_queue", "wifi_scan"
+        "print_printers", "print_file", "print_clear_queue", "wifi_scan",
+        "tunnel_start", "tunnel_stop", "tunnel_status", "tunnel_scan"
       ];
       if (compatV1Actions.includes(cmd.action) && agentVer < 2) {
         dispatchedCmd = { id: cmd.id, action: "driver_scan", payload: { mode: cmd.action, data: parsedPayload } };
@@ -634,6 +667,8 @@ export async function handleLaptopAck(request, env) {
       await sendPrinterListTelegramResult(env, cmd.requested_by, cmd.device_id, devName, body.printerList).catch(() => {});
     } else if (status === "DONE" && cmd.action === "wifi_scan" && body.wifiScan) {
       await sendWifiScanTelegramResult(env, cmd.requested_by, cmd.device_id, devName, body.wifiScan).catch(() => {});
+    } else if (["tunnel_start", "tunnel_stop", "tunnel_status", "tunnel_scan"].includes(cmd.action)) {
+      await sendTunnelTelegramResult(env, cmd.requested_by, cmd.device_id, devName, cmd.action, status, message, body.tunnelInfo).catch(() => {});
     } else {
       const icon = status === "DONE" ? "✅" : "⚠️";
       let statusText = status === "DONE"
@@ -2566,6 +2601,121 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
     return true;
   }
 
+  // --- MINI-TUNNEL (AKSES WEB LOKAL / LOCALHOST DARI HP VIA CLOUDFLARE QUICK TUNNEL) ---
+  if (data.startsWith("laptop_tn_scan_")) {
+    const devId = data.slice("laptop_tn_scan_".length);
+    await answerCallback(env, query.id, "Memindai port web aktif...");
+    const res = await queueLaptopCommand(env, devId, "tunnel_scan", chatId);
+    if (!res.ok) {
+      await sendText(env, chatId, `⚠️ ${res.error}`, {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: [[{ text: "🌐 Menu Mini-Tunnel", callback_data: `laptop_tn_${devId}` }]] }
+      });
+      return true;
+    }
+    await sendText(env, chatId,
+      `🔍 *Memindai Port Web Lokal Aktif di* \`${escapeMd(res.device.hostname)}\`...\n⏳ Tunggu ~3–8 detik.`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  if (data.startsWith("laptop_tn_stat_")) {
+    const devId = data.slice("laptop_tn_stat_".length);
+    await answerCallback(env, query.id, "Memeriksa status tunnel...");
+    const res = await queueLaptopCommand(env, devId, "tunnel_status", chatId);
+    if (!res.ok) {
+      await sendText(env, chatId, `⚠️ ${res.error}`, {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: [[{ text: "🌐 Menu Mini-Tunnel", callback_data: `laptop_tn_${devId}` }]] }
+      });
+      return true;
+    }
+    await sendText(env, chatId,
+      `🔄 *Memeriksa Status Asli Mini-Tunnel di* \`${escapeMd(res.device.hostname)}\`...\n⏳ Tunggu ~3–6 detik.`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  if (data.startsWith("laptop_tn_stop_")) {
+    const devId = data.slice("laptop_tn_stop_".length);
+    await answerCallback(env, query.id, "Mematikan Mini-Tunnel...");
+    const res = await queueLaptopCommand(env, devId, "tunnel_stop", chatId);
+    if (!res.ok) {
+      await sendText(env, chatId, `⚠️ ${res.error}`, {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: [[{ text: "🌐 Menu Mini-Tunnel", callback_data: `laptop_tn_${devId}` }]] }
+      });
+      return true;
+    }
+    await sendText(env, chatId,
+      `🛑 *Mengirim Perintah Matikan Mini-Tunnel ke* \`${escapeMd(res.device.hostname)}\`...\n⏳ Tunggu ~2–6 detik.`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  if (data.startsWith("laptop_tn_cust_")) {
+    const devId = data.slice("laptop_tn_cust_".length);
+    const dev = await getLaptopDevice(env, devId);
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    await env.DB.prepare(
+      "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+    ).bind(`admin_state_${userId}`, `awaiting_laptop_tunnel_${devId}`).run();
+    await answerCallback(env, query.id, "Ketik port atau IP lokal...");
+    await sendText(env, chatId,
+      `✏️ *Target Mini-Tunnel Kustom —* \`${escapeMd(dev.hostname)}\`\n\n` +
+      `Ketik *nomor port* di laptop atau *IP perangkat LAN lokal* yang ingin dibuka dari HP:\n` +
+      `• Contoh port lokal: \`5774\` (Dapodik), \`3000\`, \`5173\`, \`8000\`\n` +
+      `• Contoh perangkat LAN/Modem: \`192.168.100.1\` atau \`https://192.168.100.1\`\n\n` +
+      `Ketik \`/cancel\` untuk membatalkan.`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  if (data.startsWith("laptop_tn_dur_")) {
+    const rest = data.slice("laptop_tn_dur_".length);
+    const sep = rest.indexOf("_");
+    const durMin = sep > 0 ? clampTunnelDuration(rest.slice(0, sep)) : 60;
+    const devId = sep > 0 ? rest.slice(sep + 1) : "";
+    const dev = await getLaptopDevice(env, devId);
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    const nextPrefs = await setLaptopTunnelPrefs(env, devId, { durationMin: durMin });
+    await answerCallback(env, query.id, `Durasi otomatis mati: ${formatDurationId(nextPrefs.durationMin)}`);
+    await sendLaptopTunnelHome(env, chatId, dev, nextPrefs);
+    return true;
+  }
+
+  if (data.startsWith("laptop_tn_p_")) {
+    const rest = data.slice("laptop_tn_p_".length);
+    const sep = rest.indexOf("_");
+    const portStr = sep > 0 ? rest.slice(0, sep) : "";
+    const devId = sep > 0 ? rest.slice(sep + 1) : "";
+    await answerCallback(env, query.id, `Menyalakan tunnel port ${portStr}...`);
+    await handleLaptopTunnelInput(env, chatId, devId, portStr);
+    return true;
+  }
+
+  if (data.startsWith("laptop_tn_")) {
+    const devId = data.slice("laptop_tn_".length);
+    const dev = await getLaptopDevice(env, devId);
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    await answerCallback(env, query.id, "Membuka menu Mini-Tunnel...");
+    await sendLaptopTunnelHome(env, chatId, dev);
+    return true;
+  }
+
   if (data.startsWith("laptop_confirm_shutdown_")) {
     const devId = data.slice("laptop_confirm_shutdown_".length);
     const dev = await getLaptopDevice(env, devId);
@@ -2796,6 +2946,46 @@ export async function handleLaptopAliasInput(env, chatId, devId, rawAlias) {
 }
 
 /**
+ * Handler input teks target Mini-Tunnel kustom (awaiting_laptop_tunnel_<devId>)
+ */
+export async function handleLaptopTunnelInput(env, chatId, devId, rawTarget) {
+  const parsed = parseTunnelTarget(rawTarget);
+  if (!parsed.ok) {
+    await sendText(env, chatId,
+      `⚠️ ${parsed.error}\n\nContoh input valid: \`5774\` (Dapodik), \`3000\`, \`localhost:8080\`, atau \`192.168.100.1\`.`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: [[{ text: "🌐 Kembali ke Menu Mini-Tunnel", callback_data: `laptop_tn_${devId}` }]] }
+      }
+    );
+    return;
+  }
+  const prefs = await getLaptopTunnelPrefs(env, devId);
+  const res = await queueLaptopCommand(env, devId, "tunnel_start", chatId, {
+    targetUrl: parsed.targetUrl,
+    host: parsed.host,
+    port: parsed.port,
+    label: parsed.label,
+    durationMin: prefs.durationMin
+  });
+  if (!res.ok) {
+    await sendText(env, chatId, `⚠️ ${res.error}`, {
+      parse_mode: "Markdown",
+      reply_markup: { inline_keyboard: [[{ text: "🌐 Menu Mini-Tunnel", callback_data: `laptop_tn_${devId}` }]] }
+    });
+    return;
+  }
+  await sendText(env, chatId,
+    `🌐 *Menyalakan Mini-Tunnel...*\n\n` +
+    `• 💻 *Laptop:* \`${escapeMd(res.device.hostname)}\`\n` +
+    `• 🎯 *Target Lokal:* \`${escapeMd(parsed.targetUrl)}\`\n` +
+    `• ⏳ *Durasi Otomatis Mati:* *${formatDurationId(prefs.durationMin)}*\n` +
+    `• ⚡ Link HTTPS sementara akan dikirim dalam ~5–25 detik _(pertama kali butuh ~15–30 detik untuk unduh cloudflared)_.`,
+    { parse_mode: "Markdown" }
+  );
+}
+
+/**
  * Wrapper HTTP routes untuk src/index.js
  */
 export async function handleLaptopFileUploadRoute(request, env) {
@@ -2807,7 +2997,7 @@ export async function handleLaptopFileDownloadRoute(request, env) {
 }
 
 /**
- * Handler perintah teks /laptop [cek|file|carifile|print|wifi|bulk|shield|unlock|buka|lock|sleep|shutdown|apps|cari|install|driver|upgrade|setup|cmd|status]
+ * Handler perintah teks /laptop [cek|file|carifile|print|wifi|tunnel|dapodik|bulk|shield|unlock|buka|lock|sleep|shutdown|apps|cari|install|driver|upgrade|setup|cmd|status]
  */
 export async function handleLaptopCommand(env, chatId, userId, text, admin, workerOrigin) {
   if (!admin) {
@@ -2864,6 +3054,40 @@ export async function handleLaptopCommand(env, chatId, userId, text, admin, work
     await sendText(env, chatId, res.ok
       ? `📡 *Memindai Perangkat di Wi-Fi / LAN yang Sama...*\n\n• 💻 *Pemindai:* \`${escapeMd(res.device.hostname)}\`\n• ⏳ Daftar IP, MAC, merek, dan deteksi perangkat baru akan dikirim dalam ~5–10 detik.`
       : `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+    return;
+  }
+  if (sub === "dapodik") {
+    await handleLaptopTunnelInput(env, chatId, target.device_id, "5774");
+    return;
+  }
+  if (["tunnel", "localhost", "web", "akses"].includes(sub)) {
+    const argLow = restArg.toLowerCase();
+    if (!argLow) {
+      await sendLaptopTunnelHome(env, chatId, target);
+      return;
+    }
+    if (["stop", "matikan", "off", "tutup"].includes(argLow)) {
+      const res = await queueLaptopCommand(env, target.device_id, "tunnel_stop", chatId);
+      await sendText(env, chatId, res.ok
+        ? `🛑 *Mematikan Mini-Tunnel di* \`${escapeMd(res.device.hostname)}\`...\n⏳ Tunggu ~3–8 detik.`
+        : `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+      return;
+    }
+    if (["status", "cek"].includes(argLow)) {
+      const res = await queueLaptopCommand(env, target.device_id, "tunnel_status", chatId);
+      await sendText(env, chatId, res.ok
+        ? `🔄 *Memeriksa Status Mini-Tunnel di* \`${escapeMd(res.device.hostname)}\`...`
+        : `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+      return;
+    }
+    if (["scan", "port", "ports"].includes(argLow)) {
+      const res = await queueLaptopCommand(env, target.device_id, "tunnel_scan", chatId);
+      await sendText(env, chatId, res.ok
+        ? `🔍 *Memindai Port Web Aktif di* \`${escapeMd(res.device.hostname)}\`...\n⏳ Tunggu ~3–8 detik.`
+        : `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+      return;
+    }
+    await handleLaptopTunnelInput(env, chatId, target.device_id, restArg);
     return;
   }
   if (sub === "carifile" || sub === "findfile") {

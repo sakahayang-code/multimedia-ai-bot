@@ -11,6 +11,7 @@ export const LAPTOP_FEATURES = [
   { key: "files", label: "📁 Transfer File", short: "File" },
   { key: "print", label: "🖨️ Cetak (Printer)", short: "Printer" },
   { key: "wifi", label: "📡 Scan Wi-Fi", short: "Wi-Fi" },
+  { key: "tunnel", label: "🌐 Mini-Tunnel Web", short: "Mini-Tunnel" },
   { key: "shield", label: "🛡️ Kunci / Buka Layar", short: "Kunci Layar" },
   { key: "power", label: "⚡ Lock / Sleep / Shutdown", short: "Daya" },
   { key: "apps", label: "📦 Install Aplikasi", short: "Aplikasi" },
@@ -22,6 +23,7 @@ export const DEFAULT_LAPTOP_FEATURES = {
   files: true,
   print: true,
   wifi: true,
+  tunnel: true,
   shield: true,
   power: true,
   apps: true,
@@ -31,15 +33,15 @@ export const DEFAULT_LAPTOP_FEATURES = {
 export const LAPTOP_FEATURE_PRESETS = {
   all: {
     name: "Semua Fitur (Lengkap)",
-    features: { health: true, files: true, print: true, wifi: true, shield: true, power: true, apps: true, drivers: true }
+    features: { health: true, files: true, print: true, wifi: true, tunnel: true, shield: true, power: true, apps: true, drivers: true }
   },
   tu: {
-    name: "Mode TU / Kantor (File & Printer)",
-    features: { health: true, files: true, print: true, wifi: true, shield: true, power: true, apps: false, drivers: false }
+    name: "Mode TU / Kantor (File, Printer & Tunnel)",
+    features: { health: true, files: true, print: true, wifi: true, tunnel: true, shield: true, power: true, apps: false, drivers: false }
   },
   lab: {
     name: "Mode Lab Komputer (Kunci, Daya & App)",
-    features: { health: true, files: false, print: false, wifi: false, shield: true, power: true, apps: true, drivers: true }
+    features: { health: true, files: false, print: false, wifi: false, tunnel: false, shield: true, power: true, apps: true, drivers: true }
   }
 };
 
@@ -143,6 +145,10 @@ export function buildLaptopActionKeyboardRows(dev, profile) {
   if (f.print) row2.push({ text: "🖨️ Cetak (Printer)", callback_data: `laptop_pr_${devId}` });
   if (f.wifi) row2.push({ text: "📡 Scan Wi-Fi", callback_data: `laptop_wf_scan_${devId}` });
   if (row2.length > 0) kb.push(row2);
+
+  if (f.tunnel) {
+    kb.push([{ text: "🌐 Mini-Tunnel (Akses Web Lokal)", callback_data: `laptop_tn_${devId}` }]);
+  }
 
   if (f.shield) {
     kb.push([
