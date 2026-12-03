@@ -65,6 +65,7 @@ import {
   handleLaptopFileSearchInput,
   handleLaptopUploadMediaInput,
   handleLaptopPrintMediaInput,
+  handleLaptopAliasInput,
   handleLaptopFileUploadRoute,
   handleLaptopFileDownloadRoute,
   verifyLaptopToken,
@@ -12280,6 +12281,12 @@ async function handleMessage(env, message) {
 
     if (adminState && adminState.startsWith("awaiting_laptop_print_")) {
       await handleLaptopPrintMediaInput(env, chatId, userId, adminState.slice("awaiting_laptop_print_".length), message);
+      return;
+    }
+
+    if (adminState && adminState.startsWith("awaiting_laptop_alias_")) {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      await handleLaptopAliasInput(env, chatId, adminState.slice("awaiting_laptop_alias_".length), text);
       return;
     }
 

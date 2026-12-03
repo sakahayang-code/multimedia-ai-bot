@@ -42,6 +42,19 @@ import {
   trustLastScannedWifiDevices,
   resetKnownWifiDevices
 } from "./laptop_wifi.js";
+import {
+  LAPTOP_FEATURES,
+  LAPTOP_FEATURE_PRESETS,
+  sanitizeLaptopAlias,
+  getLaptopProfile,
+  saveLaptopProfile,
+  deleteLaptopProfile,
+  getLaptopDisplayName,
+  buildLaptopActionKeyboardRows,
+  sendLaptopDevicePanel,
+  sendLaptopConfigMenu,
+  sendLaptopBulkMenu
+} from "./laptop_fleet.js";
 
 export { renderWindowsTaskRunnerPs1 };
 
@@ -199,10 +212,15 @@ export async function getLaptopDevice(env, deviceId) {
 export async function deleteLaptopDevice(env, deviceId) {
   await ensureLaptopTables(env);
   if (!env.DB || !deviceId) return false;
-  await env.DB.prepare("DELETE FROM laptop_commands WHERE device_id = ?").bind(String(deviceId)).run().catch(() => {});
-  await env.DB.prepare("DELETE FROM laptop_search_cache WHERE device_id = ?").bind(String(deviceId)).run().catch(() => {});
-  await env.DB.prepare("DELETE FROM laptop_path_cache WHERE device_id = ?").bind(String(deviceId)).run().catch(() => {});
-  await env.DB.prepare("DELETE FROM laptop_devices WHERE device_id = ?").bind(String(deviceId)).run();
+  const id = String(deviceId);
+  await env.DB.prepare("DELETE FROM laptop_commands WHERE device_id = ?").bind(id).run().catch(() => {});
+  await env.DB.prepare("DELETE FROM laptop_search_cache WHERE device_id = ?").bind(id).run().catch(() => {});
+  await env.DB.prepare("DELETE FROM laptop_path_cache WHERE device_id = ?").bind(id).run().catch(() => {});
+  await deleteLaptopProfile(env, id);
+  await env.DB.prepare("DELETE FROM settings WHERE key IN (?, ?, ?)")
+    .bind(`laptop_print_prefs_${id}`, `laptop_wifi_known_${id}`, `laptop_wifi_last_${id}`)
+    .run().catch(() => {});
+  await env.DB.prepare("DELETE FROM laptop_devices WHERE device_id = ?").bind(id).run();
   return true;
 }
 
@@ -1280,8 +1298,10 @@ export function renderWindowsInstallPs1(workerOrigin, token) {
 
 /**
  * Tampilkan Menu Utama Kunci & Kontrol Laptop di Telegram (Khusus Admin)
+ * - 1 laptop: tampilkan panel kontrol langsung sesuai fitur aktif laptop tsb (+ tombol pengaturan alias & fungsi)
+ * - 2+ laptop: tampilkan direktori berhalaman (10/halaman) -> pilih laptop untuk panel masing-masing, + menu Aksi Massal
  */
-export async function sendAdminLaptopMenu(env, chatId) {
+export async function sendAdminLaptopMenu(env, chatId, page = 0) {
   const devices = await listLaptopDevices(env);
 
   let text = "💻 *Kunci, Aplikasi & Kontrol Laptop (Windows 10)*\n\n";
@@ -1298,49 +1318,82 @@ export async function sendAdminLaptopMenu(env, chatId) {
       "• 📊 *Cek Kondisi Laptop Lengkap* (CPU, RAM, SSD/SMART, Baterai, Suhu, Wi-Fi, Defender)\n" +
       "• 📁 *Transfer File 2 Arah* (Laptop ↔ Telegram, jelajah folder/drive & kirim/ambil file)\n" +
       "• 🖨️ *Cetak Jarak Jauh* (kirim PDF/Word/Excel/Foto dari Telegram langsung ke printer laptop)\n" +
-      "• 📡 *Scan Perangkat Wi-Fi* (deteksi seluruh HP/laptop/device di jaringan Wi-Fi yang sama)\n\n" +
-      "Tekan tombol *📥 Pasang di Windows 10* di bawah untuk mendapatkan 1 baris perintah instalasi otomatis.";
-  } else {
-    for (let i = 0; i < devices.length; i++) {
-      const d = devices[i];
-      const badge = d.online ? "🟢 *ONLINE*" : "🔴 *OFFLINE*";
-      const shieldBadge = d.shield_locked ? " | 🛡️ *LAYAR TERKUNCI*" : "";
-      const modeBadge = d.is_admin ? "👑 Admin (Auto-Install)" : "👤 User Biasa";
-      const batText = (d.battery_pct !== null && d.battery_pct !== undefined)
-        ? ` | 🔋 ${d.battery_pct}%${d.is_charging ? "⚡" : ""}`
-        : "";
-      text +=
-        `*${i + 1}. ${escapeMd(d.hostname)}* (${badge}${shieldBadge})\n` +
-        `• 👤 User: \`${escapeMd(d.username || "-")}\`${batText}\n` +
-        `• 🔐 Mode: ${modeBadge} | 🌐 \`${escapeMd(d.local_ip || "-")}\`\n` +
-        `• ⏱️ Sinyal: ${formatAgoIndonesian(d.agoSec)}\n` +
-        (d.last_action ? `• 📝 Aksi terakhir: ${escapeMd(d.last_action)}\n` : "") +
-        "\n";
+      "• 📡 *Scan Perangkat Wi-Fi* (deteksi seluruh HP/laptop/device di jaringan Wi-Fi yang sama)\n" +
+      "• 🧩 *Multi-Laptop & Fungsi Kustom* (daftar banyak laptop dengan nama label & tombol fungsi berbeda tiap laptop)\n\n" +
+      "Tekan tombol *📥 Pasang / Update Agen* di bawah untuk mendapatkan 1 baris perintah instalasi otomatis.";
+  } else if (devices.length === 1) {
+    const d = devices[0];
+    const profile = await getLaptopProfile(env, d.device_id);
+    const displayName = getLaptopDisplayName(d, profile);
+    const badge = d.online ? "🟢 *ONLINE*" : "🔴 *OFFLINE*";
+    const shieldBadge = d.shield_locked ? " | 🛡️ *LAYAR TERKUNCI*" : "";
+    const modeBadge = d.is_admin ? "👑 Admin (Auto-Install)" : "👤 User Biasa";
+    const batText = (d.battery_pct !== null && d.battery_pct !== undefined)
+      ? ` | 🔋 ${d.battery_pct}%${d.is_charging ? "⚡" : ""}`
+      : "";
+    const enabledCount = LAPTOP_FEATURES.filter(ft => profile.features[ft.key]).length;
+    const hostLine = profile.alias ? `• 🏷️ Hostname Asli: \`${escapeMd(d.hostname)}\`\n` : "";
 
-      const prefix = devices.length > 1 ? `${d.hostname.slice(0, 9)}: ` : "";
+    text +=
+      `*1. ${escapeMd(displayName)}* (${badge}${shieldBadge})\n` +
+      hostLine +
+      `• 👤 User: \`${escapeMd(d.username || "-")}\`${batText}\n` +
+      `• 🔐 Mode: ${modeBadge} | 🌐 \`${escapeMd(d.local_ip || "-")}\`\n` +
+      `• ⏱️ Sinyal: ${formatAgoIndonesian(d.agoSec)}\n` +
+      `• ⚙️ Fungsi Aktif: *${enabledCount}/${LAPTOP_FEATURES.length} modul*\n` +
+      (d.last_action ? `• 📝 Aksi terakhir: ${escapeMd(d.last_action)}\n` : "") +
+      "\n" +
+      "💡 _Ketuk Nama & Fungsi Laptop Ini untuk memberi label khusus atau memilih tombol fitur yang aktif di laptop ini._";
+
+    kb.push(...buildLaptopActionKeyboardRows(d, profile));
+    kb.push([{ text: "⚙️ Nama & Fungsi Laptop Ini", callback_data: `laptop_cfg_${d.device_id}` }]);
+  } else {
+    const profiles = await Promise.all(devices.map(d => getLaptopProfile(env, d.device_id)));
+    const onlineCount = devices.filter(d => d.online).length;
+    const PAGE_SIZE = 10;
+    const totalPages = Math.max(1, Math.ceil(devices.length / PAGE_SIZE));
+    const safePage = Math.min(totalPages - 1, Math.max(0, Number(page) || 0));
+    const start = safePage * PAGE_SIZE;
+    const end = Math.min(devices.length, start + PAGE_SIZE);
+
+    text +=
+      `📊 *Ringkasan Armada:* *${devices.length} laptop* (🟢 ${onlineCount} Online | 🔴 ${devices.length - onlineCount} Offline)` +
+      (totalPages > 1 ? ` — Hal. *${safePage + 1}/${totalPages}*` : "") +
+      `\n\n`;
+
+    for (let i = start; i < end; i++) {
+      const d = devices[i];
+      const p = profiles[i];
+      const displayName = getLaptopDisplayName(d, p);
+      const enabledCount = LAPTOP_FEATURES.filter(ft => p.features[ft.key]).length;
+      const badge = d.online ? "🟢 ONLINE" : "🔴 OFFLINE";
+      const shieldMark = d.shield_locked ? " 🛡️" : "";
+      const batShort = (d.battery_pct !== null && d.battery_pct !== undefined)
+        ? ` 🔋${d.battery_pct}%`
+        : "";
+
+      text +=
+        `*${i + 1}. ${escapeMd(displayName)}* — ${badge}${shieldMark}\n` +
+        `   👤 \`${escapeMd(d.username || "-")}\` | ⚙️ ${enabledCount}/${LAPTOP_FEATURES.length} fungsi | ⏱️ ${formatAgoIndonesian(d.agoSec)}\n`;
+
       kb.push([
-        { text: `📊 ${prefix}Cek Kondisi`, callback_data: `laptop_hlth_${d.device_id}` },
-        { text: `📁 ${prefix}Transfer File`, callback_data: `laptop_fm_${d.device_id}` }
-      ]);
-      kb.push([
-        { text: `🖨️ ${prefix}Cetak (Printer)`, callback_data: `laptop_pr_${d.device_id}` },
-        { text: `📡 ${prefix}Scan Wi-Fi`, callback_data: `laptop_wf_scan_${d.device_id}` }
-      ]);
-      kb.push([
-        { text: `🛡️ ${prefix}Kunci Layar`, callback_data: `laptop_act_shield_${d.device_id}` },
-        { text: `🔓 ${prefix}Buka Kunci`, callback_data: `laptop_act_unlock_${d.device_id}` }
-      ]);
-      kb.push([
-        { text: `🔒 ${prefix}Lock Win`, callback_data: `laptop_act_lock_${d.device_id}` },
-        { text: `💤 ${prefix}Sleep`, callback_data: `laptop_act_sleep_${d.device_id}` },
-        { text: `⏻ ${prefix}Shutdown`, callback_data: `laptop_confirm_shutdown_${d.device_id}` }
-      ]);
-      kb.push([
-        { text: `📦 ${prefix}Install Aplikasi`, callback_data: `laptop_apps_${d.device_id}` },
-        { text: `🧩 ${prefix}Driver & Update`, callback_data: `laptop_drv_${d.device_id}` }
+        {
+          text: `${d.online ? "🟢" : "🔴"} ${i + 1}. ${displayName.slice(0, 26)}${shieldMark}${batShort}`,
+          callback_data: `laptop_dev_${d.device_id}`
+        }
       ]);
     }
-    text += "_Gunakan *🛡️ Kunci Layar* jika ingin bisa *🔓 Buka Kunci* dari Telegram. Untuk auto-install tanpa UAC, jalankan ulang installer & klik Yes 1x._";
+
+    text += "\n_Ketuk salah satu laptop di bawah untuk membuka tombol kontrol khusus laptop tersebut atau mengatur nama & fungsinya._";
+
+    if (totalPages > 1) {
+      const navRow = [];
+      if (safePage > 0) navRow.push({ text: `⬅️ Hal. ${safePage}`, callback_data: `laptop_pg_${safePage - 1}` });
+      if (safePage < totalPages - 1) navRow.push({ text: `Hal. ${safePage + 2} ➡️`, callback_data: `laptop_pg_${safePage + 1}` });
+      if (navRow.length > 0) kb.push(navRow);
+    }
+
+    kb.push([{ text: `⚡ Aksi Massal (${onlineCount} Online)`, callback_data: "laptop_bulk_menu" }]);
   }
 
   kb.push([
@@ -1661,9 +1714,13 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
       await sendAdminLaptopMenu(env, chatId);
       return true;
     }
-    const kb = devices.map(d => [
-      { text: `🗑️ Hapus ${d.hostname} (${d.online ? "Online" : "Offline"})`, callback_data: `laptop_del_${d.device_id}` }
-    ]);
+    const profiles = await Promise.all(devices.map(d => getLaptopProfile(env, d.device_id)));
+    const kb = devices.slice(0, 40).map((d, idx) => {
+      const label = getLaptopDisplayName(d, profiles[idx]).slice(0, 28);
+      return [
+        { text: `🗑️ Hapus ${label} (${d.online ? "Online" : "Offline"})`, callback_data: `laptop_del_${d.device_id}` }
+      ];
+    });
     kb.push([{ text: "🔙 Kembali ke Menu Laptop", callback_data: "menu_admin_laptop" }]);
     await sendText(env, chatId, "🗑️ *Kelola Perangkat Laptop*\n\nPilih perangkat yang ingin dihapus dari daftar bot:", {
       parse_mode: "Markdown",
@@ -1709,6 +1766,222 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
       parse_mode: "Markdown"
     });
     await sendLaptopSetupGuide(env, chatId, workerOrigin);
+    return true;
+  }
+
+  // --- MANAJEMEN MULTI-LAPTOP (HALAMAN, PANEL PER-LAPTOP, ALIAS, FUNGSI PER-LAPTOP, & AKSI MASSAL) ---
+  if (data.startsWith("laptop_pg_")) {
+    const page = Math.max(0, parseInt(data.slice("laptop_pg_".length), 10) || 0);
+    await answerCallback(env, query.id, `Halaman ${page + 1}`);
+    await sendAdminLaptopMenu(env, chatId, page);
+    return true;
+  }
+
+  if (data.startsWith("laptop_dev_")) {
+    const devId = data.slice("laptop_dev_".length);
+    const devices = await listLaptopDevices(env);
+    const dev = devices.find(d => d.device_id === devId) || (await getLaptopDevice(env, devId));
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    await answerCallback(env, query.id, "Membuka panel laptop...");
+    await sendLaptopDevicePanel(env, chatId, dev, Math.max(1, devices.length));
+    return true;
+  }
+
+  if (data.startsWith("laptop_cfg_")) {
+    const devId = data.slice("laptop_cfg_".length);
+    const dev = await getLaptopDevice(env, devId);
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    await answerCallback(env, query.id, "Membuka pengaturan laptop...");
+    await sendLaptopConfigMenu(env, chatId, dev);
+    return true;
+  }
+
+  if (data.startsWith("laptop_ren_")) {
+    const devId = data.slice("laptop_ren_".length);
+    const dev = await getLaptopDevice(env, devId);
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    const profile = await getLaptopProfile(env, devId);
+    await env.DB.prepare(
+      "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+    ).bind(`admin_state_${userId}`, `awaiting_laptop_alias_${devId}`).run();
+    await answerCallback(env, query.id, "Ketik nama alias baru...");
+    await sendText(env, chatId,
+      `✏️ *Ubah Nama Alias Laptop*\n\n` +
+      `• 💻 *Hostname Asli:* \`${escapeMd(dev.hostname)}\`\n` +
+      `• 🏷️ *Alias Saat Ini:* \`${escapeMd(profile.alias || "(belum diatur)")}\`\n\n` +
+      `Ketik *nama label baru* untuk laptop ini (maks. 42 karakter), contoh: \`Laptop Operator Dapodik\`, \`PC TU Printer\`, atau \`Lab Komputer 01\`.\n` +
+      `Ketik \`reset\` untuk kembali ke hostname asli, atau \`/cancel\` untuk batal.`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  if (data.startsWith("laptop_ft_")) {
+    const rest = data.slice("laptop_ft_".length);
+    const sep = rest.indexOf("_");
+    const featKey = sep > 0 ? rest.slice(0, sep) : "";
+    const devId = sep > 0 ? rest.slice(sep + 1) : "";
+    const validFeat = LAPTOP_FEATURES.find(f => f.key === featKey);
+    const dev = await getLaptopDevice(env, devId);
+    if (!validFeat || !dev) {
+      await answerCallback(env, query.id, "Fitur atau laptop tidak ditemukan", true);
+      return true;
+    }
+    const cur = await getLaptopProfile(env, devId);
+    const nextVal = !cur.features[featKey];
+    const updated = await saveLaptopProfile(env, devId, { features: { [featKey]: nextVal } });
+    await answerCallback(env, query.id, `${validFeat.short}: ${nextVal ? "Aktif" : "Nonaktif"}`);
+    await sendLaptopConfigMenu(env, chatId, dev, updated);
+    return true;
+  }
+
+  if (data.startsWith("laptop_fpst_")) {
+    const rest = data.slice("laptop_fpst_".length);
+    const sep = rest.indexOf("_");
+    const presetKey = sep > 0 ? rest.slice(0, sep) : "";
+    const devId = sep > 0 ? rest.slice(sep + 1) : "";
+    const preset = LAPTOP_FEATURE_PRESETS[presetKey];
+    const dev = await getLaptopDevice(env, devId);
+    if (!preset || !dev) {
+      await answerCallback(env, query.id, "Preset atau laptop tidak ditemukan", true);
+      return true;
+    }
+    const updated = await saveLaptopProfile(env, devId, { features: preset.features });
+    await answerCallback(env, query.id, `Preset diterapkan: ${preset.name.slice(0, 32)}`);
+    await sendLaptopConfigMenu(env, chatId, dev, updated);
+    return true;
+  }
+
+  if (data === "laptop_bulk_menu") {
+    const devices = await listLaptopDevices(env);
+    await answerCallback(env, query.id, "Menu Aksi Massal");
+    if (devices.length === 0) {
+      await sendAdminLaptopMenu(env, chatId);
+      return true;
+    }
+    await sendLaptopBulkMenu(env, chatId, devices);
+    return true;
+  }
+
+  if (data === "laptop_bulk_shutdown_confirm") {
+    const devices = await listLaptopDevices(env);
+    const profiles = await Promise.all(devices.map(d => getLaptopProfile(env, d.device_id)));
+    const eligible = [];
+    for (let i = 0; i < devices.length; i++) {
+      if (devices[i].online && profiles[i].features.power) {
+        eligible.push(getLaptopDisplayName(devices[i], profiles[i]));
+      }
+    }
+    await answerCallback(env, query.id, "Konfirmasi Shutdown Massal");
+    if (eligible.length === 0) {
+      await sendText(env, chatId,
+        "⚠️ Tidak ada laptop *ONLINE* dengan fitur Daya (Lock/Sleep/Shutdown) aktif saat ini.",
+        {
+          parse_mode: "Markdown",
+          reply_markup: { inline_keyboard: [[{ text: "⚡ Kembali ke Aksi Massal", callback_data: "laptop_bulk_menu" }]] }
+        }
+      );
+      return true;
+    }
+    const preview = eligible.slice(0, 12).map(n => `• \`${escapeMd(n)}\``).join("\n") +
+      (eligible.length > 12 ? `\n• _...dan ${eligible.length - 12} laptop lainnya_` : "");
+    await sendText(env, chatId,
+      `⚠️ *KONFIRMASI SHUTDOWN MASSAL*\n\n` +
+      `Anda akan mematikan *${eligible.length} laptop ONLINE* berikut:\n` +
+      `${preview}\n\n` +
+      `Pastikan tidak ada pekerjaan penting yang belum disimpan.`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: `⏻ Ya, Matikan ${eligible.length} Laptop`, callback_data: "laptop_bulk_shutdown" },
+              { text: "❌ Batal", callback_data: "laptop_bulk_menu" }
+            ]
+          ]
+        }
+      }
+    );
+    return true;
+  }
+
+  if (data.startsWith("laptop_bulk_")) {
+    const bulkKey = data.slice("laptop_bulk_".length);
+    const bulkSpecs = {
+      shield: { featKey: "shield", cmdAction: "shield", label: "🛡️ Kunci Layar Massal" },
+      unlock: { featKey: "shield", cmdAction: "unlock", label: "🔓 Buka Kunci Massal" },
+      lock: { featKey: "power", cmdAction: "lock", label: "🔒 Lock Windows Massal" },
+      sleep: { featKey: "power", cmdAction: "sleep", label: "💤 Sleep Massal" },
+      health: { featKey: "health", cmdAction: "sys_health", label: "📊 Cek Kondisi Massal" },
+      shutdown: { featKey: "power", cmdAction: "shutdown", label: "⏻ Shutdown Massal" }
+    };
+    const spec = bulkSpecs[bulkKey];
+    if (!spec) {
+      await answerCallback(env, query.id, "Aksi massal tidak dikenali", true);
+      return true;
+    }
+    await answerCallback(env, query.id, `Mengirim ${spec.label}...`);
+    const devices = await listLaptopDevices(env);
+    const profiles = await Promise.all(devices.map(d => getLaptopProfile(env, d.device_id)));
+    const sentNames = [];
+    let skippedDisabled = 0;
+    let offlineCount = 0;
+    let failedCount = 0;
+
+    for (let i = 0; i < devices.length; i++) {
+      const d = devices[i];
+      const p = profiles[i];
+      if (!d.online) {
+        offlineCount++;
+        continue;
+      }
+      if (!p.features[spec.featKey]) {
+        skippedDisabled++;
+        continue;
+      }
+      const res = await queueLaptopCommand(env, d.device_id, spec.cmdAction, chatId);
+      if (res.ok) {
+        sentNames.push(getLaptopDisplayName(d, p));
+      } else {
+        failedCount++;
+      }
+    }
+
+    const listText = sentNames.length > 0
+      ? `\n*Target terkirim:*\n` +
+        sentNames.slice(0, 15).map(n => `• \`${escapeMd(n)}\``).join("\n") +
+        (sentNames.length > 15 ? `\n• _...dan ${sentNames.length - 15} laptop lainnya_` : "")
+      : "";
+
+    await sendText(env, chatId,
+      `⚡ *${spec.label}*\n\n` +
+      `• ✅ *Terkirim:* *${sentNames.length} laptop*\n` +
+      (skippedDisabled > 0 ? `• ⚪ *Dilewati (fitur nonaktif di laptop tsb):* ${skippedDisabled} laptop\n` : "") +
+      (offlineCount > 0 ? `• 🔴 *Offline:* ${offlineCount} laptop\n` : "") +
+      (failedCount > 0 ? `• ⚠️ *Gagal antre:* ${failedCount} laptop\n` : "") +
+      listText +
+      (sentNames.length > 0 ? `\n\n⏳ Setiap laptop akan menjalankan perintah dalam ~1–5 detik dan melapor ke sini.` : ""),
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: "⚡ Aksi Massal Lain", callback_data: "laptop_bulk_menu" },
+              { text: "📋 Daftar Laptop", callback_data: "menu_admin_laptop" }
+            ]
+          ]
+        }
+      }
+    );
     return true;
   }
 
@@ -2484,6 +2757,45 @@ export async function handleLaptopPrintMediaInput(env, chatId, userId, devId, me
 }
 
 /**
+ * Handler input teks perubahan nama alias laptop (awaiting_laptop_alias_<devId>)
+ */
+export async function handleLaptopAliasInput(env, chatId, devId, rawAlias) {
+  const dev = await getLaptopDevice(env, devId);
+  if (!dev) {
+    await sendText(env, chatId, "⚠️ Laptop tidak ditemukan di daftar.", {
+      reply_markup: { inline_keyboard: [[{ text: "📋 Daftar Laptop", callback_data: "menu_admin_laptop" }]] }
+    });
+    return;
+  }
+  const trimmed = String(rawAlias || "").trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "reset" || lower === "-") {
+    const updated = await saveLaptopProfile(env, devId, { alias: "" });
+    await sendText(env, chatId,
+      `✅ *Nama alias direset!* Laptop kembali menggunakan hostname asli \`${escapeMd(dev.hostname)}\`.`,
+      { parse_mode: "Markdown" }
+    );
+    await sendLaptopConfigMenu(env, chatId, dev, updated);
+    return;
+  }
+  const clean = sanitizeLaptopAlias(trimmed);
+  if (!clean) {
+    await sendText(env, chatId,
+      "⚠️ Nama alias tidak valid. Gunakan huruf/angka (maks. 42 karakter), atau ketik `reset` untuk kembali ke hostname asli.",
+      { parse_mode: "Markdown" }
+    );
+    await sendLaptopConfigMenu(env, chatId, dev);
+    return;
+  }
+  const updated = await saveLaptopProfile(env, devId, { alias: clean });
+  await sendText(env, chatId,
+    `✅ *Nama Alias Disimpan!*\n• 🏷️ *Label Baru:* \`${escapeMd(updated.alias)}\`\n• 💻 *Hostname Asli:* \`${escapeMd(dev.hostname)}\``,
+    { parse_mode: "Markdown" }
+  );
+  await sendLaptopConfigMenu(env, chatId, dev, updated);
+}
+
+/**
  * Wrapper HTTP routes untuk src/index.js
  */
 export async function handleLaptopFileUploadRoute(request, env) {
@@ -2495,7 +2807,7 @@ export async function handleLaptopFileDownloadRoute(request, env) {
 }
 
 /**
- * Handler perintah teks /laptop [cek|file|carifile|shield|unlock|buka|lock|sleep|shutdown|apps|cari|install|driver|upgrade|setup|status]
+ * Handler perintah teks /laptop [cek|file|carifile|print|wifi|bulk|shield|unlock|buka|lock|sleep|shutdown|apps|cari|install|driver|upgrade|setup|cmd|status]
  */
 export async function handleLaptopCommand(env, chatId, userId, text, admin, workerOrigin) {
   if (!admin) {
@@ -2524,6 +2836,10 @@ export async function handleLaptopCommand(env, chatId, userId, text, admin, work
   const devices = await listLaptopDevices(env);
   if (devices.length === 0) {
     await sendLaptopSetupGuide(env, chatId, workerOrigin);
+    return;
+  }
+  if (sub === "bulk" || sub === "massal") {
+    await sendLaptopBulkMenu(env, chatId, devices);
     return;
   }
   const target = devices.find(d => d.online) || devices[0];
