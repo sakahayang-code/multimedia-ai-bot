@@ -4,7 +4,7 @@
  * serta Scan & Update Driver Resmi Windows Update.
  */
 
-import { sendText, answerCallback } from "./telegram.js";
+import { sendText, answerCallback, sendDocument } from "./telegram.js";
 import {
   APP_BUNDLES,
   APP_CATEGORIES,
@@ -1298,6 +1298,9 @@ export async function sendAdminLaptopMenu(env, chatId) {
     { text: "🔄 Refresh Status", callback_data: "menu_admin_laptop" },
     { text: "📥 Pasang / Update Agen", callback_data: "laptop_setup_guide" }
   ]);
+  kb.push([
+    { text: "💾 Buat File .cmd Siap Klik (Flashdisk)", callback_data: "laptop_dl_cmd" }
+  ]);
   if (devices.length > 0) {
     kb.push([
       { text: "🔑 Reset Token Agen", callback_data: "laptop_reset_token_confirm" },
@@ -1416,6 +1419,75 @@ export async function sendLaptopDriversMenu(env, chatId, dev) {
 }
 
 /**
+ * Generator file batch siap klik (.cmd) untuk pemasangan cepat di beberapa laptop milik sendiri/lab via Flashdisk/LAN Share
+ */
+export function renderWindowsInstallerCmd(workerOrigin, token) {
+  const cleanOrigin = String(workerOrigin || "https://multimedia-ai-bot.info-sakahayang.workers.dev")
+    .replace(/[^a-zA-Z0-9.:/_-]/g, "")
+    .replace(/\/+$/, "");
+  const safeToken = String(token || "").replace(/[^a-fA-F0-9_-]/g, "");
+  const installUrl = `${cleanOrigin}/laptop/install.ps1?token=${safeToken}`;
+  return [
+    "@echo off",
+    "title Pemasangan Agen Laptop Guard - Multimediatama Ai Bot",
+    "color 0B",
+    "echo ==========================================================",
+    "echo   MULTIMEDIATAMA LAPTOP GUARD - INSTALLER WINDOWS 10",
+    "echo ==========================================================",
+    "echo.",
+    "echo [i] Memasang / memperbarui agen di laptop ini...",
+    "echo [i] Jika muncul jendela UAC (User Account Control), klik YES 1x.",
+    "echo.",
+    `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 3072; iex (irm -UseBasicParsing '${installUrl}')"`,
+    "echo.",
+    "if %ERRORLEVEL% NEQ 0 (",
+    "  echo [!] Terjadi kendala saat memasang. Pastikan internet aktif lalu coba jalankan ulang.",
+    ") else (",
+    "  echo [OK] Proses selesai! Buka Telegram dan ketik /laptop untuk cek status.",
+    ")",
+    "echo.",
+    "pause",
+    ""
+  ].join("\r\n");
+}
+
+/**
+ * Kirim file Pasang-LaptopGuard.cmd siap klik ke Telegram Admin (untuk disimpan di Flashdisk / Shared Folder LAN)
+ */
+export async function sendLaptopInstallerCmd(env, chatId, workerOrigin) {
+  const token = await getOrCreateLaptopToken(env);
+  const cmdContent = renderWindowsInstallerCmd(workerOrigin, token);
+  const bytes = new TextEncoder().encode(cmdContent);
+  const caption =
+    "💾 *File Installer Siap Klik* (`Pasang-LaptopGuard.cmd`)\n\n" +
+    "*Cara Pemakaian di Banyak Laptop (Lab / Kantor / Pribadi):*\n" +
+    "1. Simpan file ini ke *Flashdisk* atau *Shared Folder LAN*.\n" +
+    "2. Di setiap laptop Windows 10 yang ingin dihubungkan, cukup *klik 2x* file ini.\n" +
+    "3. Jika muncul *Windows SmartScreen*, klik *More info* → *Run anyway*, lalu klik *Yes* pada jendela *UAC* 1x.\n" +
+    "4. Setiap laptop otomatis mendapat ID unik dan muncul terpisah di menu `/laptop`.\n\n" +
+    "🔒 *Keamanan:* Hanya pasang pada perangkat milik Anda/instansi yang berwenang. File ini berisi token rahasia agen Anda — jika flashdisk hilang, tekan *🔑 Reset Token* di `/laptop` agar file lama langsung tidak berlaku.";
+
+  await sendDocument(
+    env,
+    chatId,
+    { bytes, filename: "Pasang-LaptopGuard.cmd", mimeType: "application/octet-stream" },
+    caption,
+    {
+      parse_mode: "Markdown",
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "🔄 Cek Status Laptop Terhubung", callback_data: "menu_admin_laptop" }],
+          [
+            { text: "🔑 Reset Token", callback_data: "laptop_reset_token_confirm" },
+            { text: "📥 Panduan Manual", callback_data: "laptop_setup_guide" }
+          ]
+        ]
+      }
+    }
+  );
+}
+
+/**
  * Kirim Panduan Pemasangan / Update 1-Perintah untuk Windows 10 (Otomatis Mode Administrator)
  */
 export async function sendLaptopSetupGuide(env, chatId, workerOrigin) {
@@ -1426,20 +1498,22 @@ export async function sendLaptopSetupGuide(env, chatId, workerOrigin) {
 
   const msg =
     "📥 *Cara Pasang / Update Agen Laptop Windows 10 (1 Menit)*\n\n" +
-    "✅ Mendukung penuh: *Kunci/Buka Layar*, *Lock Win*, *Sleep*, *Shutdown*, *Install Aplikasi 1-Klik (WinGet)*, dan *Update Driver Resmi*.\n\n" +
-    "*Langkah Pemasangan:*\n" +
+    "✅ Mendukung penuh: *Kunci/Buka Layar*, *Lock Win*, *Sleep*, *Shutdown*, *Install Aplikasi 1-Klik (WinGet)*, *Update Driver Resmi*, *Cek Kondisi*, dan *Transfer File 2 Arah*.\n\n" +
+    "*Langkah Pemasangan (Copy-Paste):*\n" +
     "1. Di laptop Windows 10 Anda, tekan tombol *Windows + R*.\n" +
     "2. Ketik *powershell* lalu tekan *Enter*.\n" +
     "3. Salin *(tap/klik)* 1 baris perintah instalasi di bawah ini, tempel *(klik kanan)* di PowerShell, lalu tekan *Enter*:\n\n" +
     "```powershell\n" + oneLiner + "\n```\n\n" +
     "4. Saat muncul jendela *User Account Control (UAC)*, klik *Yes* sekali saja agar fitur *Auto-Install Aplikasi & Update Driver* berjalan 100% otomatis tanpa pop-up lagi *(jika klik No, agen tetap terpasang dalam Mode User Biasa)*.\n" +
     "5. Tunggu hingga muncul pesan *SELESAI!* dan cek status di `/laptop`.\n\n" +
+    "💡 *Pasang di banyak laptop?* Tekan tombol *💾 Buat File .cmd Siap Klik (Flashdisk)* di bawah agar cukup klik 2x per laptop tanpa mengetik PowerShell.\n\n" +
     "🔒 *Keamanan:* Perintah di atas memuat token rahasia khusus bot Anda. Jangan bagikan ke orang lain.";
 
   await sendText(env, chatId, msg, {
     parse_mode: "Markdown",
     reply_markup: {
       inline_keyboard: [
+        [{ text: "💾 Buat File .cmd Siap Klik (Flashdisk)", callback_data: "laptop_dl_cmd" }],
         [{ text: "🔄 Cek Status Terhubung", callback_data: "menu_admin_laptop" }],
         [
           { text: "🔑 Reset Token", callback_data: "laptop_reset_token_confirm" },
@@ -1502,6 +1576,12 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
   if (data === "laptop_setup_guide") {
     await answerCallback(env, query.id, "Menyiapkan perintah instalasi Windows 10...");
     await sendLaptopSetupGuide(env, chatId, workerOrigin);
+    return true;
+  }
+
+  if (data === "laptop_dl_cmd") {
+    await answerCallback(env, query.id, "Membuat file Pasang-LaptopGuard.cmd...");
+    await sendLaptopInstallerCmd(env, chatId, workerOrigin);
     return true;
   }
 
@@ -2157,6 +2237,10 @@ export async function handleLaptopCommand(env, chatId, userId, text, admin, work
   }
   if (sub === "setup" || (sub === "pasang" && !restArg) || (sub === "install" && !restArg)) {
     await sendLaptopSetupGuide(env, chatId, workerOrigin);
+    return;
+  }
+  if (sub === "cmd" || sub === "bat" || sub === "flashdisk") {
+    await sendLaptopInstallerCmd(env, chatId, workerOrigin);
     return;
   }
 
