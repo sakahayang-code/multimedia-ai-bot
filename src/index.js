@@ -75,6 +75,13 @@ import {
   renderWindowsTaskRunnerPs1,
   renderWindowsInstallPs1
 } from "./lib/laptop_guard.js";
+import {
+  handleWebFormsCallback,
+  handleWebFormsAdminInput,
+  handleWebFormsCommand,
+  handlePublicFormPageRoute,
+  handlePublicFormSubmitRoute
+} from "./lib/web_forms.js";
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -7373,7 +7380,8 @@ async function sendAdminMenu(env, chatId) {
             { text: "📹 Pantau CCTV", callback_data: "menu_admin_cctv" }
           ],
           [
-            { text: "💻 Kunci Laptop (Win10)", callback_data: "menu_admin_laptop" }
+            { text: "💻 Kunci Laptop (Win10)", callback_data: "menu_admin_laptop" },
+            { text: "📝 Formulir Web", callback_data: "menu_admin_forms" }
           ],
           [
             { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" },
@@ -11174,6 +11182,11 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // --- SUBMENU & AKSI PEMBUAT FORMULIR WEB INSTAN (ADMIN) ---
+  if (await handleWebFormsCallback(env, query, chatId, admin, "https://multimedia-ai-bot.info-sakahayang.workers.dev")) {
+    return;
+  }
+
   // --- SUBMENU & AKSI PANTAU CCTV UNIVERSAL + AI SECURITY GUARD ---
   if (data === "menu_admin_cctv") {
     if (!admin) {
@@ -12294,6 +12307,12 @@ async function handleMessage(env, message) {
     if (adminState && adminState.startsWith("awaiting_laptop_tunnel_")) {
       await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
       await handleLaptopTunnelInput(env, chatId, adminState.slice("awaiting_laptop_tunnel_".length), text);
+      return;
+    }
+
+    if (adminState && adminState.startsWith("awaiting_wf_")) {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      await handleWebFormsAdminInput(env, chatId, userId, adminState, text, "https://multimedia-ai-bot.info-sakahayang.workers.dev");
       return;
     }
 
@@ -15185,6 +15204,12 @@ async function handleMessage(env, message) {
   // Perintah Kunci & Kontrol Daya Laptop Windows 10 (Admin)
   if (text === "/laptop" || text.startsWith("/laptop ")) {
     await handleLaptopCommand(env, chatId, userId, text, admin, "https://multimedia-ai-bot.info-sakahayang.workers.dev");
+    return;
+  }
+
+  // Perintah Pembuat Formulir Web Instan (Admin)
+  if (text === "/form" || text.startsWith("/form ") || text === "/formulir" || text.startsWith("/formulir ")) {
+    await handleWebFormsCommand(env, chatId, userId, text, admin, "https://multimedia-ai-bot.info-sakahayang.workers.dev");
     return;
   }
 
@@ -20484,6 +20509,17 @@ export default {
     }
     if (url.pathname === "/api/laptop/file-download" && request.method === "GET") {
       return await handleLaptopFileDownloadRoute(request, env);
+    }
+    if (url.pathname.startsWith("/f/") && request.method === "GET") {
+      const formPageResp = await handlePublicFormPageRoute(request, env, url.pathname, url.origin);
+      if (formPageResp) return formPageResp;
+    }
+    if (url.pathname.startsWith("/api/forms/") && request.method === "POST") {
+      const formSubmitResp = await handlePublicFormSubmitRoute(request, env, ctx, url.pathname, {
+        notifyAdminFn: (txt, extra) => broadcastToAdmins(env, txt, extra),
+        sendWaFn: (toPhone, txt) => sendWaText(env, toPhone, txt)
+      });
+      if (formSubmitResp) return formSubmitResp;
     }
     if (url.pathname === "/api/web-order" || url.pathname === "/api/order/create") {
       if (request.method === "OPTIONS") {
