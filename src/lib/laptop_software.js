@@ -5,6 +5,7 @@
  */
 
 import { renderWindowsFileTasksPs1Lines } from "./laptop_files.js";
+import { renderWindowsPrintTasksPs1Lines } from "./laptop_print.js";
 
 export const WINGET_ID_REGEX = /^[A-Za-z0-9._+-]{2,80}$/;
 
@@ -463,6 +464,7 @@ export function renderWindowsTaskRunnerPs1() {
     "  }",
     "",
     ...renderWindowsFileTasksPs1Lines(),
+    ...renderWindowsPrintTasksPs1Lines(),
     "  if ($Action -eq 'sys_health') {",
     "    $alerts = @()",
     "    $reportLines = @()",

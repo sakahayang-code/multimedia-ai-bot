@@ -64,6 +64,7 @@ import {
   handleLaptopSearchInput,
   handleLaptopFileSearchInput,
   handleLaptopUploadMediaInput,
+  handleLaptopPrintMediaInput,
   handleLaptopFileUploadRoute,
   handleLaptopFileDownloadRoute,
   verifyLaptopToken,
@@ -12183,6 +12184,11 @@ async function handleMessage(env, message) {
 
     if (adminState && adminState.startsWith("awaiting_laptop_upload_")) {
       await handleLaptopUploadMediaInput(env, chatId, userId, adminState.slice("awaiting_laptop_upload_".length), message);
+      return;
+    }
+
+    if (adminState && adminState.startsWith("awaiting_laptop_print_")) {
+      await handleLaptopPrintMediaInput(env, chatId, userId, adminState.slice("awaiting_laptop_print_".length), message);
       return;
     }
 

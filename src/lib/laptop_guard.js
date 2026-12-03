@@ -29,6 +29,14 @@ import {
   handleLaptopFileUpload,
   handleLaptopFileDownload
 } from "./laptop_files.js";
+import {
+  MAX_PRINT_FILE_BYTES,
+  getLaptopPrintPrefs,
+  setLaptopPrintPrefs,
+  extractTelegramPrintableMedia,
+  sendLaptopPrintHome,
+  sendPrinterListTelegramResult
+} from "./laptop_print.js";
 
 export { renderWindowsTaskRunnerPs1 };
 
@@ -218,6 +226,9 @@ function actionLabel(action) {
   if (action === "file_search") return "🔍 Pencarian File Laptop";
   if (action === "file_upload") return "📥 Ambil File Laptop → Telegram";
   if (action === "file_download") return "📤 Kirim File Telegram → Laptop";
+  if (action === "print_printers") return "📋 Cek Daftar Printer";
+  if (action === "print_file") return "🖨️ Cetak Dokumen / Foto";
+  if (action === "print_clear_queue") return "🧹 Bersihkan Antrean Cetak";
   return action;
 }
 
@@ -230,7 +241,8 @@ export async function queueLaptopCommand(env, deviceId, action, requestedByChatI
     "shield", "unlock", "lock", "sleep", "shutdown",
     "app_install", "app_bundle", "app_search", "app_upgrade_all",
     "driver_scan", "driver_update", "sys_health",
-    "file_list", "file_search", "file_upload", "file_download"
+    "file_list", "file_search", "file_upload", "file_download",
+    "print_printers", "print_file", "print_clear_queue"
   ];
   if (!allowed.includes(action)) {
     return { ok: false, error: "Aksi tidak dikenali." };
@@ -287,6 +299,18 @@ export async function queueLaptopCommand(env, deviceId, action, requestedByChatI
     const destCode = String(payloadObj?.destCode || "").trim().slice(0, 16);
     const fileName = sanitizeFileName(payloadObj?.fileName || "file_telegram", "file_telegram");
     cleanPayload = { destDir: destDir || "DESKTOP", destCode, fileName, fileId };
+  } else if (action === "print_file") {
+    const fileId = String(payloadObj?.fileId || "").trim().slice(0, 200);
+    if (!fileId) {
+      return { ok: false, error: "ID file cetak Telegram tidak valid." };
+    }
+    const fileName = sanitizeFileName(payloadObj?.fileName || "dokumen.pdf", "dokumen.pdf");
+    const printerName = String(payloadObj?.printerName || "").trim().slice(0, 140);
+    const copies = Math.min(10, Math.max(1, parseInt(payloadObj?.copies, 10) || 1));
+    cleanPayload = { fileId, fileName, printerName, copies };
+  } else if (action === "print_clear_queue") {
+    const printerName = String(payloadObj?.printerName || "").trim().slice(0, 140);
+    cleanPayload = { printerName };
   }
 
   const dev = await getLaptopDevice(env, deviceId);
@@ -460,7 +484,10 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
         try { parsedPayload = JSON.parse(cmd.payload); } catch { parsedPayload = null; }
       }
       const agentVer = Number(body.agentVer || 1);
-      const compatV1Actions = ["sys_health", "file_list", "file_search", "file_upload", "file_download"];
+      const compatV1Actions = [
+        "sys_health", "file_list", "file_search", "file_upload", "file_download",
+        "print_printers", "print_file", "print_clear_queue"
+      ];
       if (compatV1Actions.includes(cmd.action) && agentVer < 2) {
         dispatchedCmd = { id: cmd.id, action: "driver_scan", payload: { mode: cmd.action, data: parsedPayload } };
       } else {
@@ -579,6 +606,8 @@ export async function handleLaptopAck(request, env) {
       await sendFileListTelegramResult(env, cmd.requested_by, cmd.device_id, devName, body.fileList).catch(() => {});
     } else if (status === "DONE" && cmd.action === "file_search" && body.fileSearch) {
       await sendFileSearchTelegramResult(env, cmd.requested_by, cmd.device_id, devName, body.fileSearch).catch(() => {});
+    } else if (status === "DONE" && cmd.action === "print_printers" && body.printerList) {
+      await sendPrinterListTelegramResult(env, cmd.requested_by, cmd.device_id, devName, body.printerList).catch(() => {});
     } else {
       const icon = status === "DONE" ? "✅" : "⚠️";
       let statusText = status === "DONE"
@@ -628,6 +657,12 @@ export async function handleLaptopAck(request, env) {
           ]);
         }
         ackKb.push([{ text: "📁 Beranda File Manager", callback_data: `laptop_fm_${cmd.device_id}` }]);
+      } else if (cmd.action === "print_file" || cmd.action === "print_clear_queue") {
+        ackKb.push([
+          { text: "🖨️ Cetak File Lagi", callback_data: `laptop_pr_go_${cmd.device_id}` },
+          { text: "📋 Daftar Printer", callback_data: `laptop_pr_ls_${cmd.device_id}` }
+        ]);
+        ackKb.push([{ text: "🖨️ Menu Cetak Jarak Jauh", callback_data: `laptop_pr_${cmd.device_id}` }]);
       } else if (status === "DONE" && cmd.action === "sys_health") {
         ackKb.push([
           { text: "🔄 Cek Ulang Kondisi", callback_data: `laptop_hlth_${cmd.device_id}` },
@@ -1253,7 +1288,8 @@ export async function sendAdminLaptopMenu(env, chatId) {
       "• 📦 *Install Aplikasi 1-Klik & Cari Bebas* (WinGet resmi)\n" +
       "• 🧩 *Update Driver Resmi & Update Semua Aplikasi*\n" +
       "• 📊 *Cek Kondisi Laptop Lengkap* (CPU, RAM, SSD/SMART, Baterai, Suhu, Wi-Fi, Defender)\n" +
-      "• 📁 *Transfer File 2 Arah* (Laptop ↔ Telegram, jelajah folder/drive & kirim/ambil file)\n\n" +
+      "• 📁 *Transfer File 2 Arah* (Laptop ↔ Telegram, jelajah folder/drive & kirim/ambil file)\n" +
+      "• 🖨️ *Cetak Jarak Jauh* (kirim PDF/Word/Excel/Foto dari Telegram langsung ke printer laptop)\n\n" +
       "Tekan tombol *📥 Pasang di Windows 10* di bawah untuk mendapatkan 1 baris perintah instalasi otomatis.";
   } else {
     for (let i = 0; i < devices.length; i++) {
@@ -1276,6 +1312,9 @@ export async function sendAdminLaptopMenu(env, chatId) {
       kb.push([
         { text: `📊 ${prefix}Cek Kondisi`, callback_data: `laptop_hlth_${d.device_id}` },
         { text: `📁 ${prefix}Transfer File`, callback_data: `laptop_fm_${d.device_id}` }
+      ]);
+      kb.push([
+        { text: `🖨️ ${prefix}Cetak Jarak Jauh (Printer)`, callback_data: `laptop_pr_${d.device_id}` }
       ]);
       kb.push([
         { text: `🛡️ ${prefix}Kunci Layar`, callback_data: `laptop_act_shield_${d.device_id}` },
@@ -2068,6 +2107,121 @@ export async function handleLaptopCallback(env, query, chatId, admin, workerOrig
     return true;
   }
 
+  // --- CETAK JARAK JAUH (TELEGRAM -> PRINTER LAPTOP) ---
+  if (data.startsWith("laptop_pr_go_")) {
+    const devId = data.slice("laptop_pr_go_".length);
+    const dev = await getLaptopDevice(env, devId);
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    const prefs = await getLaptopPrintPrefs(env, devId);
+    await env.DB.prepare(
+      "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+    ).bind(`admin_state_${userId}`, `awaiting_laptop_print_${devId}`).run();
+    await answerCallback(env, query.id, "Kirim dokumen/foto untuk dicetak...");
+    await sendText(env, chatId,
+      `🖨️ *Siap Menerima File untuk Dicetak*\n\n` +
+      `• 💻 *Laptop:* \`${escapeMd(dev.hostname)}\`\n` +
+      `• 🖨️ *Printer:* \`${escapeMd(prefs.printerName || "Otomatis (Printer Fisik Default)")}\`\n` +
+      `• 🔢 *Jumlah:* *${prefs.copies}x*\n\n` +
+      `Silakan langsung *kirim/teruskan file* (PDF, Word, Excel, PowerPoint, Foto JPG/PNG, atau TXT — maks. *20 MB*) ke chat ini.\n` +
+      `_Ketik \`/cancel\` untuk membatalkan._`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  if (data.startsWith("laptop_pr_ls_")) {
+    const devId = data.slice("laptop_pr_ls_".length);
+    await answerCallback(env, query.id, "Memeriksa daftar printer...");
+    const res = await queueLaptopCommand(env, devId, "print_printers", chatId);
+    if (!res.ok) {
+      await sendText(env, chatId, `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+      return true;
+    }
+    await sendText(env, chatId,
+      `📋 *Memeriksa Daftar Printer di* \`${escapeMd(res.device.hostname)}\`...\n⏳ Tunggu ~3–8 detik.`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  if (data.startsWith("laptop_pr_cp_")) {
+    const rest = data.slice("laptop_pr_cp_".length);
+    const sep = rest.indexOf("_");
+    const copies = sep > 0 ? Math.min(10, Math.max(1, parseInt(rest.slice(0, sep), 10) || 1)) : 1;
+    const devId = sep > 0 ? rest.slice(sep + 1) : "";
+    const dev = await getLaptopDevice(env, devId);
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    const nextPrefs = await setLaptopPrintPrefs(env, devId, { copies });
+    await answerCallback(env, query.id, `Jumlah cetak diatur ke ${nextPrefs.copies}x`);
+    await sendLaptopPrintHome(env, chatId, dev, nextPrefs);
+    return true;
+  }
+
+  if (data.startsWith("laptop_pr_def_")) {
+    const devId = data.slice("laptop_pr_def_".length);
+    const dev = await getLaptopDevice(env, devId);
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    const nextPrefs = await setLaptopPrintPrefs(env, devId, { printerName: "" });
+    await answerCallback(env, query.id, "Printer diatur ke Default Otomatis");
+    await sendLaptopPrintHome(env, chatId, dev, nextPrefs);
+    return true;
+  }
+
+  if (data.startsWith("laptop_pr_set_")) {
+    const code = data.slice("laptop_pr_set_".length);
+    const cached = await getCachedLaptopPath(env, code);
+    if (!cached) {
+      await answerCallback(env, query.id, "Sesi daftar printer kedaluwarsa, silakan cek ulang.", true);
+      return true;
+    }
+    const dev = await getLaptopDevice(env, cached.device_id);
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    const nextPrefs = await setLaptopPrintPrefs(env, cached.device_id, { printerName: cached.path });
+    await answerCallback(env, query.id, `Printer dipilih: ${cached.name.slice(0, 32)}`);
+    await sendLaptopPrintHome(env, chatId, dev, nextPrefs);
+    return true;
+  }
+
+  if (data.startsWith("laptop_pr_clr_")) {
+    const devId = data.slice("laptop_pr_clr_".length);
+    const prefs = await getLaptopPrintPrefs(env, devId);
+    await answerCallback(env, query.id, "Membersihkan antrean cetak...");
+    const res = await queueLaptopCommand(env, devId, "print_clear_queue", chatId, { printerName: prefs.printerName });
+    if (!res.ok) {
+      await sendText(env, chatId, `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+      return true;
+    }
+    await sendText(env, chatId,
+      `🧹 *Membersihkan Antrean Cetak di* \`${escapeMd(res.device.hostname)}\`...\n⏳ Tunggu ~3–8 detik.`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+
+  if (data.startsWith("laptop_pr_")) {
+    const devId = data.slice("laptop_pr_".length);
+    const dev = await getLaptopDevice(env, devId);
+    if (!dev) {
+      await answerCallback(env, query.id, "Laptop tidak ditemukan", true);
+      return true;
+    }
+    await answerCallback(env, query.id, "Membuka menu cetak...");
+    await sendLaptopPrintHome(env, chatId, dev);
+    return true;
+  }
+
   if (data.startsWith("laptop_confirm_shutdown_")) {
     const devId = data.slice("laptop_confirm_shutdown_".length);
     const dev = await getLaptopDevice(env, devId);
@@ -2207,6 +2361,58 @@ export async function handleLaptopUploadMediaInput(env, chatId, userId, pathCode
 }
 
 /**
+ * Handler pengiriman dokumen/foto cetak dari Telegram -> Printer Laptop (awaiting_laptop_print_<devId>)
+ */
+export async function handleLaptopPrintMediaInput(env, chatId, userId, devId, message) {
+  const media = extractTelegramPrintableMedia(message);
+  if (!media) {
+    await sendText(env, chatId,
+      "🖨️ Silakan *kirim/lampirkan dokumen atau foto* (PDF, Word, Excel, PowerPoint, JPG/PNG, atau TXT — maks. *20 MB*) untuk langsung dicetak ke printer laptop, atau ketik `/cancel` untuk batal.",
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+  if (!media.supported) {
+    await sendText(env, chatId,
+      `⚠️ Format file \`${escapeMd(media.ext || "(tanpa ekstensi)")}\` belum didukung untuk cetak otomatis.\n` +
+      `Format yang didukung: *PDF, Word (.doc/.docx), Excel (.xls/.xlsx), PowerPoint (.ppt/.pptx), Foto (.jpg/.png/.bmp), dan Teks (.txt)*.\n\n` +
+      `_Silakan kirim file dengan format yang didukung atau ketik \`/cancel\` untuk batal._`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+  if (media.fileSize > MAX_PRINT_FILE_BYTES) {
+    await sendText(env, chatId,
+      `⚠️ File *${escapeMd(media.fileName)}* terlalu besar (${formatBytes(media.fileSize)}).\nBatas maksimal cetak jarak jauh via Telegram adalah *20 MB*.`,
+      { parse_mode: "Markdown" }
+    );
+    return true;
+  }
+  await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run().catch(() => {});
+  const prefs = await getLaptopPrintPrefs(env, devId);
+  const res = await queueLaptopCommand(env, devId, "print_file", chatId, {
+    fileId: media.fileId,
+    fileName: media.fileName,
+    printerName: prefs.printerName,
+    copies: prefs.copies
+  });
+  if (!res.ok) {
+    await sendText(env, chatId, `⚠️ ${res.error}`, { parse_mode: "Markdown" });
+    return true;
+  }
+  await sendText(env, chatId,
+    `🖨️ *Mengirim ${media.kind} ke Printer Laptop...*\n\n` +
+    `• 💻 *Laptop:* \`${escapeMd(res.device.hostname)}\`\n` +
+    `• 📄 *File:* \`${escapeMd(media.fileName)}\` (${formatBytes(media.fileSize)})\n` +
+    `• 🖨️ *Printer:* \`${escapeMd(prefs.printerName || "Otomatis (Printer Fisik Default)")}\`\n` +
+    `• 🔢 *Jumlah:* *${prefs.copies}x*\n` +
+    `• ⚡ Laptop akan mengunduh & langsung mencetak otomatis dalam ~5–20 detik.`,
+    { parse_mode: "Markdown" }
+  );
+  return true;
+}
+
+/**
  * Wrapper HTTP routes untuk src/index.js
  */
 export async function handleLaptopFileUploadRoute(request, env) {
@@ -2260,6 +2466,10 @@ export async function handleLaptopCommand(env, chatId, userId, text, admin, work
   }
   if (["file", "files", "folder", "berkas", "transfer"].includes(sub)) {
     await sendLaptopFileManagerHome(env, chatId, target);
+    return;
+  }
+  if (["print", "cetak", "printer"].includes(sub)) {
+    await sendLaptopPrintHome(env, chatId, target);
     return;
   }
   if (sub === "carifile" || sub === "findfile") {

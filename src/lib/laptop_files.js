@@ -461,7 +461,7 @@ export async function handleLaptopFileDownload(request, env, verifyTokenFn, ensu
 
   await ensureTablesFn(env);
   const cmd = await env.DB.prepare("SELECT * FROM laptop_commands WHERE id = ?").bind(commandId).first();
-  if (!cmd || cmd.action !== "file_download") {
+  if (!cmd || !["file_download", "print_file"].includes(cmd.action)) {
     return new Response(JSON.stringify({ ok: false, error: "Download command not found" }), {
       status: 404,
       headers: { "content-type": "application/json; charset=utf-8" }
