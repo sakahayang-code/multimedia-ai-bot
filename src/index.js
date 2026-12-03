@@ -10389,6 +10389,7 @@ async function handleCallbackQuery(env, query) {
           reply_markup: {
             inline_keyboard: [
               [{ text: "🔄 Coba Deteksi Lagi", callback_data: data }],
+              [{ text: "💻 Scan Wi-Fi via Laptop (Tanpa Termux)", callback_data: "menu_admin_laptop" }],
               [{ text: "⚙️ Atur IP Manual", callback_data: "modem_settings_menu" }],
               [{ text: "🔙 Kembali ke Menu Modem", callback_data: "menu_admin_modem" }]
             ]
@@ -19142,6 +19143,21 @@ async function callGatewayModem(env, endpointPath, payload, timeoutMs = 24000) {
     }
 
     const rawText = await resp.text();
+    if (
+      [502, 503, 522, 524, 530].includes(resp.status) ||
+      /error code:\s*(1016|1033|530|502)/i.test(rawText)
+    ) {
+      return {
+        ok: false,
+        gatewayOffline: true,
+        error:
+          `Jembatan *Termux (Cloudflare Tunnel)* di HP sedang terputus / URL tunnel kedaluwarsa (\`HTTP ${resp.status}\`).\n\n` +
+          `🔧 *Cara menyambungkan ulang:*\n` +
+          `Buka *Termux* di HP lalu jalankan:\n` +
+          `\`bash ~/wa-gateway/start.sh\`\n\n` +
+          `💡 _Ingin scan perangkat Wi-Fi tanpa Termux? Ketik_ \`/laptop wifi\` _(langsung dari Laptop Windows 10)._`
+      };
+    }
     let parsed = null;
     try {
       parsed = JSON.parse(rawText);
