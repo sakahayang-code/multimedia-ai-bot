@@ -2551,14 +2551,26 @@ function getLocalNetworkInfo() {
     const parts = wifiIp.split(".");
     guessedGateway = `${parts[0]}.${parts[1]}.${parts[2]}.1`;
   }
+  // Coba baca gateway sebenarnya dari tabel routing Linux/Android Termux (untuk kasus gateway .254 atau bukan .1)
+  if (wifiIface) {
+    try {
+      const routeOut = execFileSync("ip", ["route", "show", "dev", wifiIface], { timeout: 1500, encoding: "utf8" });
+      const gm = routeOut.match(/default\s+via\s+(\d+\.\d+\.\d+\.\d+)/);
+      if (gm && isAllowedModemHost(gm[1])) guessedGateway = gm[1];
+    } catch {}
+  }
   return {
     onWifi: Boolean(wifiIp),
     wifiIface,
     wifiIp,
     guessedGateway,
+    allPrivate,
     cellularOnly: !wifiIp && cellularOnly
   };
 }
+
+// Cache bind IP Wi-Fi (wlan0) per target host jika Android memiliki dual Wi-Fi + Data Seluler
+const activeModemBindMap = new Map();
 
 function parseSetCookies(setCookieHeader, jar = {}) {
   if (!setCookieHeader) return jar;
@@ -2580,10 +2592,11 @@ function formatCookieHeader(jar = {}) {
 }
 
 function modemHttp(urlStr, opts = {}) {
-  return new Promise((resolve, reject) => {
+  const maxRedirects = Number(opts.followRedirects ? (opts.maxRedirects ?? 2) : 0);
+  const attemptReq = (curUrl, curCookies, hopsLeft, useLegacyTls) => new Promise((resolve, reject) => {
     let parsed;
     try {
-      parsed = new URL(urlStr);
+      parsed = new URL(curUrl);
     } catch (e) {
       return reject(new Error("URL modem tidak valid"));
     }
@@ -2593,7 +2606,7 @@ function modemHttp(urlStr, opts = {}) {
 
     const isHttps = parsed.protocol === "https:";
     const mod = isHttps ? https : http;
-    const jar = { ...(opts.cookies || {}) };
+    const jar = { ...(curCookies || {}) };
     const headers = {
       "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36",
       "Accept": "*/*",
@@ -2612,6 +2625,24 @@ function modemHttp(urlStr, opts = {}) {
       }
     }
 
+    const bindIp = opts.localAddress !== undefined
+      ? opts.localAddress
+      : (activeModemBindMap.get(parsed.hostname) || "");
+
+    const legacySslOpts = isHttps
+      ? (useLegacyTls
+        ? {
+            rejectUnauthorized: false,
+            minVersion: "TLSv1",
+            ciphers: "DEFAULT:@SECLEVEL=0",
+            secureOptions: (crypto.constants.SSL_OP_LEGACY_SERVER_CONNECT || 0) | (crypto.constants.SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION || 0)
+          }
+        : {
+            rejectUnauthorized: false,
+            secureOptions: crypto.constants.SSL_OP_LEGACY_SERVER_CONNECT || 0
+          })
+      : {};
+
     const reqOpts = {
       hostname: parsed.hostname,
       port: parsed.port || (isHttps ? 443 : 80),
@@ -2619,7 +2650,8 @@ function modemHttp(urlStr, opts = {}) {
       method: opts.method || "GET",
       headers,
       timeout: opts.timeoutMs || 8000,
-      ...(isHttps ? { rejectUnauthorized: false } : {})
+      ...(bindIp ? { localAddress: bindIp } : {}),
+      ...legacySslOpts
     };
 
     const req = mod.request(reqOpts, (res) => {
@@ -2631,13 +2663,24 @@ function modemHttp(urlStr, opts = {}) {
         if (totalBytes <= 512 * 1024) chunks.push(chunk);
       });
       res.on("end", () => {
+        const status = res.statusCode || 0;
+        const loc = res.headers?.location;
+        if (hopsLeft > 0 && [301, 302, 303, 307, 308].includes(status) && loc) {
+          try {
+            const nextUrl = new URL(loc, curUrl).toString();
+            const nextParsed = new URL(nextUrl);
+            if (nextParsed.hostname === parsed.hostname) {
+              return attemptReq(nextUrl, jar, hopsLeft - 1, useLegacyTls).then(resolve, reject);
+            }
+          } catch {}
+        }
         const text = Buffer.concat(chunks).toString("utf8");
         resolve({
-          status: res.statusCode || 0,
+          status,
           headers: res.headers,
           body: text,
           cookies: jar,
-          url: urlStr
+          url: curUrl
         });
       });
     });
@@ -2645,9 +2688,41 @@ function modemHttp(urlStr, opts = {}) {
     req.on("timeout", () => {
       req.destroy(new Error(`Modem tidak merespons dalam ${opts.timeoutMs || 8000}ms`));
     });
-    req.on("error", (err) => reject(err));
+    req.on("error", (err) => {
+      // Jika OpenSSL tidak menerima @SECLEVEL=0, coba ulang dengan TLS standar rejectUnauthorized:false
+      if (isHttps && useLegacyTls && /cipher|seclevel|ssl|tls/i.test(String(err.message || ""))) {
+        return attemptReq(curUrl, curCookies, hopsLeft, false).then(resolve, reject);
+      }
+      reject(err);
+    });
     if (bodyBuf) req.write(bodyBuf);
     req.end();
+  });
+
+  return attemptReq(urlStr, opts.cookies || {}, maxRedirects, true);
+}
+
+function quickTcpProbe(host, port, timeoutMs = 2200, localAddress = "") {
+  return new Promise((resolve) => {
+    const sock = new net.Socket();
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch {}
+      resolve({ ok, port, localAddress });
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once("connect", () => finish(true));
+    sock.once("timeout", () => finish(false));
+    sock.once("error", () => finish(false));
+    try {
+      const connectOpts = { host, port };
+      if (localAddress) connectOpts.localAddress = localAddress;
+      sock.connect(connectOpts);
+    } catch {
+      finish(false);
+    }
   });
 }
 
@@ -2655,24 +2730,11 @@ function measureTcpLatency(host, port = 80, count = 3, timeoutMs = 3000) {
   return new Promise(async (resolve) => {
     const samples = [];
     let lost = 0;
+    const bindIp = activeModemBindMap.get(host) || "";
     for (let i = 0; i < count; i++) {
       const start = Date.now();
-      const ok = await new Promise((r) => {
-        const sock = new net.Socket();
-        let done = false;
-        const finish = (val) => {
-          if (done) return;
-          done = true;
-          try { sock.destroy(); } catch {}
-          r(val);
-        };
-        sock.setTimeout(timeoutMs);
-        sock.once("connect", () => finish(true));
-        sock.once("timeout", () => finish(false));
-        sock.once("error", () => finish(false));
-        try { sock.connect(port, host); } catch { finish(false); }
-      });
-      if (ok) samples.push(Date.now() - start);
+      const probe = await quickTcpProbe(host, port, timeoutMs, bindIp);
+      if (probe.ok) samples.push(Date.now() - start);
       else lost++;
     }
     if (samples.length === 0) {
@@ -2745,16 +2807,86 @@ function normalizeModemBaseUrl(host, protocol = "http", port = "") {
   };
 }
 
-async function detectModemBrand(baseUrl) {
+async function detectModemBrand(baseUrl, localNet = null) {
+  const parsedInit = new URL(baseUrl);
+  const host = parsedInit.hostname;
+  const initProto = parsedInit.protocol === "https:" ? "https" : "http";
+  const initPort = parsedInit.port ? Number(parsedInit.port) : (initProto === "https" ? 443 : 80);
+
+  // Fast parallel TCP port check (port pilihan + 80, 443, 8080, 8443), coba rute default & ikat ke IP Wi-Fi (wlan0) jika ada
+  const portsToCheck = [...new Set([initPort, 80, 443, 8080, 8443])];
+  const bindCandidates = [""];
+  if (localNet?.wifiIp) bindCandidates.push(localNet.wifiIp);
+
+  const tcpTasks = [];
+  for (const bp of bindCandidates) {
+    for (const p of portsToCheck) {
+      tcpTasks.push(quickTcpProbe(host, p, 2200, bp));
+    }
+  }
+  const tcpResults = await Promise.all(tcpTasks);
+  const openHits = tcpResults.filter(r => r.ok);
+
+  // Urutkan kandidat URL yang benar-benar terbuka di port TCP-nya (prioritaskan port & protokol pilihan pengguna)
+  const candidateAttempts = [];
+  const pushAttempt = (proto, port, localAddr) => {
+    const portSuf = ((proto === "http" && port === 80) || (proto === "https" && port === 443)) ? "" : `:${port}`;
+    const u = `${proto}://${host}${portSuf}`;
+    if (!candidateAttempts.some(c => c.url === u && c.localAddress === localAddr)) {
+      candidateAttempts.push({ url: u, proto, port, localAddress: localAddr });
+    }
+  };
+
+  if (openHits.length > 0) {
+    // Prioritaskan kecocokan port awal dulu, lalu 80/443, lalu 8080/8443
+    openHits.sort((a, b) => {
+      const score = (x) => (x.port === initPort ? 0 : (x.port === 80 ? 1 : (x.port === 443 ? 2 : 3))) * 10 + (x.localAddress ? 1 : 0);
+      return score(a) - score(b);
+    });
+    for (const hit of openHits) {
+      const preferredProto = (hit.port === 443 || hit.port === 8443) ? "https" : (hit.port === initPort ? initProto : "http");
+      const altProto = preferredProto === "https" ? "http" : "https";
+      pushAttempt(preferredProto, hit.port, hit.localAddress);
+      pushAttempt(altProto, hit.port, hit.localAddress);
+    }
+  } else {
+    // Fallback langsung jika TCP probe diblokir sementara
+    pushAttempt(initProto, initPort, "");
+    pushAttempt(initProto === "https" ? "http" : "https", initProto === "https" ? 80 : 443, "");
+  }
+
   let res = null;
   let activeBase = baseUrl;
-  try {
-    res = await modemHttp(`${baseUrl}/`, { timeoutMs: 6000 });
-  } catch (e) {
-    // Coba fallback https <-> http otomatis
-    const altBase = baseUrl.startsWith("https://") ? baseUrl.replace("https://", "http://") : baseUrl.replace("http://", "https://");
-    res = await modemHttp(`${altBase}/`, { timeoutMs: 6000 });
-    activeBase = altBase;
+  let activeProto = initProto;
+  let activePort = "";
+  let lastErr = null;
+
+  for (const cand of candidateAttempts.slice(0, 6)) {
+    try {
+      res = await modemHttp(`${cand.url}/`, {
+        timeoutMs: 4500,
+        localAddress: cand.localAddress,
+        followRedirects: true
+      });
+      // Tolak respon 400 "plain HTTP sent to HTTPS port" agar otomatis lanjut ke protokol yang benar
+      if (res.status === 400 && /plain http.*https|sent to https port|ssl required/i.test(res.body || "")) {
+        lastErr = new Error("Port membutuhkan HTTPS");
+        res = null;
+        continue;
+      }
+      activeBase = cand.url;
+      activeProto = cand.proto;
+      activePort = ((cand.proto === "http" && cand.port === 80) || (cand.proto === "https" && cand.port === 443)) ? "" : String(cand.port);
+      if (cand.localAddress) activeModemBindMap.set(host, cand.localAddress);
+      else activeModemBindMap.delete(host);
+      break;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+
+  if (!res) {
+    throw lastErr || new Error("Port web modem (80/443/8080/8443) tidak merespons");
   }
 
   const serverHdr = String(res.headers["server"] || "");
@@ -2797,6 +2929,8 @@ async function detectModemBrand(baseUrl) {
   return {
     reachable: true,
     activeBaseUrl: activeBase,
+    activeProtocol: activeProto,
+    activePort,
     httpStatus: res.status,
     brand,
     modelGuess,
@@ -3119,43 +3253,96 @@ const mikrotikAdapter = {
   }
 };
 
-// --- ADAPTER 3: HUAWEI ONT (HG8245H / EG8145V5 / HG8145V5) ---
+// --- ADAPTER 3: HUAWEI ONT (HG8245H / EG8145V5 / HG8145V5 / HG8245W5) ---
 const huaweiOntAdapter = {
-  async login(baseUrl, username, password) {
-    let cookies = {};
+  async login(baseUrl, username, password, probe = null) {
+    let cookies = { ...(probe?.initialCookies || {}), "body:Language:english:id": "-1" };
     try {
-      const randRes = await modemHttp(`${baseUrl}/asp/GetRandCount.asp`, { method: "POST", cookies });
-      cookies = randRes.cookies;
-      const rand = randRes.body.trim();
-      const form = new URLSearchParams({
-        UserName: username,
-        PassWord: Buffer.from(password).toString("base64"),
-        Language: "english",
-        "x.X_HW_Token": rand
-      });
-      const lres = await modemHttp(`${baseUrl}/login.cgi`, {
-        method: "POST",
-        cookies,
-        headers: { "Content-Type": "application/x-www-form-urlencoded", "Referer": `${baseUrl}/` },
-        body: form.toString()
-      });
-      cookies = lres.cookies;
-      if ((lres.status === 200 || lres.status === 302) && Object.keys(cookies).length > 0 && !/login\.asp|incorrect|invalid/i.test(lres.body)) {
-        return { ok: true, proto: "huawei_ont", cookies, message: "Login Huawei ONT berhasil!" };
+      // Ambil x.X_HW_Token dari GetRandCount.asp (coba POST lalu GET, bersihkan BOM UTF-8)
+      let rand = "";
+      for (const method of ["POST", "GET"]) {
+        try {
+          const randRes = await modemHttp(`${baseUrl}/asp/GetRandCount.asp`, {
+            method,
+            cookies,
+            headers: { "Referer": `${baseUrl}/`, "X-Requested-With": "XMLHttpRequest" }
+          });
+          cookies = { ...cookies, ...randRes.cookies };
+          const cleaned = String(randRes.body || "").replace(/^\uFEFF/, "").replace(/<[^>]*>/g, "").trim();
+          if (cleaned && cleaned.length >= 4 && cleaned.length <= 128 && !/\s/.test(cleaned)) {
+            rand = cleaned;
+            break;
+          }
+        } catch {}
       }
-      return { ok: false, proto: "huawei_ont", cookies, message: "Login Huawei ONT gagal — cek username/password." };
+      if (!rand && probe?.initialBody) {
+        rand = probe.initialBody.match(/Onttoken["']?\s*[:=]\s*["']([^"']+)["']/i)?.[1]
+          || probe.initialBody.match(/name=["']x\.X_HW_Token["'][^>]*value=["']([^"']+)["']/i)?.[1]
+          || "";
+      }
+
+      const b64Pass = Buffer.from(String(password || "")).toString("base64");
+      const shaPass = crypto.createHash("sha256").update(String(password || "")).digest("hex");
+      const attempts = [
+        { PassWord: b64Pass, label: "Base64" },
+        { PassWord: shaPass, label: "SHA-256" }
+      ];
+
+      for (const att of attempts) {
+        const form = new URLSearchParams({
+          UserName: username,
+          PassWord: att.PassWord,
+          Language: "english",
+          "x.X_HW_Token": rand
+        });
+        const lres = await modemHttp(`${baseUrl}/login.cgi`, {
+          method: "POST",
+          cookies,
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": `${baseUrl}/`,
+            "Origin": baseUrl
+          },
+          body: form.toString()
+        });
+        cookies = { ...cookies, ...lres.cookies };
+        const loc = String(lres.headers?.location || "");
+        const hasSessionCookie = Object.keys(cookies).some(k => /cookie|session|sid|hw/i.test(k) && k !== "body:Language:english:id");
+        const loginRejected = /login\.asp|incorrect|invalid|errcode|errortype|fail/i.test(`${loc} ${lres.body.slice(0, 1500)}`);
+        if ((lres.status === 200 || lres.status === 302) && (hasSessionCookie || /index\.asp|mainpage/i.test(`${loc} ${lres.body}`)) && !loginRejected) {
+          return { ok: true, proto: "huawei_ont", cookies, message: `Login Huawei ONT (${att.label}) berhasil!` };
+        }
+      }
+      return { ok: false, proto: "huawei_ont", cookies, message: "Login Huawei ONT ditolak — cek username/password (contoh umum: admin/admin, telecomadmin/admintelecom, atau user/user1234)." };
     } catch (e) {
       return { ok: false, proto: "huawei_ont", cookies, message: `Gagal login Huawei ONT: ${e.message}` };
     }
   },
-  async getStatus(baseUrl, cookies) {
-    const info = { brand: "Huawei ONT", model: "Huawei ONT", clients: [], wifi: {} };
+  async getStatus(baseUrl, cookies, _proto, probe = null) {
+    const info = { brand: "Huawei ONT", model: probe?.modelGuess || "Huawei ONT", clients: [], wifi: {} };
+    try {
+      const dev = await modemHttp(`${baseUrl}/html/ssmp/deviceinfo/deviceinfo.asp`, { cookies });
+      const mdl = dev.body.match(/ModelName["']?\s*[:=]\s*["']([^"']+)["']/i)?.[1]
+        || dev.body.match(/Description["']?\s*[:=]\s*["']([^"']+)["']/i)?.[1];
+      if (mdl) info.model = mdl.trim();
+    } catch {}
     try {
       const opt = await modemHttp(`${baseUrl}/html/amp/opticinfo/opticinfo.asp`, { cookies });
       const rx = opt.body.match(/rxPower["']?\s*[:=]\s*["']?(-?\d+(?:\.\d+)?)/i)?.[1];
       const tx = opt.body.match(/txPower["']?\s*[:=]\s*["']?(-?\d+(?:\.\d+)?)/i)?.[1];
       const temp = opt.body.match(/temperature["']?\s*[:=]\s*["']?(-?\d+(?:\.\d+)?)/i)?.[1];
       if (rx || tx) info.optical = { rxPowerDbm: rx ? Number(rx) : null, txPowerDbm: tx ? Number(tx) : null, tempC: temp ? Number(temp) : null };
+    } catch {}
+    try {
+      const lan = await modemHttp(`${baseUrl}/html/bbsp/common/GetLanUserDevInfo.asp`, { cookies });
+      const matches = [...String(lan.body || "").matchAll(/new\s+USERDevice\s*\(([^)]+)\)/gi)];
+      for (const m of matches.slice(0, 40)) {
+        const fields = [...m[1].matchAll(/"([^"]*)"/g)].map(x => x[1]);
+        const ip = fields.find(f => /^\d+\.\d+\.\d+\.\d+$/.test(f)) || "";
+        const mac = fields.find(f => /^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i.test(f)) || "";
+        const name = fields.find(f => f && f !== ip && f !== mac && !/^(online|offline|eth|wifi|auto|\d+)$/i.test(f) && f.length <= 40) || "Perangkat";
+        if (ip || mac) info.clients.push({ name, ip, mac });
+      }
     } catch {}
     return info;
   },
@@ -3477,7 +3664,7 @@ app.post("/modem/probe", requireSecret, async (req, res) => {
 
   const target = normalizeModemBaseUrl(hostToUse, req.body?.protocol || "http", req.body?.port || "");
   try {
-    const probe = await detectModemBrand(target.baseUrl);
+    const probe = await detectModemBrand(target.baseUrl, localNet);
     const chosenBrand = req.body?.brand && req.body.brand !== "auto" ? req.body.brand : probe.brand;
     let loginResult = null;
     if (req.body?.username || req.body?.password) {
@@ -3489,6 +3676,8 @@ app.post("/modem/probe", requireSecret, async (req, res) => {
       localNet,
       host: target.host,
       baseUrl: probe.activeBaseUrl,
+      activeProtocol: probe.activeProtocol || target.protocol,
+      activePort: probe.activePort || "",
       detectedBrand: probe.brand,
       activeBrand: chosenBrand,
       modelGuess: probe.modelGuess,
@@ -3498,14 +3687,39 @@ app.post("/modem/probe", requireSecret, async (req, res) => {
       loginMessage: loginResult?.message || "Modem berhasil dijangkau di jaringan Wi-Fi lokal."
     });
   } catch (err) {
+    let suggestedGateway = "";
+    let suggestedBaseUrl = "";
+    if (localNet.onWifi && localNet.guessedGateway && localNet.guessedGateway !== target.host) {
+      try {
+        const altProbe = await detectModemBrand(`http://${localNet.guessedGateway}`, localNet);
+        if (altProbe?.reachable) {
+          suggestedGateway = localNet.guessedGateway;
+          suggestedBaseUrl = altProbe.activeBaseUrl;
+        }
+      } catch {}
+    }
+    const diagParts = [];
+    if (!localNet.onWifi) {
+      diagParts.push("HP Termux sedang tidak terhubung ke Wi-Fi (memakai data seluler), sehingga IP modem lokal tidak dapat dijangkau.");
+    } else {
+      diagParts.push(`Modem di ${target.baseUrl} tidak dapat dijangkau (${err.message}).`);
+      diagParts.push(`IP Wi-Fi HP Termux saat ini: ${localNet.wifiIp || "-"} (Gateway: ${localNet.guessedGateway || "-"}).`);
+      if (suggestedGateway) {
+        diagParts.push(`Gateway Wi-Fi lokal yang AKTIF terdeteksi di ${suggestedBaseUrl}!`);
+      } else if (localNet.guessedGateway && localNet.guessedGateway !== target.host) {
+        diagParts.push(`Subnet Wi-Fi HP berbeda dengan ${target.host}. Pastikan HP tersambung langsung ke Wi-Fi modem tersebut (atau matikan Data Seluler sementara jika Android memblokir routing LAN).`);
+      } else {
+        diagParts.push("Pastikan halaman admin web modem aktif di Wi-Fi lokal, atau coba matikan Data Seluler di HP sementara saat tes login.");
+      }
+    }
     return res.json({
       ok: false,
       localNet,
       host: target.host,
+      suggestedGateway,
+      suggestedBaseUrl,
       awayFromWifi: !localNet.onWifi,
-      error: !localNet.onWifi
-        ? "HP Termux sedang tidak terhubung ke Wi-Fi (memakai data seluler), sehingga IP modem lokal tidak dapat dijangkau."
-        : `Modem di ${target.baseUrl} tidak dapat dijangkau dari Wi-Fi saat ini (${err.message}).`
+      error: diagParts.join("\n")
     });
   }
 });
@@ -3522,15 +3736,16 @@ app.post("/modem/status", requireSecret, async (req, res) => {
 
   const target = normalizeModemBaseUrl(hostToUse, req.body?.protocol || "http", req.body?.port || "");
   try {
-    const probe = await detectModemBrand(target.baseUrl);
+    const probe = await detectModemBrand(target.baseUrl, localNet);
     const chosenBrand = req.body?.brand && req.body.brand !== "auto" ? req.body.brand : probe.brand;
     const adapter = pickModemAdapter(chosenBrand);
+    const effectivePort = Number(probe.activePort) || (probe.activeProtocol === "https" ? 443 : 80);
 
     const [loginResult, netQuality] = await Promise.all([
       (req.body?.username || req.body?.password)
         ? adapter.login(probe.activeBaseUrl, req.body.username || "", req.body.password || "", probe)
         : Promise.resolve({ ok: false, proto: "no_creds", cookies: {}, message: "Kredensial login modem belum diisi." }),
-      measureConnectionQuality(target.host, target.port)
+      measureConnectionQuality(target.host, effectivePort)
     ]);
 
     let modemMetrics = { brand: chosenBrand.toUpperCase(), model: probe.modelGuess, clients: [], wifi: {} };
@@ -3549,6 +3764,8 @@ app.post("/modem/status", requireSecret, async (req, res) => {
       localNet,
       host: target.host,
       baseUrl: probe.activeBaseUrl,
+      activeProtocol: probe.activeProtocol || target.protocol,
+      activePort: probe.activePort || "",
       detectedBrand: probe.brand,
       activeBrand: chosenBrand,
       loginOk: Boolean(loginResult?.ok),
@@ -3567,7 +3784,7 @@ app.post("/modem/status", requireSecret, async (req, res) => {
       awayFromWifi: !localNet.onWifi,
       error: !localNet.onWifi
         ? "HP Termux sedang berada di luar jaringan Wi-Fi lokal (memakai data seluler)."
-        : `Tidak dapat menjangkau modem ${target.baseUrl}: ${err.message}`
+        : `Tidak dapat menjangkau modem ${target.baseUrl} dari Wi-Fi ${localNet.wifiIp || "-"} (Gateway: ${localNet.guessedGateway || "-"}): ${err.message}`
     });
   }
 });
@@ -3590,7 +3807,7 @@ app.post("/modem/action", requireSecret, async (req, res) => {
       return res.json({ ok: true, action, network: netQuality, message: `Uji koneksi selesai. DNS tercepat: ${netQuality.fastestDns || "-"}` });
     }
 
-    const probe = await detectModemBrand(target.baseUrl);
+    const probe = await detectModemBrand(target.baseUrl, localNet);
     const chosenBrand = req.body?.brand && req.body.brand !== "auto" ? req.body.brand : probe.brand;
     const adapter = pickModemAdapter(chosenBrand);
     const loginRes = await adapter.login(probe.activeBaseUrl, req.body?.username || "", req.body?.password || "", probe);

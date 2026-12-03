@@ -10355,11 +10355,13 @@ async function handleCallbackQuery(env, query) {
     const shouldSave = data === "modem_auto_probe_save";
     await answerCallback(env, query.id, "Mendeteksi modem di Wi-Fi lokal...");
     await sendText(env, chatId, "🔍 Mendeteksi IP gateway lokal & merek modem melalui HP Termux...");
-    const res = await callGatewayModem(env, "/modem/probe", { host: "", brand: "auto", protocol: "http", port: "" }, 18000);
+    const res = await callGatewayModem(env, "/modem/probe", { host: "", brand: "auto", protocol: "http", port: "" }, 22000);
     if (res?.ok) {
       if (shouldSave) {
         await setModemConfig(env, {
           host: res.host || "",
+          protocol: res.activeProtocol === "https" ? "https" : "http",
+          port: res.activePort || "",
           brand: ALLOWED_MODEM_BRANDS.has(res.detectedBrand) ? res.detectedBrand : "auto"
         });
       }
@@ -10368,7 +10370,7 @@ async function handleCallbackQuery(env, query) {
         `• Alamat: \`${res.baseUrl || res.host}\`\n` +
         `• Merek Terdeteksi: *${MODEM_BRAND_LABELS[res.detectedBrand] || res.detectedBrand || "Universal"}*\n` +
         `• Model: *${res.modelGuess || "-"}*\n` +
-        (shouldSave ? `\n💾 _IP & merek modem sudah otomatis disimpan ke pengaturan!_` : `\n_Klik tombol di bawah jika ingin langsung menyimpan IP & mengatur login._`),
+        (shouldSave ? `\n💾 _IP, protokol, & merek modem sudah otomatis disimpan ke pengaturan!_` : `\n_Klik tombol di bawah jika ingin langsung menyimpan IP & mengatur login._`),
         {
           parse_mode: "Markdown",
           reply_markup: {
@@ -10400,6 +10402,80 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  if (data === "modem_try_http") {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    await setModemConfig(env, { protocol: "http", port: "" });
+    await answerCallback(env, query.id, "Protokol diubah ke HTTP, menguji ulang...");
+    const cfg = await getModemConfig(env);
+    await sendText(env, chatId, `🔌 Protokol diubah ke *HTTP* (\`http://${cfg.host}\`). Menguji login sekarang...`, { parse_mode: "Markdown" });
+    const res = await callGatewayModem(env, "/modem/probe", cfg, 22000);
+    if (res?.ok) {
+      await sendText(env, chatId,
+        `${res.loginOk ? "✅ *Login Modem BERHASIL!*" : "🟡 *Modem Terjangkau via HTTP, Cek Login*"}\n\n` +
+        `• Alamat: \`${res.baseUrl || cfg.host}\`\n` +
+        `• Merek / Adapter: *${MODEM_BRAND_LABELS[res.activeBrand] || res.activeBrand || "-"}*\n` +
+        `• Model: *${res.modelGuess || "-"}*\n` +
+        `• Keterangan: ${res.loginMessage || "-"}`,
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "📊 Pantau & Diagnosa Live", callback_data: "modem_live_status" }],
+              [{ text: "⚙️ Pengaturan Modem", callback_data: "modem_settings_menu" }],
+              [{ text: "🔙 Menu Modem", callback_data: "menu_admin_modem" }]
+            ]
+          }
+        }
+      );
+    } else {
+      await sendText(env, chatId,
+        `⚠️ *Tes Login HTTP Belum Berhasil*\n\n${res?.error || "Modem belum dapat dijangkau."}`,
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            inline_keyboard: [
+              ...(res?.suggestedGateway ? [[{ text: `✅ Pakai Gateway ${res.suggestedGateway}`, callback_data: `modem_use_gw_${res.suggestedGateway}` }]] : []),
+              [{ text: "🔍 Auto-Deteksi IP Modem", callback_data: "modem_auto_probe_save" }],
+              [{ text: "⚙️ Pengaturan Modem", callback_data: "modem_settings_menu" }],
+              [{ text: "🔙 Menu Modem", callback_data: "menu_admin_modem" }]
+            ]
+          }
+        }
+      );
+    }
+    return;
+  }
+
+  if (data.startsWith("modem_use_gw_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Khusus administrator!", true);
+      return;
+    }
+    const gwIp = data.slice("modem_use_gw_".length).trim();
+    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(gwIp)) {
+      await answerCallback(env, query.id, "IP gateway tidak valid", true);
+      return;
+    }
+    await setModemConfig(env, { host: gwIp, protocol: "http", port: "" });
+    await answerCallback(env, query.id, `IP diubah ke ${gwIp}`);
+    await sendText(env, chatId,
+      `✅ *IP Modem Berhasil Diubah ke Gateway Aktif:* \`${gwIp}\` (HTTP)\n\nTekan *🧪 Tes Login Modem* untuk menguji login sekarang.`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "🧪 Tes Login Modem Sekarang", callback_data: "modem_test_login" }],
+            [{ text: "⚙️ Pengaturan Modem", callback_data: "modem_settings_menu" }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
   if (data === "modem_test_login") {
     if (!admin) {
       await answerCallback(env, query.id, "Khusus administrator!", true);
@@ -10415,8 +10491,15 @@ async function handleCallbackQuery(env, query) {
       return;
     }
     await sendText(env, chatId, `🧪 Menguji koneksi & login ke \`${cfg.protocol}://${cfg.host}${cfg.port ? `:${cfg.port}` : ""}\` lewat HP Termux...`, { parse_mode: "Markdown" });
-    const res = await callGatewayModem(env, "/modem/probe", cfg, 20000);
+    const res = await callGatewayModem(env, "/modem/probe", cfg, 22000);
     if (res?.ok) {
+      const autoPatch = {};
+      if (res.activeProtocol && res.activeProtocol !== cfg.protocol) autoPatch.protocol = res.activeProtocol;
+      if (res.activePort !== undefined && String(res.activePort || "") !== String(cfg.port || "")) autoPatch.port = String(res.activePort || "");
+      if (cfg.brand === "auto" && ALLOWED_MODEM_BRANDS.has(res.detectedBrand)) autoPatch.brand = res.detectedBrand;
+      if (Object.keys(autoPatch).length > 0) {
+        await setModemConfig(env, autoPatch).catch(() => {});
+      }
       await sendText(env, chatId,
         `${res.loginOk ? "✅ *Login Modem BERHASIL!*" : "🟡 *Modem Terjangkau, Login Belum Terverifikasi*"}\n\n` +
         `• Alamat: \`${res.baseUrl || cfg.host}\`\n` +
@@ -10435,17 +10518,24 @@ async function handleCallbackQuery(env, query) {
         }
       );
     } else {
+      const failKb = [];
+      if (res?.suggestedGateway && res.suggestedGateway !== cfg.host) {
+        failKb.push([{ text: `✅ Pakai Gateway ${res.suggestedGateway}`, callback_data: `modem_use_gw_${res.suggestedGateway}` }]);
+      }
+      if (cfg.protocol === "https") {
+        failKb.push([{ text: "🔌 Coba via HTTP (Port 80)", callback_data: "modem_try_http" }]);
+      }
+      failKb.push([{ text: "🔍 Auto-Deteksi IP Modem", callback_data: "modem_auto_probe_save" }]);
+      failKb.push([{ text: "🔄 Coba Tes Lagi", callback_data: "modem_test_login" }]);
+      failKb.push([
+        { text: "⚙️ Pengaturan Modem", callback_data: "modem_settings_menu" },
+        { text: "🔙 Menu Modem", callback_data: "menu_admin_modem" }
+      ]);
       await sendText(env, chatId,
         `⚠️ *Tes Login Belum Berhasil*\n\n${res?.error || "Pastikan HP Termux terhubung ke Wi-Fi modem & kredensial sudah benar."}`,
         {
           parse_mode: "Markdown",
-          reply_markup: {
-            inline_keyboard: [
-              [{ text: "🔄 Coba Tes Lagi", callback_data: "modem_test_login" }],
-              [{ text: "⚙️ Pengaturan Modem", callback_data: "modem_settings_menu" }],
-              [{ text: "🔙 Menu Modem", callback_data: "menu_admin_modem" }]
-            ]
-          }
+          reply_markup: { inline_keyboard: failKb }
         }
       );
     }
