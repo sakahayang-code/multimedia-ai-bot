@@ -84,6 +84,12 @@ import {
   handleWebFormPortalApiRoute,
   handleWebFormFileDownloadRoute
 } from "./lib/web_forms.js";
+import {
+  handleExpiryCallback,
+  handleExpiryAdminInput,
+  handleExpiryCommand,
+  runExpiryRemindersCron
+} from "./lib/expiry_reminders.js";
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -7386,6 +7392,9 @@ async function sendAdminMenu(env, chatId) {
             { text: "📝 Formulir Web", callback_data: "menu_admin_forms" }
           ],
           [
+            { text: "🔔 Pengingat Jatuh Tempo (Pajak/Domain/Servis)", callback_data: "menu_admin_expiry" }
+          ],
+          [
             { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" },
             { text: "💎 Kelola Harga Kuota", callback_data: "menu_manage_quota_prices" }
           ],
@@ -11189,6 +11198,11 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // --- SUBMENU & AKSI PENGINGAT JATUH TEMPO ASET/PAJAK/DOMAIN/SERVIS (ADMIN) ---
+  if (await handleExpiryCallback(env, query, chatId, admin, { sendWaFn: (toPhone, txt) => sendWaText(env, toPhone, txt) })) {
+    return;
+  }
+
   // --- SUBMENU & AKSI PANTAU CCTV UNIVERSAL + AI SECURITY GUARD ---
   if (data === "menu_admin_cctv") {
     if (!admin) {
@@ -12315,6 +12329,12 @@ async function handleMessage(env, message) {
     if (adminState && adminState.startsWith("awaiting_wf_")) {
       await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
       await handleWebFormsAdminInput(env, chatId, userId, adminState, text, "https://multimedia-ai-bot.info-sakahayang.workers.dev");
+      return;
+    }
+
+    if (adminState && adminState.startsWith("awaiting_exp_")) {
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      await handleExpiryAdminInput(env, chatId, userId, adminState, text);
       return;
     }
 
@@ -15212,6 +15232,12 @@ async function handleMessage(env, message) {
   // Perintah Pembuat Formulir Web Instan (Admin)
   if (text === "/form" || text.startsWith("/form ") || text === "/formulir" || text.startsWith("/formulir ")) {
     await handleWebFormsCommand(env, chatId, userId, text, admin, "https://multimedia-ai-bot.info-sakahayang.workers.dev");
+    return;
+  }
+
+  // Perintah Pengingat Jatuh Tempo Aset, Pajak, Domain & Servis (Admin)
+  if (/^\/(tempo|jatuh|jatuhtempo|pengingat)(\s|$)/i.test(text)) {
+    await handleExpiryCommand(env, chatId, userId, text, admin);
     return;
   }
 
@@ -21256,6 +21282,14 @@ echo "=================================================="
       }
     } catch (e) {
       console.error("Scheduled keepalive error:", e);
+    }
+    try {
+      await runExpiryRemindersCron(env, {
+        notifyAdminFn: (txt, extra) => broadcastToAdmins(env, txt, extra),
+        sendWaFn: (toPhone, txt) => sendWaText(env, toPhone, txt)
+      });
+    } catch (e) {
+      console.error("Scheduled expiry reminders error:", e);
     }
   }
 };
