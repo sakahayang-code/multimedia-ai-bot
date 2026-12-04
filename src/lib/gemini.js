@@ -558,6 +558,81 @@ async function askWorkersAiFallback(env, systemText, sanitizedHistory, prompt, h
   return null;
 }
 
+async function uploadGeminiMediaFile(apiKey, bytes, mimeType = "application/pdf", displayName = "document.pdf") {
+  try {
+    const rawBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const startRes = await fetch("https://generativelanguage.googleapis.com/upload/v1beta/files", {
+      method: "POST",
+      headers: {
+        "x-goog-api-key": apiKey,
+        "X-Goog-Upload-Protocol": "resumable",
+        "X-Goog-Upload-Command": "start",
+        "X-Goog-Upload-Header-Content-Length": String(rawBytes.byteLength),
+        "X-Goog-Upload-Header-Content-Type": mimeType,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ file: { display_name: String(displayName || "document.pdf").slice(0, 80) } }),
+      signal: AbortSignal.timeout(10000)
+    });
+    if (!startRes.ok) return null;
+    const uploadUrl = startRes.headers.get("x-goog-upload-url");
+    if (!uploadUrl) return null;
+
+    const uploadRes = await fetch(uploadUrl, {
+      method: "POST",
+      headers: {
+        "Content-Length": String(rawBytes.byteLength),
+        "X-Goog-Upload-Offset": "0",
+        "X-Goog-Upload-Command": "upload, finalize"
+      },
+      body: rawBytes,
+      signal: AbortSignal.timeout(20000)
+    });
+    if (!uploadRes.ok) return null;
+    const data = await uploadRes.json().catch(() => null);
+    let fileObj = data?.file || data;
+    if (!fileObj?.uri) return null;
+
+    // Tunggu sebentar jika Google masih memproses file PDF besar
+    if (fileObj.state === "PROCESSING" && fileObj.name) {
+      for (let i = 0; i < 6; i++) {
+        await sleep(1000);
+        const pollRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/${fileObj.name}`, {
+          headers: { "x-goog-api-key": apiKey },
+          signal: AbortSignal.timeout(6000)
+        }).catch(() => null);
+        if (pollRes?.ok) {
+          const polled = await pollRes.json().catch(() => null);
+          if (polled?.state === "ACTIVE") {
+            fileObj = polled;
+            break;
+          }
+          if (polled?.state === "FAILED") return null;
+        }
+      }
+    }
+    return {
+      name: fileObj.name || "",
+      uri: fileObj.uri,
+      mimeType: fileObj.mimeType || mimeType
+    };
+  } catch (e) {
+    console.warn("Gemini Files API upload skipped/failed, falling back to inlineData:", e?.message || e);
+    return null;
+  }
+}
+
+async function deleteGeminiMediaFile(apiKey, fileName) {
+  if (!apiKey || !fileName) return;
+  try {
+    await fetch(`https://generativelanguage.googleapis.com/v1beta/${fileName}`, {
+      method: "DELETE",
+      headers: { "x-goog-api-key": apiKey },
+      signal: AbortSignal.timeout(5000)
+    });
+  } catch {}
+}
+
 export async function askGemini(
   env,
   options = {}
@@ -570,7 +645,11 @@ export async function askGemini(
     apiKey = null,
     role = "general",
     timezone = "Asia/Jakarta",
-    tier = "standard"
+    tier = "standard",
+    timeoutMs: customTimeoutMs = 0,
+    budgetMs: customBudgetMs = 0,
+    disableThinking = false,
+    maxOutputTokens = 0
   } = options;
   const primaryModel = String(env.GEMINI_MODEL || "gemini-4-hydrogen").trim();
   const fallbackModel = String(env.GEMINI_FALLBACK_MODEL || "gemini-3.8-flash").trim();
@@ -613,20 +692,29 @@ export async function askGemini(
       : ""
   ].filter(Boolean).join("\n\n");
 
-  const parts = [
+  const isPdfMedia = Boolean(media && String(media.mimeType || "").toLowerCase() === "application/pdf");
+  const mediaByteLen = media?.bytes ? (media.bytes.byteLength || media.bytes.length || 0) : 0;
+  const preferFilesApi = isPdfMedia && mediaByteLen >= 1000000;
+
+  const baseParts = [
     {
       text: `${systemText}\n\nPesan pengguna:\n${prompt}`
     }
   ];
 
-  if (media) {
-    parts.push({
-      inlineData: {
-        mimeType: media.mimeType || "image/jpeg",
-        data: bytesToBase64(media.bytes)
-      }
-    });
-  }
+  let cachedInlineMediaPart = null;
+  const getInlineMediaPart = () => {
+    if (!media) return null;
+    if (!cachedInlineMediaPart) {
+      cachedInlineMediaPart = {
+        inlineData: {
+          mimeType: media.mimeType || "image/jpeg",
+          data: bytesToBase64(media.bytes)
+        }
+      };
+    }
+    return cachedInlineMediaPart;
+  };
 
   const sanitizedHistory = [];
   for (const item of (history || [])) {
@@ -658,16 +746,29 @@ export async function askGemini(
   // Jika item terakhir di riwayat adalah 'user', gabungkan dengan pesan sekarang agar tidak dobel 'user'
   if (sanitizedHistory.length > 0 && sanitizedHistory[sanitizedHistory.length - 1].role === "user") {
     const lastUser = sanitizedHistory.pop();
-    parts.unshift({ text: lastUser.parts[0].text });
+    baseParts.unshift({ text: lastUser.parts[0].text });
   }
 
-  const contents = [
-    ...sanitizedHistory,
-    {
-      role: "user",
-      parts
+  const buildContentsWithMedia = (fileDataObj = null) => {
+    const reqParts = [...baseParts];
+    if (fileDataObj) {
+      reqParts.push({
+        fileData: {
+          mimeType: fileDataObj.mimeType || media?.mimeType || "application/pdf",
+          fileUri: fileDataObj.uri
+        }
+      });
+    } else if (media) {
+      reqParts.push(getInlineMediaPart());
     }
-  ];
+    return [
+      ...sanitizedHistory,
+      {
+        role: "user",
+        parts: reqParts
+      }
+    ];
+  };
 
   // Baca cache model sehat lintas-isolate dari Cloudflare D1 (TTL 20 menit)
   let d1CachedModel = "";
@@ -725,6 +826,7 @@ export async function askGemini(
         "gemini-3.6-flash",
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
+        "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
         "gemma-4-31b-it",
         "gemma-4-26b-a4b-it",
@@ -732,7 +834,9 @@ export async function askGemini(
       ];
 
   const startedAt = Date.now();
-  const MAX_TOTAL_BUDGET_MS = 28000;
+  const MAX_TOTAL_BUDGET_MS = Number(customBudgetMs) > 0
+    ? Number(customBudgetMs)
+    : (isPdfMedia ? 48000 : 28000);
   let lastError;
   let healthDirty = false;
   let attempts = 0;
@@ -749,6 +853,8 @@ export async function askGemini(
     const pushModel = (m) => {
       const clean = String(m || "").trim().replace(/^models\//, "");
       if (!clean || candidateModels.includes(clean) || shortCooldownModels.includes(clean)) return;
+      // Model Gemma tidak mendukung lampiran application/pdf; lewati agar tidak membuang budget timeout
+      if (isPdfMedia && /^gemma-/i.test(clean)) return;
       const until = getBadUntil(clean);
       if (until > nowTs) {
         // Hanya model dengan cooldown pendek (<= 10 menit, mis. rate limit per menit) yang layak dicoba ulang;
@@ -781,6 +887,13 @@ export async function askGemini(
 
     const triedModels = new Set();
 
+    // Untuk PDF >= 1 MB, unggah via Gemini Files API (binary murni, tanpa bloat base64 33% & lebih cepat!)
+    let uploadedFile = null;
+    if (preferFilesApi) {
+      uploadedFile = await uploadGeminiMediaFile(activeKey, media.bytes, media.mimeType, media.fileName || "document.pdf");
+    }
+    const keyContents = buildContentsWithMedia(uploadedFile);
+
     const tryModelList = async (list) => {
       for (let idx = 0; idx < list.length; idx++) {
         const modelName = list[idx];
@@ -795,11 +908,18 @@ export async function askGemini(
         triedModels.add(modelName);
         attempts++;
         const remaining = Math.max(6000, MAX_TOTAL_BUDGET_MS - elapsed);
-        const timeoutMs = Math.min(remaining, attempts === 1 ? 15000 : 10000);
+        const perAttemptCap = Number(customTimeoutMs) > 0
+          ? Number(customTimeoutMs)
+          : (isPdfMedia ? (attempts === 1 ? 36000 : 22000) : (attempts === 1 ? 15000 : 10000));
+        const timeoutMs = Math.min(remaining, perAttemptCap);
 
         try {
-          console.log(`Gemini request: ${modelName} (key#${kIdx + 1}), role: ${selectedRole.id}, tier: ${tier}, timeout: ${timeoutMs}ms`);
-          const answer = await requestGemini(env, modelName, contents, activeKey, { timeoutMs });
+          console.log(`Gemini request: ${modelName} (key#${kIdx + 1}), role: ${selectedRole.id}, tier: ${tier}, timeout: ${timeoutMs}ms${uploadedFile ? " [FilesAPI]" : ""}`);
+          const answer = await requestGemini(env, modelName, keyContents, activeKey, {
+            timeoutMs,
+            disableThinking: Boolean(disableThinking),
+            ...(Number(maxOutputTokens) > 0 ? { maxOutputTokens: Number(maxOutputTokens) } : {})
+          });
           const scopedWorking = `${kTag}:${modelName}`;
           cachedWorkingModel = { name: modelName, keyTag: kTag, verifiedAt: Date.now() };
           if (d1BadModels[badKeyFor(modelName)] || d1BadModels[modelName]) {
@@ -847,19 +967,26 @@ export async function askGemini(
       return null;
     };
 
-    const staticResult = await tryModelList(candidateModels);
-    if (staticResult !== null) return staticResult;
+    try {
+      const staticResult = await tryModelList(candidateModels);
+      if (staticResult !== null) return staticResult;
 
-    // Jika semua model statis gagal pada key ini & masih ada waktu, auto-discover model aktif (Gemini & Gemma) dari Google API
-    if ((Date.now() - startedAt) < 22000 && !(lastError && isAuthError(lastError))) {
-      const discovered = await discoverGeminiModels(activeKey);
-      const freshModels = discovered
-        .filter(m => !triedModels.has(m) && getBadUntil(m) <= Date.now())
-        .slice(0, 4);
-      if (freshModels.length > 0) {
-        console.warn(`Static models failed on key#${kIdx + 1}. Trying discovered models: ${freshModels.join(", ")}`);
-        const discoveredResult = await tryModelList(freshModels);
-        if (discoveredResult !== null) return discoveredResult;
+      // Jika semua model statis gagal pada key ini & masih ada waktu, auto-discover model aktif dari Google API
+      const discoverCutoff = Math.floor(MAX_TOTAL_BUDGET_MS * 0.78);
+      if ((Date.now() - startedAt) < discoverCutoff && !(lastError && isAuthError(lastError))) {
+        const discovered = await discoverGeminiModels(activeKey);
+        const freshModels = discovered
+          .filter(m => !triedModels.has(m) && getBadUntil(m) <= Date.now() && (!isPdfMedia || !/^gemma-/i.test(m)))
+          .slice(0, 4);
+        if (freshModels.length > 0) {
+          console.warn(`Static models failed on key#${kIdx + 1}. Trying discovered models: ${freshModels.join(", ")}`);
+          const discoveredResult = await tryModelList(freshModels);
+          if (discoveredResult !== null) return discoveredResult;
+        }
+      }
+    } finally {
+      if (uploadedFile?.name) {
+        await deleteGeminiMediaFile(activeKey, uploadedFile.name);
       }
     }
   }

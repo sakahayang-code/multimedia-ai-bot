@@ -474,6 +474,602 @@ export async function extractTextFromZipOffice(uint8Array, ext = "") {
   throw new Error("Format dokumen Office tidak didukung (gunakan .docx, .xlsx, atau .pptx).");
 }
 
+/* ============================================================================
+ * NATIVE PURE-JS PDF TEXT EXTRACTOR (0ms AI, 0 token, mendukung FlateDecode & ToUnicode CMap)
+ * ========================================================================== */
+
+const WINANSI_HIGH_MAP = {
+  0x80: "\u20AC", 0x82: "\u201A", 0x83: "\u0192", 0x84: "\u201E", 0x85: "\u2026",
+  0x86: "\u2020", 0x87: "\u2021", 0x88: "\u02C6", 0x89: "\u2030", 0x8A: "\u0160",
+  0x8B: "\u2039", 0x8C: "\u0152", 0x8E: "\u017D", 0x91: "\u2018", 0x92: "\u2019",
+  0x93: "\u201C", 0x94: "\u201D", 0x95: "\u2022", 0x96: "\u2013", 0x97: "\u2014",
+  0x98: "\u02DC", 0x99: "\u2122", 0x9A: "\u0161", 0x9B: "\u203A", 0x9C: "\u0153",
+  0x9E: "\u017E", 0x9F: "\u0178"
+};
+
+async function inflatePdfStreamBounded(compressedBytes, format = "deflate", maxBytes = 1024 * 1024) {
+  const ds = new DecompressionStream(format);
+  const writer = ds.writable.getWriter();
+  const writePromise = writer.write(compressedBytes).then(() => writer.close()).catch(() => {});
+  const reader = ds.readable.getReader();
+  const chunks = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        break;
+      }
+      chunks.push(value);
+    }
+    await writePromise;
+  } catch {
+    // Banyak PDF menyisakan 1-2 byte trailing setelah akhir blok zlib; jika data sudah keluar, tetap gunakan!
+    try { await writer.abort(); } catch {}
+    if (total === 0) return null;
+  }
+
+  if (total === 0) return null;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+function decodeHexToUtf16Be(hex) {
+  const clean = String(hex || "").replace(/\s+/g, "");
+  if (clean.length === 0) return "";
+  if (clean.length <= 2) {
+    const code = parseInt(clean, 16);
+    return Number.isFinite(code) ? String.fromCharCode(code) : "";
+  }
+  let out = "";
+  const padded = clean.length % 4 === 0 ? clean : clean.padStart(Math.ceil(clean.length / 4) * 4, "0");
+  for (let i = 0; i < padded.length; i += 4) {
+    const unit = parseInt(padded.slice(i, i + 4), 16);
+    if (Number.isFinite(unit) && unit !== 0) out += String.fromCharCode(unit);
+  }
+  return out;
+}
+
+function parsePdfToUnicodeCMap(cmapText) {
+  const map = new Map();
+  const widths = new Set();
+  const src = String(cmapText || "");
+
+  // 1. beginbfchar ... endbfchar
+  const bfcharBlocks = src.matchAll(/beginbfchar([\s\S]*?)endbfchar/g);
+  for (const bm of bfcharBlocks) {
+    const pairs = bm[1].matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>/g);
+    for (const pm of pairs) {
+      const key = pm[1].toUpperCase();
+      widths.add(key.length);
+      map.set(key, decodeHexToUtf16Be(pm[2]));
+    }
+  }
+
+  // 2. beginbfrange ... endbfrange
+  const bfrangeBlocks = src.matchAll(/beginbfrange([\s\S]*?)endbfrange/g);
+  for (const rm of bfrangeBlocks) {
+    const body = rm[1];
+    const lineRegex = /<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*(?:<([0-9a-fA-F]+)>|\[([\s\S]*?)\])/g;
+    for (const lm of body.matchAll(lineRegex)) {
+      const hexLen = lm[1].length;
+      const startCode = parseInt(lm[1], 16);
+      const endCode = parseInt(lm[2], 16);
+      if (!Number.isFinite(startCode) || !Number.isFinite(endCode) || endCode < startCode) continue;
+      const span = Math.min(endCode - startCode, 1024);
+      widths.add(hexLen);
+
+      if (lm[3]) {
+        const dstStartHex = lm[3];
+        const dstStartNum = parseInt(dstStartHex.slice(-4), 16);
+        const dstPrefix = dstStartHex.length > 4 ? dstStartHex.slice(0, -4) : "";
+        for (let offset = 0; offset <= span; offset++) {
+          const k = (startCode + offset).toString(16).toUpperCase().padStart(hexLen, "0");
+          const dHex = dstPrefix + (dstStartNum + offset).toString(16).toUpperCase().padStart(4, "0");
+          map.set(k, decodeHexToUtf16Be(dHex));
+        }
+      } else if (lm[4]) {
+        const arrHexes = Array.from(lm[4].matchAll(/<([0-9a-fA-F]+)>/g), m => m[1]);
+        for (let offset = 0; offset <= span && offset < arrHexes.length; offset++) {
+          const k = (startCode + offset).toString(16).toUpperCase().padStart(hexLen, "0");
+          map.set(k, decodeHexToUtf16Be(arrHexes[offset]));
+        }
+      }
+    }
+  }
+
+  return { map, widths: Array.from(widths).sort((a, b) => b - a) };
+}
+
+function decodePdfLiteralRaw(raw) {
+  const bytes = [];
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "\\" && i + 1 < raw.length) {
+      const next = raw[i + 1];
+      if (next === "n") { bytes.push(10); i++; }
+      else if (next === "r") { bytes.push(13); i++; }
+      else if (next === "t") { bytes.push(9); i++; }
+      else if (next === "b") { bytes.push(8); i++; }
+      else if (next === "f") { bytes.push(12); i++; }
+      else if (next === "\\" || next === "(" || next === ")") { bytes.push(next.charCodeAt(0)); i++; }
+      else if (next === "\r") { i++; if (raw[i + 1] === "\n") i++; }
+      else if (next === "\n") { i++; }
+      else if (next >= "0" && next <= "7") {
+        let oct = next;
+        i++;
+        if (i + 1 < raw.length && raw[i + 1] >= "0" && raw[i + 1] <= "7") { oct += raw[++i]; }
+        if (i + 1 < raw.length && raw[i + 1] >= "0" && raw[i + 1] <= "7") { oct += raw[++i]; }
+        bytes.push(parseInt(oct, 8) & 0xff);
+      } else {
+        bytes.push(next.charCodeAt(0) & 0xff);
+        i++;
+      }
+    } else {
+      bytes.push(ch.charCodeAt(0) & 0xff);
+    }
+  }
+  return bytes;
+}
+
+function decodePdfBytesWithCMap(byteArr, cmap) {
+  if (!byteArr || byteArr.length === 0) return "";
+
+  // UTF-16BE BOM (\xFE\xFF)
+  if (byteArr.length >= 2 && byteArr[0] === 0xfe && byteArr[1] === 0xff) {
+    let out = "";
+    for (let i = 2; i + 1 < byteArr.length; i += 2) {
+      const cp = (byteArr[i] << 8) | byteArr[i + 1];
+      if (cp !== 0) out += String.fromCharCode(cp);
+    }
+    return out;
+  }
+
+  // Jika ada ToUnicode CMap, coba dekode sesuai lebar kode (2-byte atau 1-byte)
+  if (cmap && cmap.map && cmap.map.size > 0) {
+    const hexStr = byteArr.map(b => b.toString(16).toUpperCase().padStart(2, "0")).join("");
+    let matched = 0;
+    let totalUnits = 0;
+    let out = "";
+
+    const primaryWidth = cmap.widths.includes(4) && hexStr.length % 4 === 0 ? 4 : (cmap.widths[0] || 2);
+    for (let i = 0; i < hexStr.length;) {
+      let found = false;
+      for (const w of [primaryWidth, ...cmap.widths]) {
+        if (i + w <= hexStr.length) {
+          const key = hexStr.slice(i, i + w);
+          if (cmap.map.has(key)) {
+            out += cmap.map.get(key);
+            i += w;
+            matched++;
+            totalUnits++;
+            found = true;
+            break;
+          }
+        }
+      }
+      if (!found) {
+        const step = primaryWidth === 4 && i + 4 <= hexStr.length ? 4 : 2;
+        const val = parseInt(hexStr.slice(i, i + step), 16);
+        if (val >= 0x20 && val <= 0x7e) out += String.fromCharCode(val);
+        i += step;
+        totalUnits++;
+      }
+    }
+    if (totalUnits > 0 && matched / totalUnits >= 0.4) {
+      return out;
+    }
+  }
+
+  // Fallback WinAnsi / Latin-1
+  let out = "";
+  for (const b of byteArr) {
+    if (b === 0) continue;
+    if (WINANSI_HIGH_MAP[b]) out += WINANSI_HIGH_MAP[b];
+    else out += String.fromCharCode(b);
+  }
+  return out;
+}
+
+function decodePdfHexString(hexRaw, cmap) {
+  const clean = String(hexRaw || "").replace(/[^0-9a-fA-F]/g, "");
+  if (!clean) return "";
+  const padded = clean.length % 2 === 0 ? clean : clean + "0";
+  const byteArr = [];
+  for (let i = 0; i < padded.length; i += 2) {
+    byteArr.push(parseInt(padded.slice(i, i + 2), 16));
+  }
+  return decodePdfBytesWithCMap(byteArr, cmap);
+}
+
+function extractTextFromPdfContentStream(contentStr, fontCmaps, globalCmap) {
+  if (!contentStr.includes("Tj") && !contentStr.includes("TJ") && !contentStr.includes("BT")) {
+    return "";
+  }
+  if (contentStr.includes("begincmap") || contentStr.includes("<?xpacket")) {
+    return "";
+  }
+
+  const out = [];
+  let inText = false;
+  let currentFont = "";
+  let lastTmY = null;
+  const operands = [];
+  const len = contentStr.length;
+
+  const activeCmap = () => (currentFont && fontCmaps.get(currentFont)) || globalCmap;
+
+  let i = 0;
+  while (i < len) {
+    const ch = contentStr[i];
+
+    // Whitespace
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\f") {
+      i++;
+      continue;
+    }
+
+    // PDF comment %...
+    if (ch === "%") {
+      while (i < len && contentStr[i] !== "\n" && contentStr[i] !== "\r") i++;
+      continue;
+    }
+
+    // Literal string (...)
+    if (ch === "(") {
+      let depth = 1;
+      let j = i + 1;
+      let raw = "";
+      while (j < len && depth > 0) {
+        const c = contentStr[j];
+        if (c === "\\" && j + 1 < len) {
+          raw += c + contentStr[j + 1];
+          j += 2;
+          continue;
+        }
+        if (c === "(") depth++;
+        else if (c === ")") {
+          depth--;
+          if (depth === 0) { j++; break; }
+        }
+        raw += c;
+        j++;
+      }
+      if (inText) operands.push({ type: "str", bytes: decodePdfLiteralRaw(raw) });
+      i = j;
+      continue;
+    }
+
+    // Dict <<...>> or Hex string <...>
+    if (ch === "<") {
+      if (contentStr[i + 1] === "<") {
+        // Skip inline dictionary <<...>>
+        let depth = 1;
+        let j = i + 2;
+        while (j + 1 < len && depth > 0) {
+          if (contentStr[j] === "<" && contentStr[j + 1] === "<") { depth++; j += 2; }
+          else if (contentStr[j] === ">" && contentStr[j + 1] === ">") { depth--; j += 2; }
+          else j++;
+        }
+        i = j;
+        continue;
+      }
+      let j = i + 1;
+      while (j < len && contentStr[j] !== ">") j++;
+      if (inText) operands.push({ type: "hex", raw: contentStr.slice(i + 1, j) });
+      i = j + 1;
+      continue;
+    }
+
+    // Array [...] (digunakan oleh operator TJ)
+    if (ch === "[") {
+      const items = [];
+      let j = i + 1;
+      while (j < len && contentStr[j] !== "]") {
+        const c = contentStr[j];
+        if (c === " " || c === "\t" || c === "\r" || c === "\n") { j++; continue; }
+        if (c === "(") {
+          let depth = 1;
+          let k = j + 1;
+          let raw = "";
+          while (k < len && depth > 0) {
+            const cc = contentStr[k];
+            if (cc === "\\" && k + 1 < len) { raw += cc + contentStr[k + 1]; k += 2; continue; }
+            if (cc === "(") depth++;
+            else if (cc === ")") { depth--; if (depth === 0) { k++; break; } }
+            raw += cc;
+            k++;
+          }
+          items.push({ type: "str", bytes: decodePdfLiteralRaw(raw) });
+          j = k;
+        } else if (c === "<") {
+          let k = j + 1;
+          while (k < len && contentStr[k] !== ">") k++;
+          items.push({ type: "hex", raw: contentStr.slice(j + 1, k) });
+          j = k + 1;
+        } else {
+          let k = j;
+          while (k < len && !/[\s()<>\[\]\/]/.test(contentStr[k])) k++;
+          const num = Number(contentStr.slice(j, k));
+          if (Number.isFinite(num)) items.push({ type: "num", val: num });
+          j = Math.max(j + 1, k);
+        }
+      }
+      if (inText) operands.push({ type: "arr", items });
+      i = j + 1;
+      continue;
+    }
+
+    // Name /F1
+    if (ch === "/") {
+      let j = i + 1;
+      while (j < len && !/[\s()<>\[\]\/%]/.test(contentStr[j])) j++;
+      if (inText) operands.push({ type: "name", val: contentStr.slice(i + 1, j) });
+      i = j;
+      continue;
+    }
+
+    // Operator or Number token
+    let j = i;
+    while (j < len && !/[\s()<>\[\]\/%]/.test(contentStr[j])) j++;
+    const tok = contentStr.slice(i, j);
+    i = Math.max(i + 1, j);
+
+    if (tok === "BT") {
+      inText = true;
+      operands.length = 0;
+      lastTmY = null;
+      continue;
+    }
+    if (tok === "ET") {
+      if (inText) out.push("\n");
+      inText = false;
+      operands.length = 0;
+      continue;
+    }
+
+    if (!inText) continue;
+
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(tok)) {
+      operands.push({ type: "num", val: Number(tok) });
+      continue;
+    }
+
+    // Text operators inside BT ... ET
+    if (tok === "Tf") {
+      const nameOp = operands.find(o => o.type === "name");
+      if (nameOp) currentFont = nameOp.val;
+    } else if (tok === "Tj" || tok === "'" || tok === '"') {
+      if (tok === "'" || tok === '"') out.push("\n");
+      const last = operands[operands.length - 1];
+      const cmap = activeCmap();
+      if (last?.type === "str") out.push(decodePdfBytesWithCMap(last.bytes, cmap));
+      else if (last?.type === "hex") out.push(decodePdfHexString(last.raw, cmap));
+    } else if (tok === "TJ") {
+      const last = operands[operands.length - 1];
+      const cmap = activeCmap();
+      if (last?.type === "arr") {
+        let seg = "";
+        for (const item of last.items) {
+          if (item.type === "str") seg += decodePdfBytesWithCMap(item.bytes, cmap);
+          else if (item.type === "hex") seg += decodePdfHexString(item.raw, cmap);
+          else if (item.type === "num" && item.val < -120) seg += " ";
+        }
+        out.push(seg);
+      }
+    } else if (tok === "T*") {
+      out.push("\n");
+    } else if (tok === "Td" || tok === "TD") {
+      const nums = operands.filter(o => o.type === "num");
+      const tx = nums.length >= 2 ? nums[nums.length - 2].val : 0;
+      const ty = nums.length >= 2 ? nums[nums.length - 1].val : 0;
+      if (Math.abs(ty) > 1) out.push("\n");
+      else if (Math.abs(tx) > 1.5) out.push(" ");
+    } else if (tok === "Tm") {
+      const nums = operands.filter(o => o.type === "num");
+      if (nums.length >= 6) {
+        const y = nums[nums.length - 1].val;
+        if (lastTmY !== null && Math.abs(y - lastTmY) > 2) out.push("\n");
+        else if (lastTmY !== null) out.push(" ");
+        lastTmY = y;
+      }
+    }
+
+    operands.length = 0;
+  }
+
+  return out.join("");
+}
+
+/**
+ * Menilai apakah hasil ekstraksi PDF native berisi teks manusia yang terbaca (bukan PDF hasil scan / CID rusak).
+ */
+export function isReadableExtractedPdfText(text, pdfByteLength = 0) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  const minChars = pdfByteLength > 500000 ? 350 : 80;
+  const minWords = pdfByteLength > 500000 ? 50 : 12;
+  if (clean.length < minChars) return false;
+
+  const words = clean.match(/[A-Za-z0-9\u00c0-\u024f]{2,}/g) || [];
+  if (words.length < minWords) return false;
+
+  // Hitung rasio karakter wajar (huruf, angka, spasi, tanda baca umum)
+  let printableCount = 0;
+  let alphaNumCount = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const cp = clean.charCodeAt(i);
+    if ((cp >= 32 && cp <= 126) || (cp >= 0x00c0 && cp <= 0x024f) || (cp >= 0x2010 && cp <= 0x2026)) {
+      printableCount++;
+      if ((cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) {
+        alphaNumCount++;
+      }
+    }
+  }
+  const printableRatio = printableCount / clean.length;
+  const alphaRatio = alphaNumCount / clean.length;
+  return printableRatio >= 0.78 && alphaRatio >= 0.45;
+}
+
+/**
+ * Ekstraksi teks PDF murni di Worker (FlateDecode zlib + ToUnicode CMap + parser operator teks).
+ * Melewati gambar & font biner agar sangat cepat (<50ms CPU) bahkan pada PDF 5-10 MB.
+ */
+export async function extractTextFromPdfBytes(uint8Array) {
+  const bytes = uint8Array instanceof Uint8Array ? uint8Array : new Uint8Array(uint8Array);
+  if (bytes.byteLength < 32) return "";
+
+  const latin = new TextDecoder("latin1").decode(bytes);
+  if (!latin.slice(0, 1024).includes("%PDF-")) return "";
+
+  // Peta awal fontName -> fontObjNum dan fontObjNum -> toUnicodeObjNum dari teks objek top-level
+  const fontNameToObj = new Map();
+  const fontObjToCmapObj = new Map();
+  const scanFontMappings = (str) => {
+    for (const m of str.matchAll(/\/(F[A-Za-z0-9_]+|TT\d+|C\d+_\d+)\s+(\d+)\s+0\s+R/g)) {
+      if (!fontNameToObj.has(m[1])) fontNameToObj.set(m[1], m[2]);
+    }
+    for (const m of str.matchAll(/(\d+)\s+0\s+obj\b([\s\S]{0,900}?)\/ToUnicode\s+(\d+)\s+0\s+R/g)) {
+      fontObjToCmapObj.set(m[1], m[3]);
+    }
+  };
+  scanFontMappings(latin);
+
+  // Kumpulkan semua stream non-gambar secara cepat menggunakan indexOf (tanpa regex berat pada buffer 5MB)
+  const rawStreams = [];
+  let pos = 0;
+  let totalDecompressed = 0;
+  const MAX_STREAMS = 350;
+  const MAX_SINGLE_COMPRESSED = 512 * 1024;
+  const MAX_TOTAL_DECOMPRESSED = 2.5 * 1024 * 1024;
+
+  while (pos < latin.length && rawStreams.length < MAX_STREAMS && totalDecompressed < MAX_TOTAL_DECOMPRESSED) {
+    const sIdx = latin.indexOf("stream", pos);
+    if (sIdx < 0) break;
+
+    const prevCh = sIdx > 0 ? latin[sIdx - 1] : "\n";
+    const after6 = latin[sIdx + 6];
+    const after7 = latin[sIdx + 7];
+    let dataStart = -1;
+    if ((prevCh === "\n" || prevCh === "\r" || prevCh === ">" || prevCh === " ") && after6 === "\r" && after7 === "\n") {
+      dataStart = sIdx + 8;
+    } else if ((prevCh === "\n" || prevCh === "\r" || prevCh === ">" || prevCh === " ") && after6 === "\n") {
+      dataStart = sIdx + 7;
+    }
+    if (dataStart < 0) {
+      pos = sIdx + 6;
+      continue;
+    }
+
+    const eIdx = latin.indexOf("endstream", dataStart);
+    if (eIdx < 0) break;
+
+    let dataEnd = eIdx;
+    if (dataEnd > dataStart && bytes[dataEnd - 1] === 10) dataEnd--;
+    if (dataEnd > dataStart && bytes[dataEnd - 1] === 13) dataEnd--;
+    pos = eIdx + 9;
+
+    const compLen = dataEnd - dataStart;
+    if (compLen <= 0 || compLen > MAX_SINGLE_COMPRESSED) continue;
+
+    // Inspeksi kamus objek tepat sebelum keyword `stream` (maks 500 byte)
+    const headerSlice = latin.slice(Math.max(0, sIdx - 500), sIdx);
+    if (
+      /\/Subtype\s*\/Image\b/i.test(headerSlice) ||
+      /\/(?:DCTDecode|JPXDecode|JBIG2Decode|CCITTFaxDecode)\b/i.test(headerSlice) ||
+      /\/Type\s*\/XRef\b/i.test(headerSlice) ||
+      /\/Length1\s+\d+/.test(headerSlice)
+    ) {
+      continue; // Lewati gambar & font TrueType biner!
+    }
+
+    const objMatch = headerSlice.match(/(\d+)\s+0\s+obj\b(?![\s\S]*\d+\s+0\s+obj\b)/);
+    const objNum = objMatch ? objMatch[1] : "";
+    const isFlate = /\/FlateDecode\b/.test(headerSlice);
+    const isObjStm = /\/Type\s*\/ObjStm\b/.test(headerSlice);
+    const streamSlice = bytes.subarray(dataStart, dataEnd);
+
+    let decodedBytes = null;
+    if (isFlate) {
+      decodedBytes = await inflatePdfStreamBounded(streamSlice, "deflate", 512 * 1024);
+      if (!decodedBytes) {
+        decodedBytes = await inflatePdfStreamBounded(streamSlice, "deflate-raw", 512 * 1024);
+      }
+    } else if (!/\/Filter\b/.test(headerSlice)) {
+      decodedBytes = streamSlice;
+    }
+
+    if (!decodedBytes || decodedBytes.byteLength === 0) continue;
+    totalDecompressed += decodedBytes.byteLength;
+    const textStr = new TextDecoder("latin1").decode(decodedBytes);
+
+    if (isObjStm) {
+      // Ambil referensi /Font dan /ToUnicode yang mungkin terkompresi di dalam PDF 1.5+ ObjStm
+      scanFontMappings(textStr);
+      continue;
+    }
+
+    rawStreams.push({ objNum, text: textStr });
+  }
+
+  // Pass 1: Parse seluruh ToUnicode CMap yang ditemukan di PDF
+  const cmapByObj = new Map();
+  const mergedMap = new Map();
+  const mergedWidths = new Set();
+
+  for (const s of rawStreams) {
+    if (s.text.includes("begincmap") && (s.text.includes("beginbfchar") || s.text.includes("beginbfrange"))) {
+      const parsed = parsePdfToUnicodeCMap(s.text);
+      if (parsed.map.size > 0) {
+        if (s.objNum) cmapByObj.set(s.objNum, parsed);
+        for (const [k, v] of parsed.map.entries()) {
+          if (!mergedMap.has(k)) mergedMap.set(k, v);
+        }
+        for (const w of parsed.widths) mergedWidths.add(w);
+      }
+    }
+  }
+
+  const fontCmaps = new Map();
+  for (const [fontName, fontObj] of fontNameToObj.entries()) {
+    const cmapObj = fontObjToCmapObj.get(fontObj);
+    if (cmapObj && cmapByObj.has(cmapObj)) {
+      fontCmaps.set(fontName, cmapByObj.get(cmapObj));
+    }
+  }
+  const globalCmap = {
+    map: mergedMap,
+    widths: Array.from(mergedWidths).sort((a, b) => b - a)
+  };
+
+  // Pass 2: Ekstrak teks dari seluruh content stream
+  const extractedParts = [];
+  for (const s of rawStreams) {
+    const part = extractTextFromPdfContentStream(s.text, fontCmaps, globalCmap);
+    const trimmed = part
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n[ \t]+/g, "\n")
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    if (trimmed.length >= 4) extractedParts.push(trimmed);
+  }
+
+  return extractedParts
+    .join("\n\n")
+    .replace(/\u0000/g, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 /**
  * Memecah teks panjang menjadi potongan (chunk) teratur dengan overlap agar konteks antar-bagian terjaga.
  */
@@ -990,14 +1586,44 @@ async function extractSourceFromTelegramMessage(env, message) {
       return { title, sourceType: officeExt, rawText };
     }
 
-    // D. PDF via Gemini Multimodal
+    // D. PDF: Prioritas 1 = Ekstraksi Native Pure-JS (instan <50ms, 0 token, anti-timeout!)
+    //         Prioritas 2 = Gemini OCR (Files API binary upload, thinking OFF, timeout 42s) khusus PDF hasil scan gambar
     if (ext === "pdf" || mime === "application/pdf") {
+      try {
+        const nativeText = await extractTextFromPdfBytes(bytes);
+        if (isReadableExtractedPdfText(nativeText, bytes.byteLength)) {
+          return {
+            title,
+            sourceType: "pdf",
+            rawText: nativeText,
+            methodLabel: "⚡ Ekstraksi PDF Langsung (Instan)"
+          };
+        }
+      } catch (nativeErr) {
+        console.warn("Native PDF extraction skipped, falling back to Gemini OCR:", nativeErr?.message || nativeErr);
+      }
+
+      const scannedPdfPrompt = [
+        "Dokumen PDF ini adalah hasil scan/gambar. Ekstrak seluruh informasi dan isi penting secara akurat, terstruktur, dan padat dalam teks polos Bahasa Indonesia.",
+        "Pertahankan nomor keputusan/surat, judul bab/pasal, ketentuan, syarat, tanggal, nominal, daftar poin, dan isi tabel (pakai tanda | antar kolom).",
+        "Abaikan kop/header/footer halaman yang berulang dan dekorasi. Jangan mengarang fakta di luar dokumen."
+      ].join(" ");
+
       const extracted = await askGemini(env, {
-        prompt: PDF_OCR_EXTRACTION_PROMPT,
-        media: { bytes, mimeType: "application/pdf" },
-        tier: "standard"
+        prompt: scannedPdfPrompt,
+        media: { bytes, mimeType: "application/pdf", fileName },
+        tier: "standard",
+        timeoutMs: 42000,
+        budgetMs: 52000,
+        disableThinking: true,
+        maxOutputTokens: 8192
       });
-      return { title, sourceType: "pdf", rawText: extracted };
+      return {
+        title,
+        sourceType: "pdf",
+        rawText: extracted,
+        methodLabel: "🤖 OCR AI Gemini (PDF Scan)"
+      };
     }
 
     // E. Gambar dikirim sebagai file (JPG/PNG/WEBP) via Gemini Vision OCR
@@ -1006,9 +1632,13 @@ async function extractSourceFromTelegramMessage(env, message) {
       const extracted = await askGemini(env, {
         prompt: PDF_OCR_EXTRACTION_PROMPT,
         media: { bytes, mimeType: imgMime },
-        tier: "standard"
+        tier: "standard",
+        timeoutMs: 30000,
+        budgetMs: 42000,
+        disableThinking: true,
+        maxOutputTokens: 4096
       });
-      return { title, sourceType: "image", rawText: extracted };
+      return { title, sourceType: "image", rawText: extracted, methodLabel: "🤖 OCR AI Gambar" };
     }
 
     throw new Error(
@@ -1027,13 +1657,18 @@ async function extractSourceFromTelegramMessage(env, message) {
     const extracted = await askGemini(env, {
       prompt: PDF_OCR_EXTRACTION_PROMPT,
       media: { bytes, mimeType: "image/jpeg" },
-      tier: "standard"
+      tier: "standard",
+      timeoutMs: 30000,
+      budgetMs: 42000,
+      disableThinking: true,
+      maxOutputTokens: 4096
     });
     const stamp = new Date().toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit", hour12: false });
     return {
       title: caption || `Foto Dokumen (${stamp} WIB)`,
       sourceType: "image",
-      rawText: extracted
+      rawText: extracted,
+      methodLabel: "🤖 OCR AI Foto"
     };
   }
 
@@ -1678,6 +2313,9 @@ export async function handleNotebookAdminInput(env, chatId, userId, adminState, 
       let receipt = `✅ *Materi Berhasil Diindeks!*\n\n`;
       receipt += `${meta.icon} *${escapeMd(saved.title)}*\n`;
       receipt += `📚 Ruang: *${escapeMd(nb.title)}*\n`;
+      if (extracted.methodLabel) {
+        receipt += `⚙️ Metode: ${escapeMd(extracted.methodLabel)}\n`;
+      }
       receipt += `📊 Terindeks: *${saved.chunk_count} bagian* (${formatNumber(saved.char_count)} huruf)\n`;
       if (saved.wasTruncated) {
         receipt += `⚠️ _Dokumen sangat panjang — ${MAX_CHUNKS_PER_SOURCE} bagian pertama disimpan agar pencarian tetap cepat._\n`;
@@ -1695,8 +2333,13 @@ export async function handleNotebookAdminInput(env, chatId, userId, adminState, 
         }
       });
     } catch (err) {
+      const errMsg = String(err?.message || err);
+      const isTimeoutErr = /timeout|batas waktu|aborted/i.test(errMsg);
+      const tip = isTimeoutErr
+        ? "\n\n💡 Tip untuk PDF scan berukuran besar: coba kirim ulang sekali lagi, atau pecah PDF menjadi beberapa bagian (maks 10-15 halaman per file) / kirim foto halaman pentingnya."
+        : "\n\nKirim ulang file/teks lain, atau klik tombol di bawah.";
       await sendText(env, chatId,
-        `❌ Gagal mengindeks materi: ${err?.message || err}\n\nKirim ulang file/teks lain, atau klik tombol di bawah.`,
+        `❌ Gagal mengindeks materi: ${errMsg}${tip}`,
         {
           reply_markup: {
             inline_keyboard: [[{ text: "📚 Buka Ruang Materi", callback_data: `nb_view_${nbId}` }]]
