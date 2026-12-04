@@ -80,7 +80,8 @@ import {
   handleWebFormsAdminInput,
   handleWebFormsCommand,
   handlePublicFormPageRoute,
-  handlePublicFormSubmitRoute
+  handlePublicFormSubmitRoute,
+  handleWebFormPortalApiRoute
 } from "./lib/web_forms.js";
 
 const json = (data, status = 200) =>
@@ -20513,6 +20514,10 @@ export default {
     if (url.pathname.startsWith("/f/") && request.method === "GET") {
       const formPageResp = await handlePublicFormPageRoute(request, env, url.pathname, url.origin);
       if (formPageResp) return formPageResp;
+    }
+    if (url.pathname.startsWith("/api/forms/") && url.pathname.includes("/portal/")) {
+      const portalApiResp = await handleWebFormPortalApiRoute(request, env, url.pathname, url);
+      if (portalApiResp) return portalApiResp;
     }
     if (url.pathname.startsWith("/api/forms/") && request.method === "POST") {
       const formSubmitResp = await handlePublicFormSubmitRoute(request, env, ctx, url.pathname, {

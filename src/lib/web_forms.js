@@ -10,6 +10,15 @@
 
 import { sendText, answerCallback, sendDocument, sendPhoto } from "./telegram.js";
 import { askGemini } from "./gemini.js";
+import {
+  getFormPortalConfig,
+  deleteFormPortalConfig,
+  isPortalExpired,
+  handleFormPortalCallback,
+  handleFormPortalAdminInput,
+  handleClientPortalPageRoute,
+  handleClientPortalApiRoute
+} from "./web_forms_portal.js";
 
 export const FORM_THEMES = [
   { key: "blue", name: "Biru Modern", hex: "#2563eb", dark: "#1d4ed8", soft: "#eff6ff" },
@@ -385,6 +394,7 @@ export async function deleteWebForm(env, formId) {
   await ensureWebFormsTables(env);
   if (!env?.DB || !formId) return false;
   await env.DB.prepare("DELETE FROM web_form_entries WHERE form_id = ?").bind(String(formId)).run().catch(() => {});
+  await deleteFormPortalConfig(env, String(formId));
   await env.DB.prepare("DELETE FROM web_forms WHERE id = ?").bind(String(formId)).run();
   return true;
 }
@@ -572,6 +582,10 @@ export async function sendWebFormDetail(env, chatId, form, workerOrigin) {
   const formUrl = `${origin}/f/${form.slug}`;
   const qrPosterUrl = `${origin}/f/${form.slug}/qr`;
   const theme = getThemeByHex(form.accent_color);
+  const portal = await getFormPortalConfig(env, form.id);
+  const portalStatus = !portal.enabled
+    ? "⚪ Nonaktif"
+    : (isPortalExpired(portal) ? "⏰ Kedaluwarsa" : `🟢 Aktif (PIN: \`${escapeMd(portal.pinHint)}\`)`);
   const quotaStr = form.max_entries > 0 ? `${form.entry_count} / ${form.max_entries} pendaftar` : `${form.entry_count} isian (tanpa batas)`;
   const fieldPreview = (form.fields || [])
     .map((f, i) => `  ${i + 1}. ${escapeMd(f.label)}${f.required ? " (wajib)" : " (opsional)"}`)
@@ -583,6 +597,7 @@ export async function sendWebFormDetail(env, chatId, form, workerOrigin) {
     `• 📌 *Status:* ${form.is_open ? "🟢 *BUKA* (Menerima isian)" : "🔴 *DITUTUP*"}\n` +
     `• 📊 *Total Data:* *${quotaStr}*\n` +
     `• 🔗 *Link Publik:* ${formUrl}\n` +
+    `• 💼 *Portal Klien:* ${portalStatus}\n` +
     `• 🎨 *Tema:* ${theme.name}\n` +
     `• 🔔 *Notif Telegram:* ${form.notify_tg ? "✅ Aktif" : "⚪ Nonaktif"}\n` +
     `• 💬 *Notif WhatsApp:* \`${escapeMd(form.notify_wa_phone || "Nonaktif")}\`\n\n` +
@@ -592,6 +607,9 @@ export async function sendWebFormDetail(env, chatId, form, workerOrigin) {
     [
       { text: "🔗 Buka Formulir Web", url: formUrl },
       { text: "📱 Poster QR Cetak", url: qrPosterUrl }
+    ],
+    [
+      { text: `💼 Portal Klien (${portal.enabled ? "Aktif" : "Atur"})`, callback_data: `wf_pt_${form.id}` }
     ],
     [
       { text: `📊 Lihat Data (${form.entry_count})`, callback_data: `wf_ent_${form.id}_0` },
@@ -1022,6 +1040,10 @@ export async function handleWebFormsCallback(env, query, chatId, admin, workerOr
     return true;
   }
 
+  if (data.startsWith("wf_pt_")) {
+    return await handleFormPortalCallback(env, query, chatId, userId, data, origin, getWebFormById);
+  }
+
   return false;
 }
 
@@ -1031,6 +1053,10 @@ export async function handleWebFormsCallback(env, query, chatId, admin, workerOr
 export async function handleWebFormsAdminInput(env, chatId, userId, adminState, rawText, workerOrigin) {
   const text = String(rawText || "").trim();
   const origin = String(workerOrigin || "https://multimedia-ai-bot.info-sakahayang.workers.dev").replace(/\/+$/, "");
+
+  if (await handleFormPortalAdminInput(env, chatId, adminState, text, origin, getWebFormById)) {
+    return;
+  }
 
   if (adminState === "awaiting_wf_ai") {
     if (text.length < 4) {
@@ -1411,9 +1437,13 @@ export function renderFormQrPosterHtml(form, workerOrigin, appName = "Multimedia
 }
 
 /**
- * Handler HTTP GET /f/<slug> dan GET /f/<slug>/qr
+ * Handler HTTP GET /f/<slug>, GET /f/<slug>/qr, dan GET /f/<slug>/portal
  */
 export async function handlePublicFormPageRoute(request, env, pathname, workerOrigin) {
+  const portalMatch = pathname.match(/^\/f\/([a-z0-9_-]{1,64})\/portal\/?$/i);
+  if (portalMatch) {
+    return await handleClientPortalPageRoute(request, env, portalMatch[1].toLowerCase(), workerOrigin, getWebFormBySlug);
+  }
   const match = pathname.match(/^\/f\/([a-z0-9_-]{1,64})(\/qr)?\/?$/i);
   if (!match) return null;
   const slug = match[1].toLowerCase();
@@ -1425,13 +1455,24 @@ export async function handlePublicFormPageRoute(request, env, pathname, workerOr
       { status: 404, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } }
     );
   }
-  const appName = env?.APP_NAME || "Multimediatama Ai Bot";
+  const portal = await getFormPortalConfig(env, form.id);
+  const appName = (portal?.clientName || "").trim() || env?.APP_NAME || "Multimediatama Ai Bot";
   const html = isQr
     ? renderFormQrPosterHtml(form, workerOrigin, appName)
     : renderPublicFormHtml(form, workerOrigin, appName);
   return new Response(html, {
     status: 200,
     headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }
+  });
+}
+
+/**
+ * Handler HTTP API Portal Klien (/api/forms/<slug>/portal/*)
+ */
+export async function handleWebFormPortalApiRoute(request, env, pathname, url) {
+  return await handleClientPortalApiRoute(request, env, pathname, url, {
+    getFormBySlugFn: getWebFormBySlug,
+    buildCsvFn: buildFormEntriesCsv
   });
 }
 
