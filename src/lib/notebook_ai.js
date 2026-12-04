@@ -45,6 +45,7 @@ const SOURCE_TYPE_META = {
   pptx: { icon: "📙", label: "PPT" },
   text: { icon: "📄", label: "Teks" },
   image: { icon: "🖼️", label: "Foto/OCR" },
+  youtube: { icon: "📺", label: "YouTube" },
   url: { icon: "🌐", label: "Web" },
   note: { icon: "📝", label: "Catatan" }
 };
@@ -1487,21 +1488,185 @@ const PDF_OCR_EXTRACTION_PROMPT = [
   "Jangan meringkas, jangan menambahkan opini, jangan mengarang teks yang tidak terbaca. Jika halaman berisi formulir atau surat, tulis semua informasi penting secara utuh."
 ].join(" ");
 
-async function fetchPublicUrlSource(url, customTitle = "") {
+/**
+ * Ekstrak 11-karakter ID video YouTube dari berbagai format link YouTube (watch, youtu.be, shorts, live, embed).
+ */
+export function extractYouTubeVideoId(urlStr) {
+  let parsed;
+  try {
+    parsed = new URL(String(urlStr || "").trim());
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+  let candidate = "";
+
+  if (host === "youtu.be") {
+    candidate = parsed.pathname.split("/").filter(Boolean)[0] || "";
+  } else if (host === "youtube.com" || host === "m.youtube.com" || host === "music.youtube.com" || host === "youtube-nocookie.com") {
+    const pathParts = parsed.pathname.split("/").filter(Boolean);
+    if (parsed.pathname === "/watch") {
+      candidate = parsed.searchParams.get("v") || "";
+    } else if (["shorts", "live", "embed", "v"].includes(pathParts[0])) {
+      candidate = pathParts[1] || "";
+    }
+  } else {
+    return null;
+  }
+
+  return /^[A-Za-z0-9_-]{11}$/.test(candidate) ? candidate : null;
+}
+
+/**
+ * Konversi tautan publik Google Docs / Sheets / Slides ke endpoint ekspor teks/CSV resmi.
+ */
+export function resolveGoogleDocsExportUrl(urlStr) {
+  let parsed;
+  try {
+    parsed = new URL(String(urlStr || "").trim());
+  } catch {
+    return null;
+  }
+  if (parsed.hostname.toLowerCase() !== "docs.google.com") return null;
+
+  const docMatch = parsed.pathname.match(/^\/document\/d\/([A-Za-z0-9_-]+)/);
+  if (docMatch) return { exportUrl: `https://docs.google.com/document/d/${docMatch[1]}/export?format=txt`, label: "Google Docs" };
+
+  const sheetMatch = parsed.pathname.match(/^\/spreadsheets\/d\/([A-Za-z0-9_-]+)/);
+  if (sheetMatch) return { exportUrl: `https://docs.google.com/spreadsheets/d/${sheetMatch[1]}/export?format=csv`, label: "Google Sheets" };
+
+  const slideMatch = parsed.pathname.match(/^\/presentation\/d\/([A-Za-z0-9_-]+)/);
+  if (slideMatch) return { exportUrl: `https://docs.google.com/presentation/d/${slideMatch[1]}/export?format=txt`, label: "Google Slides" };
+
+  return null;
+}
+
+async function fetchYouTubeOEmbedMeta(canonicalUrl) {
+  try {
+    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`;
+    const res = await fetch(oembedUrl, { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    if (!data?.title) return null;
+    return {
+      title: String(data.title).trim(),
+      author: String(data.author_name || "").trim()
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function extractYouTubeVideoSource(env, videoId, customTitle = "") {
+  const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const meta = await fetchYouTubeOEmbedMeta(canonicalUrl);
+  const resolvedTitle = customTitle
+    || (meta?.title ? (meta.author ? `${meta.title} (${meta.author})` : meta.title) : `Video YouTube (${videoId})`);
+
+  const ytPrompt = [
+    "Analisis video YouTube ini secara menyeluruh untuk diindeks sebagai materi belajar/referensi (NotebookLM).",
+    "Tulis catatan materi yang lengkap, terstruktur, dan akurat dalam teks polos Bahasa Indonesia mencakup:",
+    "1. Topik utama, narasumber/instansi (jika disebut), dan tujuan pembahasan.",
+    "2. Seluruh poin penting yang disampaikan secara lisan maupun teks/grafik/diagram yang tampil di layar (sertakan perkiraan timestamp [MM:SS] pada tiap bagian utama).",
+    "3. Data, angka, persentase, syarat, jadwal, langkah-langkah, atau peraturan yang dibahas di video.",
+    "Jangan mengarang fakta di luar isi video. Tulis rapi agar mudah dicari dan disitasi."
+  ].join("\n");
+
+  const extracted = await askGemini(env, {
+    prompt: ytPrompt,
+    media: { fileUri: canonicalUrl },
+    tier: "standard",
+    timeoutMs: 42000,
+    budgetMs: 52000,
+    disableThinking: true,
+    maxOutputTokens: 8192
+  });
+
+  const headerPrefix = [
+    `Judul Video: ${resolvedTitle}`,
+    `Tautan: ${canonicalUrl}`,
+    ""
+  ].join("\n");
+
+  return {
+    title: truncateText(resolvedTitle, 85),
+    sourceType: "youtube",
+    rawText: `${headerPrefix}${extracted}`.trim(),
+    methodLabel: "📺 Analisis Video YouTube (Gemini Native)"
+  };
+}
+
+async function extractPdfBytesWithFallback(env, bytes, title, fileName = "dokumen.pdf") {
+  try {
+    const nativeText = await extractTextFromPdfBytes(bytes);
+    if (isReadableExtractedPdfText(nativeText, bytes.byteLength)) {
+      return {
+        title,
+        sourceType: "pdf",
+        rawText: nativeText,
+        methodLabel: "⚡ Ekstraksi PDF Langsung (Instan)"
+      };
+    }
+  } catch (nativeErr) {
+    console.warn("Native PDF extraction skipped, falling back to Gemini OCR:", nativeErr?.message || nativeErr);
+  }
+
+  const scannedPdfPrompt = [
+    "Dokumen PDF ini adalah hasil scan/gambar. Ekstrak seluruh informasi dan isi penting secara akurat, terstruktur, dan padat dalam teks polos Bahasa Indonesia.",
+    "Pertahankan nomor keputusan/surat, judul bab/pasal, ketentuan, syarat, tanggal, nominal, daftar poin, dan isi tabel (pakai tanda | antar kolom).",
+    "Abaikan kop/header/footer halaman yang berulang dan dekorasi. Jangan mengarang fakta di luar dokumen."
+  ].join(" ");
+
+  const extracted = await askGemini(env, {
+    prompt: scannedPdfPrompt,
+    media: { bytes, mimeType: "application/pdf", fileName },
+    tier: "standard",
+    timeoutMs: 42000,
+    budgetMs: 52000,
+    disableThinking: true,
+    maxOutputTokens: 8192
+  });
+  return {
+    title,
+    sourceType: "pdf",
+    rawText: extracted,
+    methodLabel: "🤖 OCR AI Gemini (PDF Scan)"
+  };
+}
+
+async function fetchPublicUrlSource(env, url, customTitle = "") {
   if (!isSafePublicUrl(url)) {
     throw new Error("URL ditolak demi keamanan. Hanya tautan publik http:// atau https:// yang diperbolehkan.");
   }
 
-  const res = await fetch(url, {
+  // 1. Deteksi tautan YouTube -> analisis langsung via Gemini Native Video Understanding (bebas HTTP 429!)
+  const ytId = extractYouTubeVideoId(url);
+  if (ytId) {
+    return await extractYouTubeVideoSource(env, ytId, customTitle);
+  }
+
+  // 2. Deteksi tautan publik Google Docs / Sheets / Slides -> gunakan URL ekspor teks/CSV resmi
+  const gdoc = resolveGoogleDocsExportUrl(url);
+  const targetUrl = gdoc ? gdoc.exportUrl : url;
+
+  const res = await fetch(targetUrl, {
     method: "GET",
     redirect: "follow",
     headers: {
-      "User-Agent": "MultimediaAIBot-Notebook/1.0 (+https://multimedia-ai-bot.info-sakahayang.workers.dev)"
+      "User-Agent": "Mozilla/5.0 (compatible; MultimediaAIBot-Notebook/1.0; +https://multimedia-ai-bot.info-sakahayang.workers.dev)",
+      "Accept": "text/html,application/xhtml+xml,text/plain,application/pdf,*/*;q=0.8",
+      "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7"
     },
-    signal: AbortSignal.timeout(12000)
+    signal: AbortSignal.timeout(15000)
   });
 
   if (!res.ok) {
+    if (res.status === 429 || res.status === 403) {
+      throw new Error(
+        `Situs membatasi akses otomatis dari server (HTTP ${res.status}).\n` +
+        "💡 Solusi cepat: salin isi teks halaman lalu tempel langsung ke chat ini, atau simpan halaman sebagai PDF lalu unggah."
+      );
+    }
     throw new Error(`Gagal membuka halaman web (HTTP ${res.status}).`);
   }
   if (res.url && !isSafePublicUrl(res.url)) {
@@ -1509,6 +1674,42 @@ async function fetchPublicUrlSource(url, customTitle = "") {
   }
 
   const contentType = String(res.headers.get("content-type") || "").toLowerCase();
+  const parsedUrl = new URL(res.url || targetUrl);
+  const pathExt = getFileExtension(parsedUrl.pathname);
+
+  // 3. Tautan langsung ke file PDF publik
+  if (contentType.includes("application/pdf") || pathExt === "pdf") {
+    const ab = await res.arrayBuffer();
+    if (ab.byteLength > MAX_FILE_BYTES) {
+      throw new Error("Ukuran PDF dari tautan melebihi batas maksimal 10 MB.");
+    }
+    const fileName = decodeURIComponent(parsedUrl.pathname.split("/").pop() || "dokumen.pdf");
+    return await extractPdfBytesWithFallback(env, new Uint8Array(ab), customTitle || fileName, fileName);
+  }
+
+  // 4. Tautan langsung ke file Office (.docx, .xlsx, .pptx)
+  if (
+    OFFICE_ZIP_EXTS.has(pathExt) ||
+    contentType.includes("wordprocessingml") ||
+    contentType.includes("spreadsheetml") ||
+    contentType.includes("presentationml")
+  ) {
+    const ab = await res.arrayBuffer();
+    if (ab.byteLength > MAX_FILE_BYTES) {
+      throw new Error("Ukuran dokumen Office dari tautan melebihi batas maksimal 10 MB.");
+    }
+    const officeExt = OFFICE_ZIP_EXTS.has(pathExt)
+      ? pathExt
+      : (contentType.includes("spreadsheetml") ? "xlsx" : contentType.includes("presentationml") ? "pptx" : "docx");
+    const rawText = await extractTextFromZipOffice(new Uint8Array(ab), officeExt);
+    const fileName = decodeURIComponent(parsedUrl.pathname.split("/").pop() || `dokumen.${officeExt}`);
+    return {
+      title: truncateText(customTitle || fileName, 85),
+      sourceType: officeExt,
+      rawText
+    };
+  }
+
   if (
     !contentType.includes("text/") &&
     !contentType.includes("json") &&
@@ -1526,13 +1727,16 @@ async function fetchPublicUrlSource(url, customTitle = "") {
     throw new Error("Halaman web tidak memiliki konten teks yang cukup (mungkin membutuhkan login atau JavaScript penuh).");
   }
 
-  const parsedUrl = new URL(res.url || url);
-  const inferredTitle = customTitle || (isHtml ? extractHtmlTitle(rawBody) : "") || `${parsedUrl.hostname}${parsedUrl.pathname !== "/" ? parsedUrl.pathname : ""}`;
+  const inferredTitle = customTitle
+    || (gdoc ? `${gdoc.label} (${parsedUrl.pathname.split("/")[3]?.slice(0, 8) || "dokumen"})` : "")
+    || (isHtml ? extractHtmlTitle(rawBody) : "")
+    || `${parsedUrl.hostname}${parsedUrl.pathname !== "/" ? parsedUrl.pathname : ""}`;
 
   return {
     title: truncateText(inferredTitle, 85),
     sourceType: "url",
-    rawText: extracted
+    rawText: extracted,
+    methodLabel: gdoc ? `🌐 Ekspor ${gdoc.label}` : "🌐 Ekstraksi Halaman Web"
   };
 }
 
@@ -1586,44 +1790,9 @@ async function extractSourceFromTelegramMessage(env, message) {
       return { title, sourceType: officeExt, rawText };
     }
 
-    // D. PDF: Prioritas 1 = Ekstraksi Native Pure-JS (instan <50ms, 0 token, anti-timeout!)
-    //         Prioritas 2 = Gemini OCR (Files API binary upload, thinking OFF, timeout 42s) khusus PDF hasil scan gambar
+    // D. PDF: Prioritas 1 = Ekstraksi Native Pure-JS, Prioritas 2 = Gemini Files API OCR
     if (ext === "pdf" || mime === "application/pdf") {
-      try {
-        const nativeText = await extractTextFromPdfBytes(bytes);
-        if (isReadableExtractedPdfText(nativeText, bytes.byteLength)) {
-          return {
-            title,
-            sourceType: "pdf",
-            rawText: nativeText,
-            methodLabel: "⚡ Ekstraksi PDF Langsung (Instan)"
-          };
-        }
-      } catch (nativeErr) {
-        console.warn("Native PDF extraction skipped, falling back to Gemini OCR:", nativeErr?.message || nativeErr);
-      }
-
-      const scannedPdfPrompt = [
-        "Dokumen PDF ini adalah hasil scan/gambar. Ekstrak seluruh informasi dan isi penting secara akurat, terstruktur, dan padat dalam teks polos Bahasa Indonesia.",
-        "Pertahankan nomor keputusan/surat, judul bab/pasal, ketentuan, syarat, tanggal, nominal, daftar poin, dan isi tabel (pakai tanda | antar kolom).",
-        "Abaikan kop/header/footer halaman yang berulang dan dekorasi. Jangan mengarang fakta di luar dokumen."
-      ].join(" ");
-
-      const extracted = await askGemini(env, {
-        prompt: scannedPdfPrompt,
-        media: { bytes, mimeType: "application/pdf", fileName },
-        tier: "standard",
-        timeoutMs: 42000,
-        budgetMs: 52000,
-        disableThinking: true,
-        maxOutputTokens: 8192
-      });
-      return {
-        title,
-        sourceType: "pdf",
-        rawText: extracted,
-        methodLabel: "🤖 OCR AI Gemini (PDF Scan)"
-      };
+      return await extractPdfBytesWithFallback(env, bytes, title, fileName);
     }
 
     // E. Gambar dikirim sebagai file (JPG/PNG/WEBP) via Gemini Vision OCR
@@ -1642,7 +1811,7 @@ async function extractSourceFromTelegramMessage(env, message) {
     }
 
     throw new Error(
-      `Format berkas "${fileName}" belum didukung untuk ekstraksi materi.\nFormat yang didukung: PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), TXT/MD/CSV/JSON/HTML, Foto Dokumen, Link Web, atau Teks Tempel.`
+      `Format berkas "${fileName}" belum didukung untuk ekstraksi materi.\nFormat yang didukung: PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), TXT/MD/CSV/JSON/HTML, Foto Dokumen, Video YouTube, Link Web, atau Teks Tempel.`
     );
   }
 
@@ -1672,10 +1841,19 @@ async function extractSourceFromTelegramMessage(env, message) {
     };
   }
 
-  // 3. Tautan Web publik (https://... atau https://... | Judul)
+  // 3. Tautan Web publik / YouTube / Google Docs / PDF URL (`https://...` atau `https://... | Judul`)
   const urlMatch = text.match(/^(https?:\/\/\S+)(?:\s*\|\s*(.+))?$/i);
   if (urlMatch) {
-    return await fetchPublicUrlSource(urlMatch[1], (urlMatch[2] || "").trim());
+    return await fetchPublicUrlSource(env, urlMatch[1], (urlMatch[2] || "").trim());
+  }
+
+  // 3b. Pesan bagikan singkat (<= 240 huruf) yang menyertakan tautan YouTube (mis. dari tombol Share YouTube)
+  if (text.length <= 240) {
+    const embeddedUrlMatch = text.match(/https?:\/\/\S+/i);
+    if (embeddedUrlMatch && extractYouTubeVideoId(embeddedUrlMatch[0])) {
+      const cleanedCaption = text.replace(embeddedUrlMatch[0], "").replace(/^[\s\-:|]+|[\s\-:|]+$/g, "").trim();
+      return await fetchPublicUrlSource(env, embeddedUrlMatch[0], cleanedCaption);
+    }
   }
 
   // 4. Catatan / Teks tempel langsung
@@ -1696,7 +1874,7 @@ async function extractSourceFromTelegramMessage(env, message) {
     return { title: title || "Catatan Materi", sourceType: "note", rawText: body };
   }
 
-  throw new Error("Kirim dokumen (PDF/Word/Excel/PPT/TXT), foto halaman dokumen, link web (https://...), atau tempel teks materi minimal 20 karakter.");
+  throw new Error("Kirim dokumen (PDF/Word/Excel/PPT/TXT), foto halaman dokumen, link YouTube/Web (https://...), atau tempel teks materi minimal 20 karakter.");
 }
 
 /* ============================================================================
@@ -2085,7 +2263,8 @@ export async function handleNotebookCallback(env, query, chatId, admin) {
       "• 📘 *Microsoft Office* (`.docx`, `.xlsx`, `.pptx`)\n" +
       "• 📄 *File Teks/Data* (`.txt`, `.md`, `.csv`, `.json`, `.html`)\n" +
       "• 🖼️ *Foto Halaman Dokumen* (otomatis di-OCR AI)\n" +
-      "• 🌐 *Link Halaman Web* (`https://...` atau `https://... | Judul`)\n" +
+      "• 📺 *Video YouTube* (`https://youtu.be/...` atau `youtube.com/watch?v=...`)\n" +
+      "• 🌐 *Link Web / Google Docs / PDF URL* (`https://...` atau `https://... | Judul`)\n" +
       "• 📝 *Tempel Teks Langsung* (`Judul | Isi materi...` atau tempel langsung)\n\n" +
       "_Jika sudah selesai mengunggah, klik tombol di bawah atau ketik_ `/selesai`.",
       {

@@ -692,9 +692,11 @@ export async function askGemini(
       : ""
   ].filter(Boolean).join("\n\n");
 
+  const isExternalFileUri = Boolean(media && media.fileUri);
   const isPdfMedia = Boolean(media && String(media.mimeType || "").toLowerCase() === "application/pdf");
+  const isGeminiOnlyMedia = isPdfMedia || isExternalFileUri;
   const mediaByteLen = media?.bytes ? (media.bytes.byteLength || media.bytes.length || 0) : 0;
-  const preferFilesApi = isPdfMedia && mediaByteLen >= 1000000;
+  const preferFilesApi = isPdfMedia && !isExternalFileUri && mediaByteLen >= 1000000;
 
   const baseParts = [
     {
@@ -704,7 +706,7 @@ export async function askGemini(
 
   let cachedInlineMediaPart = null;
   const getInlineMediaPart = () => {
-    if (!media) return null;
+    if (!media || !media.bytes) return null;
     if (!cachedInlineMediaPart) {
       cachedInlineMediaPart = {
         inlineData: {
@@ -754,11 +756,18 @@ export async function askGemini(
     if (fileDataObj) {
       reqParts.push({
         fileData: {
-          mimeType: fileDataObj.mimeType || media?.mimeType || "application/pdf",
+          ...(fileDataObj.mimeType || media?.mimeType ? { mimeType: fileDataObj.mimeType || media.mimeType } : {}),
           fileUri: fileDataObj.uri
         }
       });
-    } else if (media) {
+    } else if (media?.fileUri) {
+      reqParts.push({
+        fileData: {
+          ...(media.mimeType ? { mimeType: media.mimeType } : {}),
+          fileUri: media.fileUri
+        }
+      });
+    } else if (media?.bytes) {
       reqParts.push(getInlineMediaPart());
     }
     return [
@@ -836,7 +845,7 @@ export async function askGemini(
   const startedAt = Date.now();
   const MAX_TOTAL_BUDGET_MS = Number(customBudgetMs) > 0
     ? Number(customBudgetMs)
-    : (isPdfMedia ? 48000 : 28000);
+    : (isGeminiOnlyMedia ? 48000 : 28000);
   let lastError;
   let healthDirty = false;
   let attempts = 0;
@@ -853,8 +862,8 @@ export async function askGemini(
     const pushModel = (m) => {
       const clean = String(m || "").trim().replace(/^models\//, "");
       if (!clean || candidateModels.includes(clean) || shortCooldownModels.includes(clean)) return;
-      // Model Gemma tidak mendukung lampiran application/pdf; lewati agar tidak membuang budget timeout
-      if (isPdfMedia && /^gemma-/i.test(clean)) return;
+      // Model Gemma tidak mendukung lampiran PDF atau URL video YouTube; lewati agar tidak membuang budget timeout
+      if (isGeminiOnlyMedia && /^gemma-/i.test(clean)) return;
       const until = getBadUntil(clean);
       if (until > nowTs) {
         // Hanya model dengan cooldown pendek (<= 10 menit, mis. rate limit per menit) yang layak dicoba ulang;
@@ -976,7 +985,7 @@ export async function askGemini(
       if ((Date.now() - startedAt) < discoverCutoff && !(lastError && isAuthError(lastError))) {
         const discovered = await discoverGeminiModels(activeKey);
         const freshModels = discovered
-          .filter(m => !triedModels.has(m) && getBadUntil(m) <= Date.now() && (!isPdfMedia || !/^gemma-/i.test(m)))
+          .filter(m => !triedModels.has(m) && getBadUntil(m) <= Date.now() && (!isGeminiOnlyMedia || !/^gemma-/i.test(m)))
           .slice(0, 4);
         if (freshModels.length > 0) {
           console.warn(`Static models failed on key#${kIdx + 1}. Trying discovered models: ${freshModels.join(", ")}`);
