@@ -14,11 +14,22 @@ import {
   getFormPortalConfig,
   deleteFormPortalConfig,
   isPortalExpired,
+  verifyPortalRequestAuth,
   handleFormPortalCallback,
   handleFormPortalAdminInput,
   handleClientPortalPageRoute,
   handleClientPortalApiRoute
 } from "./web_forms_portal.js";
+import {
+  MAX_FORM_FILE_BYTES,
+  isFormFileDescriptor,
+  formatFormFieldValueText,
+  formatFormFieldValueCsv,
+  ensureWebFormFilesTable,
+  deleteFormFilesByForm,
+  storeUploadedFormFile,
+  handleWebFormFileDownload
+} from "./web_forms_files.js";
 
 export const FORM_THEMES = [
   { key: "blue", name: "Biru Modern", hex: "#2563eb", dark: "#1d4ed8", soft: "#eff6ff" },
@@ -75,7 +86,8 @@ export const FORM_TEMPLATES = {
       { key: "whatsapp", label: "No. WhatsApp", type: "tel", required: true, placeholder: "08xxxxxxxxxx" },
       { key: "jenis", label: "Jenis Layanan", type: "select", required: true, options: ["Pembuatan Dokumen / Surat", "Layanan IT / Komputer", "Desain / Multimedia", "Konsultasi / Lainnya"] },
       { key: "tanggal", label: "Target Tanggal Dibutuhkan", type: "date", required: false, placeholder: "" },
-      { key: "rincian", label: "Rincian Kebutuhan", type: "textarea", required: true, placeholder: "Jelaskan secara singkat apa yang dibutuhkan" }
+      { key: "rincian", label: "Rincian Kebutuhan", type: "textarea", required: true, placeholder: "Jelaskan secara singkat apa yang dibutuhkan" },
+      { key: "lampiran", label: "Lampiran File Pendukung", type: "file", required: false, placeholder: "" }
     ]
   },
   survei: {
@@ -91,6 +103,23 @@ export const FORM_TEMPLATES = {
       { key: "penilaian", label: "Penilaian Layanan", type: "select", required: true, options: ["⭐⭐⭐⭐⭐ Sangat Puas", "⭐⭐⭐⭐ Puas", "⭐⭐⭐ Cukup", "⭐⭐ Kurang Puas", "⭐ Sangat Kurang"] },
       { key: "kelebihan", label: "Hal yang Sudah Baik", type: "textarea", required: false, placeholder: "Apa yang paling Anda sukai?" },
       { key: "saran", label: "Saran & Masukan Perbaikan", type: "textarea", required: true, placeholder: "Tuliskan saran perbaikan untuk kami" }
+    ]
+  },
+  berkas: {
+    key: "berkas",
+    buttonLabel: "📎 Pengumpulan Berkas / File",
+    slugBase: "pengumpulan-berkas",
+    title: "Formulir Pengumpulan Berkas & File",
+    subtitle: "Unggah dokumen, foto, arsip, atau file jenis apapun secara langsung (maks. 20 MB per file).",
+    accentColor: "#2563eb",
+    successMsg: "Terima kasih! Berkas Anda telah berhasil diunggah dan tercatat dengan aman.",
+    fields: [
+      { key: "nama", label: "Nama Lengkap", type: "text", required: true, placeholder: "Masukkan nama lengkap Anda" },
+      { key: "instansi", label: "Asal Instansi / Kelas / Unit", type: "text", required: true, placeholder: "Contoh: Kelas XII / Staf TU / Umum" },
+      { key: "whatsapp", label: "No. WhatsApp", type: "tel", required: true, placeholder: "08xxxxxxxxxx" },
+      { key: "berkas_utama", label: "Upload Berkas Utama", type: "file", required: true, placeholder: "" },
+      { key: "lampiran_tambahan", label: "Lampiran Tambahan", type: "file", required: false, placeholder: "" },
+      { key: "keterangan", label: "Keterangan", type: "textarea", required: false, placeholder: "Catatan tambahan (opsional)" }
     ]
   }
 };
@@ -189,9 +218,15 @@ export function parseFieldsSpec(rawSpec) {
       item = item.replace(/\(opsional\)/ig, "").trim();
     }
 
+    let explicitFile = false;
+    if (/(\[file\]|\(file\))\s*$/i.test(item)) {
+      explicitFile = true;
+      item = item.replace(/(\[file\]|\(file\))\s*$/i, "").trim();
+    }
+
     let options = null;
     const optMatch = item.match(/\(([^()]+)\)\s*$/);
-    if (optMatch && (optMatch[1].includes("/") || optMatch[1].includes("|"))) {
+    if (!explicitFile && optMatch && (optMatch[1].includes("/") || optMatch[1].includes("|"))) {
       options = optMatch[1]
         .split(/[\/|]+/)
         .map(o => o.trim())
@@ -206,8 +241,14 @@ export function parseFieldsSpec(rawSpec) {
     let type = "text";
     let placeholder = `Masukkan ${label.toLowerCase()}`;
 
-    if (options && options.length >= 2) {
+    if (explicitFile) {
+      type = "file";
+      placeholder = "";
+    } else if (options && options.length >= 2) {
       type = "select";
+      placeholder = "";
+    } else if (/\b(file|berkas|dokumen|lampiran|upload|unggah|foto|gambar|cv|ktp|ijazah|bukti|surat|pdf|zip|video|audio|karya|scan|sertifikat)\b/.test(low)) {
+      type = "file";
       placeholder = "";
     } else if (/\b(wa|whatsapp|hp|telepon|telp|phone|no\.?\s*hp|nomor\s*hp)\b/.test(low)) {
       type = "tel";
@@ -243,7 +284,7 @@ export function parseFieldsSpec(rawSpec) {
 
 export function sanitizeFieldList(rawFields) {
   if (!Array.isArray(rawFields)) return [];
-  const allowedTypes = new Set(["text", "tel", "email", "number", "date", "select", "textarea"]);
+  const allowedTypes = new Set(["text", "tel", "email", "number", "date", "select", "textarea", "file"]);
   const used = new Set();
   const out = [];
   for (let i = 0; i < Math.min(rawFields.length, 15); i++) {
@@ -305,6 +346,7 @@ export async function ensureWebFormsTables(env) {
     await env.DB.prepare(
       "CREATE INDEX IF NOT EXISTS idx_wf_entries_form ON web_form_entries(form_id, created_at_ms DESC)"
     ).run().catch(() => {});
+    await ensureWebFormFilesTable(env);
   } catch (e) {
     console.warn("ensureWebFormsTables warning:", e?.message || e);
   }
@@ -394,6 +436,7 @@ export async function deleteWebForm(env, formId) {
   await ensureWebFormsTables(env);
   if (!env?.DB || !formId) return false;
   await env.DB.prepare("DELETE FROM web_form_entries WHERE form_id = ?").bind(String(formId)).run().catch(() => {});
+  await deleteFormFilesByForm(env, String(formId));
   await deleteFormPortalConfig(env, String(formId));
   await env.DB.prepare("DELETE FROM web_forms WHERE id = ?").bind(String(formId)).run();
   return true;
@@ -407,7 +450,7 @@ async function generateFormSpecWithAi(env, userIdea) {
     "Anda adalah perancang formulir web berbahasa Indonesia. " +
     "Berdasarkan permintaan pengguna berikut, kembalikan HANYA JSON valid (tanpa markdown fence, tanpa teks tambahan) dengan struktur:\n" +
     "{\"title\":\"Judul Singkat\",\"subtitle\":\"Deskripsi singkat 1 kalimat\",\"slugBase\":\"slug-pendek\",\"accentColor\":\"#2563eb\",\"successMsg\":\"Pesan terima kasih\",\"fields\":[{\"label\":\"Nama Lengkap\",\"type\":\"text\",\"required\":true,\"placeholder\":\"...\"}]}\n" +
-    "Tipe field yang diperbolehkan hanya: text, tel, email, number, date, select (wajib punya array options minimal 2 item), textarea.\n" +
+    "Tipe field yang diperbolehkan hanya: text, tel, email, number, date, select (wajib punya array options minimal 2 item), textarea, file (untuk unggah file/dokumen/foto/berkas jenis apapun).\n" +
     "Maksimal 10 kolom, gunakan bahasa Indonesia yang sopan dan jelas.\n" +
     "accentColor pilih salah satu: #2563eb, #059669, #4f46e5, #d97706, #e11d48.\n\n" +
     `Permintaan pengguna: ${String(userIdea || "").slice(0, 600)}`;
@@ -436,7 +479,12 @@ async function generateFormSpecWithAi(env, userIdea) {
 
   // Fallback deterministik cerdas jika AI sedang rate-limit
   const cleanTitle = String(userIdea || "Formulir Online").split(/[.,|\n]/)[0].trim().slice(0, 64) || "Formulir Online";
-  const guessedFields = parseFieldsSpec("Nama Lengkap, No. WhatsApp, Asal Instansi / Alamat?, Keterangan / Catatan");
+  const wantsFile = /\b(file|berkas|upload|unggah|lampiran|dokumen|foto|cv|ktp|pdf|bukti)\b/i.test(String(userIdea || ""));
+  const guessedFields = parseFieldsSpec(
+    wantsFile
+      ? "Nama Lengkap, No. WhatsApp, Upload File / Berkas, Keterangan?"
+      : "Nama Lengkap, No. WhatsApp, Asal Instansi / Alamat?, Keterangan / Catatan"
+  );
   return {
     title: cleanTitle,
     subtitle: "Silakan lengkapi formulir di bawah ini dengan benar.",
@@ -470,7 +518,7 @@ export function buildFormEntriesCsv(form, entries) {
       i + 1,
       e.entry_code || "-",
       formatWibDateTime(e.created_at_ms),
-      ...fields.map(f => data[f.key] ?? "")
+      ...fields.map(f => formatFormFieldValueCsv(data[f.key]))
     ];
     lines.push(row.map(csvCell).join(","));
   }
@@ -560,6 +608,9 @@ export async function sendWebFormTemplatesMenu(env, chatId) {
       { text: FORM_TEMPLATES.layanan.buttonLabel, callback_data: "wf_tpl_layanan" },
       { text: FORM_TEMPLATES.survei.buttonLabel, callback_data: "wf_tpl_survei" }
     ],
+    [
+      { text: FORM_TEMPLATES.berkas.buttonLabel, callback_data: "wf_tpl_berkas" }
+    ],
     [{ text: "🔙 Kembali ke Daftar Formulir", callback_data: "menu_admin_forms" }]
   ];
 
@@ -567,8 +618,9 @@ export async function sendWebFormTemplatesMenu(env, chatId) {
     "⚡ *Pilih Template Formulir 1-Klik*\n\n" +
     "• *📖 Buku Tamu Digital:* Nama, Instansi, No. WA, Bertemu Dengan, Keperluan.\n" +
     "• *📋 Pendaftaran Kegiatan:* Nama, Sekolah/Instansi, No. WA, Email, Kategori, Catatan.\n" +
-    "• *🛒 Permintaan Layanan:* Nama, No. WA, Jenis Layanan, Tanggal Target, Rincian.\n" +
-    "• *⭐ Survei Kepuasan:* Nama (opsional), Rating Bintang, Hal Baik, Saran.\n\n" +
+    "• *🛒 Permintaan Layanan:* Nama, No. WA, Jenis Layanan, Tanggal, Rincian, Lampiran File.\n" +
+    "• *⭐ Survei Kepuasan:* Nama (opsional), Rating Bintang, Hal Baik, Saran.\n" +
+    "• *📎 Pengumpulan Berkas / Upload File:* Khusus unggah file jenis apapun (PDF, Office, Foto, Video, ZIP, dll. hingga 20 MB).\n\n" +
     "Semua kolom & pengaturan tetap bisa diubah kapan saja setelah dibuat:",
     {
       parse_mode: "Markdown",
@@ -588,7 +640,7 @@ export async function sendWebFormDetail(env, chatId, form, workerOrigin) {
     : (isPortalExpired(portal) ? "⏰ Kedaluwarsa" : `🟢 Aktif (PIN: \`${escapeMd(portal.pinHint)}\`)`);
   const quotaStr = form.max_entries > 0 ? `${form.entry_count} / ${form.max_entries} pendaftar` : `${form.entry_count} isian (tanpa batas)`;
   const fieldPreview = (form.fields || [])
-    .map((f, i) => `  ${i + 1}. ${escapeMd(f.label)}${f.required ? " (wajib)" : " (opsional)"}`)
+    .map((f, i) => `  ${i + 1}. ${f.type === "file" ? "📎 " : ""}${escapeMd(f.label)}${f.required ? " (wajib)" : " (opsional)"}`)
     .join("\n");
 
   const text =
@@ -620,17 +672,18 @@ export async function sendWebFormDetail(env, chatId, form, workerOrigin) {
       { text: form.is_open ? "🔴 Tutup Form" : "🟢 Buka Form", callback_data: `wf_tog_${form.id}` }
     ],
     [
-      { text: "✏️ Ubah Kolom", callback_data: `wf_ef_${form.id}` },
-      { text: "🔢 Atur Kuota", callback_data: `wf_qt_${form.id}` }
+      { text: "📎 + Kolom File", callback_data: `wf_addf_${form.id}` },
+      { text: "✏️ Ubah Kolom", callback_data: `wf_ef_${form.id}` }
     ],
     [
-      { text: "💬 Notif WA", callback_data: `wf_wa_${form.id}` },
-      { text: "🎨 Warna Tema", callback_data: `wf_thm_${form.id}` }
+      { text: "🔢 Atur Kuota", callback_data: `wf_qt_${form.id}` },
+      { text: "💬 Notif WA", callback_data: `wf_wa_${form.id}` }
     ],
     [
-      { text: "🗑️ Hapus Form", callback_data: `wf_delc_${form.id}` },
-      { text: "📋 Semua Form", callback_data: "menu_admin_forms" }
-    ]
+      { text: "🎨 Warna Tema", callback_data: `wf_thm_${form.id}` },
+      { text: "🗑️ Hapus Form", callback_data: `wf_delc_${form.id}` }
+    ],
+    [{ text: "📋 Semua Form", callback_data: "menu_admin_forms" }]
   ];
 
   await sendText(env, chatId, text, {
@@ -662,9 +715,15 @@ async function sendWebFormEntriesPage(env, chatId, form, page = 0) {
       try { data = JSON.parse(e.data_json || "{}"); } catch {}
       text += `*#${escapeMd(e.entry_code)}* — ${formatWibDateTime(e.created_at_ms)}\n`;
       for (const f of (form.fields || [])) {
-        const val = String(data[f.key] ?? "").trim();
-        if (val) {
-          text += `• ${escapeMd(f.label)}: ${escapeMd(val.slice(0, 140))}\n`;
+        const rawV = data[f.key];
+        if (isFormFileDescriptor(rawV)) {
+          text += `• ${escapeMd(f.label)}: ${escapeMd(formatFormFieldValueText(rawV))}\n`;
+          if (rawV.url) text += `  ⬇️ ${rawV.url}\n`;
+        } else {
+          const val = String(rawV ?? "").trim();
+          if (val) {
+            text += `• ${escapeMd(f.label)}: ${escapeMd(val.slice(0, 140))}\n`;
+          }
         }
       }
       text += "\n";
@@ -773,9 +832,10 @@ export async function handleWebFormsCallback(env, query, chatId, admin, workerOr
       "`Judul | Deskripsi Singkat | Kolom 1, Kolom 2, Kolom 3`\n\n" +
       "*Tips Pintar:*\n" +
       "• Tambahkan `?` di akhir nama kolom jika opsional (misal `Catatan?`)\n" +
-      "• Tambahkan `(Opsi A/Opsi B/Opsi C)` untuk membuat pilihan dropdown\n\n" +
+      "• Tambahkan `(Opsi A/Opsi B/Opsi C)` untuk membuat pilihan dropdown\n" +
+      "• Tambahkan `[file]` atau pakai kata *Upload / File / Berkas / Foto / Lampiran* untuk kolom unggah file jenis apapun (maks. 20 MB)\n\n" +
       "*Contoh:*\n" +
-      "`Pendaftaran Ekskul | Daftar kegiatan ekstrakurikuler semester ini | Nama Siswa, Kelas, No WA, Pilihan Ekskul (Pramuka/Futsal/IT Club/Musik), Alasan?`\n\n" +
+      "`Pengumpulan Tugas | Upload berkas tugas akhir Anda | Nama Siswa, Kelas, No WA, Upload File Tugas, Lampiran Tambahan?`\n\n" +
       "Ketik `/cancel` untuk membatalkan.",
       { parse_mode: "Markdown" }
     );
@@ -897,6 +957,36 @@ export async function handleWebFormsCallback(env, query, chatId, admin, workerOr
     return true;
   }
 
+  if (data.startsWith("wf_addf_")) {
+    const formId = data.slice("wf_addf_".length);
+    const form = await getWebFormById(env, formId);
+    if (!form) {
+      await answerCallback(env, query.id, "Formulir tidak ditemukan", true);
+      return true;
+    }
+    const curFields = Array.isArray(form.fields) ? [...form.fields] : [];
+    if (curFields.length >= 15) {
+      await answerCallback(env, query.id, "Maksimal 15 kolom per formulir", true);
+      return true;
+    }
+    const fileCount = curFields.filter(f => f.type === "file").length;
+    const newLabel = fileCount === 0 ? "Upload File / Lampiran" : `Upload File / Lampiran ${fileCount + 1}`;
+    const used = new Set(curFields.map(f => f.key));
+    curFields.push({
+      key: fieldKeyFromLabel(newLabel, curFields.length, used),
+      label: newLabel,
+      type: "file",
+      required: false,
+      placeholder: ""
+    });
+    await env.DB.prepare("UPDATE web_forms SET fields_json = ? WHERE id = ?")
+      .bind(JSON.stringify(curFields), form.id).run();
+    await answerCallback(env, query.id, `Kolom "${newLabel}" ditambahkan!`);
+    const updated = await getWebFormById(env, form.id);
+    await sendWebFormDetail(env, chatId, updated, origin);
+    return true;
+  }
+
   if (data.startsWith("wf_ef_")) {
     const formId = data.slice("wf_ef_".length);
     const form = await getWebFormById(env, formId);
@@ -909,13 +999,16 @@ export async function handleWebFormsCallback(env, query, chatId, admin, workerOr
     ).bind(`admin_state_${userId}`, `awaiting_wf_fields_${form.id}`).run();
     await answerCallback(env, query.id, "Ketik daftar kolom baru...");
     const curCols = (form.fields || []).map(f => {
-      const opts = f.type === "select" && f.options ? ` (${f.options.join("/")})` : "";
+      const opts = f.type === "select" && f.options ? ` (${f.options.join("/")})` : (f.type === "file" ? " [file]" : "");
       return `${f.label}${opts}${f.required ? "" : "?"}`;
     }).join(", ");
     await sendText(env, chatId,
       `✏️ *Ubah Kolom Formulir:* ${escapeMd(form.title)}\n\n` +
       `Kolom saat ini:\n\`${escapeMd(curCols)}\`\n\n` +
-      `Kirim daftar kolom baru dipisahkan koma (akhiri \`?\` untuk opsional, atau \`(Opsi A/Opsi B)\` untuk pilihan dropdown).\n` +
+      `Kirim daftar kolom baru dipisahkan koma:\n` +
+      `• Akhiri \`?\` untuk opsional\n` +
+      `• Tambahkan \`(Opsi A/Opsi B)\` untuk dropdown\n` +
+      `• Tambahkan \`[file]\` (atau kata *Upload/File/Berkas/Foto*) untuk unggah file jenis apapun\n` +
       `Ketik \`/cancel\` untuk batal.`,
       { parse_mode: "Markdown" }
     );
@@ -1212,6 +1305,8 @@ export function renderPublicFormHtml(form, workerOrigin, appName = "Multimediata
   const closed = !form.is_open || quotaReached;
   const origin = String(workerOrigin || "").replace(/\/+$/, "");
 
+  const hasFileField = (form.fields || []).some(f => f.type === "file");
+
   const fieldBlocks = (form.fields || []).map(f => {
     const reqMark = f.required ? `<span class="req" aria-hidden="true">*</span>` : `<span class="opt">Opsional</span>`;
     const reqAttr = f.required ? "required" : "";
@@ -1220,7 +1315,21 @@ export function renderPublicFormHtml(form, workerOrigin, appName = "Multimediata
     const nameAttr = escapeHtml(f.key);
 
     let controlHtml = "";
-    if (f.type === "textarea") {
+    if (f.type === "file") {
+      controlHtml =
+        `<div class="file-drop" data-for="${idAttr}">` +
+        `<input id="${idAttr}" name="${nameAttr}" type="file" class="file-inp" ${reqAttr}>` +
+        `<div class="file-idle">` +
+        `<div class="file-ico">📎</div>` +
+        `<div class="file-cta">Klik pilih file atau tarik ke sini</div>` +
+        `<div class="file-hint">Mendukung semua jenis file (PDF, Office, Foto, Video, Audio, ZIP, dll. — maks. 20 MB)</div>` +
+        `</div>` +
+        `<div class="file-picked" style="display:none">` +
+        `<span class="file-name"></span>` +
+        `<button type="button" class="file-clr" title="Hapus file">✕</button>` +
+        `</div>` +
+        `</div>`;
+    } else if (f.type === "textarea") {
       controlHtml = `<textarea id="${idAttr}" name="${nameAttr}" rows="3" placeholder="${phAttr}" maxlength="1200" ${reqAttr}></textarea>`;
     } else if (f.type === "select") {
       const opts = (f.options || []).map(o => `<option value="${escapeHtml(o)}">${escapeHtml(o)}</option>`).join("");
@@ -1263,6 +1372,15 @@ export function renderPublicFormHtml(form, workerOrigin, appName = "Multimediata
   input,select,textarea{width:100%;font:inherit;font-size:15px;color:var(--ink);background:#fff;border:1.5px solid #cbd5e1;border-radius:11px;padding:11px 13px;transition:border-color .15s,box-shadow .15s;min-height:45px}
   textarea{min-height:92px;resize:vertical}
   input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3.5px color-mix(in srgb,var(--accent) 18%,transparent)}
+  .file-drop{position:relative;border:2px dashed #cbd5e1;border-radius:13px;background:#f8fafc;padding:18px 14px;text-align:center;cursor:pointer;transition:border-color .15s,background .15s}
+  .file-drop:hover,.file-drop.drag{border-color:var(--accent);background:var(--accent-soft)}
+  .file-inp{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;padding:0;border:0;min-height:0}
+  .file-ico{font-size:24px;line-height:1;margin-bottom:6px}
+  .file-cta{font-size:14px;font-weight:700;color:#1e293b}
+  .file-hint{font-size:12px;color:#64748b;margin-top:3px}
+  .file-picked{position:relative;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:10px;background:#fff;border:1px solid var(--accent);border-radius:10px;padding:10px 12px;text-align:left}
+  .file-name{font-size:13.5px;font-weight:600;color:var(--ink);word-break:break-word}
+  .file-clr{flex-shrink:0;border:0;background:#fee2e2;color:#b91c1c;width:28px;height:28px;border-radius:8px;font-weight:700;cursor:pointer}
   .hp{position:absolute;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none}
   .btn{width:100%;display:inline-flex;align-items:center;justify-content:center;gap:8px;border:0;border-radius:12px;background:var(--accent);color:#fff;font-weight:700;font-size:15.5px;padding:13px 18px;cursor:pointer;transition:background .15s,transform .08s;min-height:48px}
   .btn:hover{background:var(--accent-dark)}
@@ -1301,7 +1419,7 @@ export function renderPublicFormHtml(form, workerOrigin, appName = "Multimediata
       <p class="sub">${quotaReached ? "Mohon maaf, batas maksimal pengisi untuk formulir ini sudah tercapai." : "Formulir ini saat ini tidak menerima isian baru. Silakan hubungi administrator."}</p>
     </div>
     ` : `
-    <form id="wfForm" novalidate>
+    <form id="wfForm" ${hasFileField ? 'enctype="multipart/form-data"' : ""} novalidate>
       <div id="errBox" class="err" role="alert"></div>
       <input class="hp" type="text" name="_hp_website" tabindex="-1" autocomplete="off" value="">
       ${fieldBlocks}
@@ -1328,21 +1446,83 @@ ${closed ? "" : `
   const btn = document.getElementById('submitBtn');
   const okBox = document.getElementById('okBox');
   const slug = ${JSON.stringify(form.slug)};
+  const MAX_BYTES = ${MAX_FORM_FILE_BYTES};
+
+  function fmtBytes(n){
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    return (n / 1048576).toFixed(2) + ' MB';
+  }
+
+  document.querySelectorAll('.file-drop').forEach(box => {
+    const inp = box.querySelector('.file-inp');
+    const idle = box.querySelector('.file-idle');
+    const picked = box.querySelector('.file-picked');
+    const nameEl = box.querySelector('.file-name');
+    const clrBtn = box.querySelector('.file-clr');
+    const sync = () => {
+      const f = inp.files && inp.files[0];
+      if (f) {
+        if (f.size > MAX_BYTES) {
+          errBox.textContent = 'File "' + f.name + '" (' + fmtBytes(f.size) + ') melebihi batas maksimal 20 MB.';
+          errBox.style.display = 'block';
+          inp.value = '';
+          idle.style.display = 'block';
+          picked.style.display = 'none';
+          return;
+        }
+        errBox.style.display = 'none';
+        nameEl.textContent = '📄 ' + f.name + ' (' + fmtBytes(f.size) + ')';
+        idle.style.display = 'none';
+        picked.style.display = 'flex';
+      } else {
+        idle.style.display = 'block';
+        picked.style.display = 'none';
+      }
+    };
+    inp.addEventListener('change', sync);
+    clrBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); inp.value = ''; sync(); });
+    box.addEventListener('dragover', (e) => { e.preventDefault(); box.classList.add('drag'); });
+    box.addEventListener('dragleave', () => box.classList.remove('drag'));
+    box.addEventListener('drop', () => box.classList.remove('drag'));
+  });
+
   formEl.addEventListener('submit', async function(ev){
     ev.preventDefault();
     errBox.style.display = 'none';
     if (!formEl.reportValidity()) return;
+    const fileInputs = Array.from(formEl.querySelectorAll('input[type="file"]'));
+    let hasFiles = false;
+    for (const fi of fileInputs) {
+      const f = fi.files && fi.files[0];
+      if (f) {
+        hasFiles = true;
+        if (f.size > MAX_BYTES) {
+          errBox.textContent = 'File "' + f.name + '" melebihi batas maksimal 20 MB.';
+          errBox.style.display = 'block';
+          return;
+        }
+      }
+    }
     btn.disabled = true;
-    btn.textContent = 'Mengirim...';
+    btn.textContent = hasFiles ? 'Mengunggah File & Mengirim...' : 'Mengirim...';
     const fd = new FormData(formEl);
-    const payload = {};
-    fd.forEach((v, k) => { payload[k] = String(v || '').trim(); });
     try {
-      const resp = await fetch('/api/forms/' + encodeURIComponent(slug) + '/submit', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
+      let resp;
+      if (fileInputs.length > 0) {
+        resp = await fetch('/api/forms/' + encodeURIComponent(slug) + '/submit', {
+          method: 'POST',
+          body: fd
+        });
+      } else {
+        const payload = {};
+        fd.forEach((v, k) => { payload[k] = String(v || '').trim(); });
+        resp = await fetch('/api/forms/' + encodeURIComponent(slug) + '/submit', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+      }
       const json = await resp.json().catch(() => ({ ok: false, error: 'Respon server tidak valid.' }));
       if (!resp.ok || !json.ok) {
         errBox.textContent = json.error || 'Gagal mengirim formulir. Periksa isian Anda.';
@@ -1477,9 +1657,20 @@ export async function handleWebFormPortalApiRoute(request, env, pathname, url) {
 }
 
 /**
- * Handler HTTP POST /api/forms/<slug>/submit
+ * Handler HTTP Unduh File Lampiran Formulir (GET /api/forms/<slug>/files/<fileId>?t=...)
  */
-export async function handlePublicFormSubmitRoute(request, env, ctx, pathname, { notifyAdminFn, sendWaFn } = {}) {
+export async function handleWebFormFileDownloadRoute(request, env, pathname, url) {
+  return await handleWebFormFileDownload(request, env, pathname, url, {
+    getFormBySlugFn: getWebFormBySlug,
+    getPortalConfigFn: getFormPortalConfig,
+    verifyPortalAuthFn: verifyPortalRequestAuth
+  });
+}
+
+/**
+ * Handler HTTP POST /api/forms/<slug>/submit (mendukung multipart/form-data unggah file jenis apapun & JSON)
+ */
+export async function handlePublicFormSubmitRoute(request, env, ctx, pathname, { notifyAdminFn, sendWaFn, workerOrigin } = {}) {
   const match = pathname.match(/^\/api\/forms\/([a-z0-9_-]{1,64})\/submit\/?$/i);
   if (!match) return null;
   const slug = match[1].toLowerCase();
@@ -1500,11 +1691,32 @@ export async function handlePublicFormSubmitRoute(request, env, ctx, pathname, {
     return jsonRes({ ok: false, error: "Mohon maaf, kuota formulir ini sudah penuh." }, 403);
   }
 
+  const contentType = String(request.headers.get("content-type") || "").toLowerCase();
+  const isMultipart = contentType.includes("multipart/form-data");
   let body = {};
-  try {
-    body = await request.json();
-  } catch {
-    return jsonRes({ ok: false, error: "Format data tidak valid." }, 400);
+  const uploadedFiles = new Map(); // fieldKey -> File/Blob
+
+  if (isMultipart) {
+    try {
+      const fd = await request.formData();
+      for (const [k, v] of fd.entries()) {
+        if (v && typeof v === "object" && typeof v.arrayBuffer === "function") {
+          if (Number(v.size || 0) > 0) {
+            uploadedFiles.set(k, v);
+          }
+        } else {
+          body[k] = String(v ?? "");
+        }
+      }
+    } catch {
+      return jsonRes({ ok: false, error: "Format unggahan formulir tidak valid." }, 400);
+    }
+  } else {
+    try {
+      body = await request.json();
+    } catch {
+      return jsonRes({ ok: false, error: "Format data tidak valid." }, 400);
+    }
   }
 
   // Anti-spam honeypot: jika bot mengisi field tersembunyi, balas sukses palsu tanpa simpan/notif
@@ -1512,9 +1724,26 @@ export async function handlePublicFormSubmitRoute(request, env, ctx, pathname, {
     return jsonRes({ ok: true, entryCode: "FRM-OK", submittedAtWib: formatWibDateTime(Date.now()), summary: [] }, 200);
   }
 
-  const cleanData = {};
-  const summary = [];
+  const origin = String(workerOrigin || (() => {
+    try { return new URL(request.url).origin; } catch { return ""; }
+  })()).replace(/\/+$/, "");
+
+  const nowMs = Date.now();
+  const nextSeq = form.entry_count + 1;
+  const entryCode = `FRM-${String(nextSeq).padStart(4, "0")}`;
+
+  // Validasi awal semua kolom sebelum menyimpan file agar tidak meninggalkan file yatim jika ada kolom lain tidak valid
   for (const f of (form.fields || [])) {
+    if (f.type === "file") {
+      const fileObj = uploadedFiles.get(f.key);
+      if (f.required && !fileObj) {
+        return jsonRes({ ok: false, error: `File pada kolom "${f.label}" wajib diunggah.` }, 400);
+      }
+      if (fileObj && Number(fileObj.size || 0) > MAX_FORM_FILE_BYTES) {
+        return jsonRes({ ok: false, error: `File pada kolom "${f.label}" melebihi batas maksimal 20 MB.` }, 400);
+      }
+      continue;
+    }
     const rawVal = String(body?.[f.key] ?? "").trim();
     const maxLen = f.type === "textarea" ? 1200 : 260;
     const val = rawVal.slice(0, maxLen);
@@ -1527,13 +1756,42 @@ export async function handlePublicFormSubmitRoute(request, env, ctx, pathname, {
     if (val && f.type === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val)) {
       return jsonRes({ ok: false, error: `Format email pada kolom "${f.label}" kurang tepat.` }, 400);
     }
+  }
+
+  const cleanData = {};
+  const summary = [];
+  const fileLinks = [];
+  for (const f of (form.fields || [])) {
+    if (f.type === "file") {
+      const fileObj = uploadedFiles.get(f.key);
+      if (fileObj) {
+        try {
+          const stored = await storeUploadedFormFile(env, {
+            form,
+            entryCode,
+            fieldKey: f.key,
+            fieldLabel: f.label,
+            file: fileObj,
+            workerOrigin: origin
+          });
+          cleanData[f.key] = stored;
+          summary.push({ label: f.label, value: formatFormFieldValueText(stored), fileUrl: stored.url });
+          fileLinks.push({ label: f.label, name: stored.name, size: stored.size, url: stored.url });
+        } catch (err) {
+          return jsonRes({ ok: false, error: err?.message || `Gagal menyimpan file pada kolom "${f.label}".` }, 400);
+        }
+      } else {
+        cleanData[f.key] = "";
+      }
+      continue;
+    }
+    const rawVal = String(body?.[f.key] ?? "").trim();
+    const maxLen = f.type === "textarea" ? 1200 : 260;
+    const val = rawVal.slice(0, maxLen);
     cleanData[f.key] = val;
     if (val) summary.push({ label: f.label, value: val });
   }
 
-  const nowMs = Date.now();
-  const nextSeq = form.entry_count + 1;
-  const entryCode = `FRM-${String(nextSeq).padStart(4, "0")}`;
   const ip = String(request.headers.get("cf-connecting-ip") || "").slice(0, 64);
   const ua = String(request.headers.get("user-agent") || "").slice(0, 160);
 
@@ -1544,7 +1802,11 @@ export async function handlePublicFormSubmitRoute(request, env, ctx, pathname, {
 
   const submittedAtWib = formatWibDateTime(nowMs);
   const notifyWork = async () => {
-    const tgLines = summary.map(s => `• *${escapeMd(s.label)}:* ${escapeMd(s.value.slice(0, 260))}`).join("\n");
+    const tgLines = summary.map(s =>
+      s.fileUrl
+        ? `• *${escapeMd(s.label)}:* ${escapeMd(s.value)}\n  ⬇️ ${s.fileUrl}`
+        : `• *${escapeMd(s.label)}:* ${escapeMd(s.value.slice(0, 260))}`
+    ).join("\n");
     const quotaNote = form.max_entries > 0 ? ` (${nextSeq}/${form.max_entries})` : "";
 
     if (form.notify_tg && typeof notifyAdminFn === "function") {
@@ -1556,6 +1818,7 @@ export async function handlePublicFormSubmitRoute(request, env, ctx, pathname, {
         `${tgLines}`,
         {
           parse_mode: "Markdown",
+          disable_web_page_preview: true,
           reply_markup: {
             inline_keyboard: [
               [
@@ -1570,7 +1833,11 @@ export async function handlePublicFormSubmitRoute(request, env, ctx, pathname, {
     }
 
     if (form.notify_wa_phone && typeof sendWaFn === "function") {
-      const waLines = summary.map(s => `• *${s.label}:* ${s.value.slice(0, 260)}`).join("\n");
+      const waLines = summary.map(s =>
+        s.fileUrl
+          ? `• *${s.label}:* ${s.value}\n  Link Unduh: ${s.fileUrl}`
+          : `• *${s.label}:* ${s.value.slice(0, 260)}`
+      ).join("\n");
       const waMsg =
         `📥 *ISIAN FORMULIR BARU*${quotaNote}\n` +
         `Formulir: *${form.title}*\n` +
@@ -1592,6 +1859,6 @@ export async function handlePublicFormSubmitRoute(request, env, ctx, pathname, {
     entryCode,
     submittedAtWib,
     successMsg: form.success_msg || "Terima kasih! Data Anda telah berhasil tercatat.",
-    summary
+    summary: summary.map(s => ({ label: s.label, value: s.value }))
   }, 200);
 }

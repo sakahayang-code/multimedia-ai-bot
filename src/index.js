@@ -81,7 +81,8 @@ import {
   handleWebFormsCommand,
   handlePublicFormPageRoute,
   handlePublicFormSubmitRoute,
-  handleWebFormPortalApiRoute
+  handleWebFormPortalApiRoute,
+  handleWebFormFileDownloadRoute
 } from "./lib/web_forms.js";
 
 const json = (data, status = 200) =>
@@ -20519,10 +20520,15 @@ export default {
       const portalApiResp = await handleWebFormPortalApiRoute(request, env, url.pathname, url);
       if (portalApiResp) return portalApiResp;
     }
+    if (url.pathname.startsWith("/api/forms/") && url.pathname.includes("/files/") && request.method === "GET") {
+      const formFileResp = await handleWebFormFileDownloadRoute(request, env, url.pathname, url);
+      if (formFileResp) return formFileResp;
+    }
     if (url.pathname.startsWith("/api/forms/") && request.method === "POST") {
       const formSubmitResp = await handlePublicFormSubmitRoute(request, env, ctx, url.pathname, {
         notifyAdminFn: (txt, extra) => broadcastToAdmins(env, txt, extra),
-        sendWaFn: (toPhone, txt) => sendWaText(env, toPhone, txt)
+        sendWaFn: (toPhone, txt) => sendWaText(env, toPhone, txt),
+        workerOrigin: url.origin
       });
       if (formSubmitResp) return formSubmitResp;
     }

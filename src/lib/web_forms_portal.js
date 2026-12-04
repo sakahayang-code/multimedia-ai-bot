@@ -8,6 +8,7 @@
  */
 
 import { sendText, answerCallback } from "./telegram.js";
+import { deleteFormFilesByEntryCode } from "./web_forms_files.js";
 
 const PORTAL_SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 jam
 
@@ -866,7 +867,16 @@ export function renderClientPortalHtml(form, portal, workerOrigin, isAuthed, app
       tbody.innerHTML = '<tr><td colspan="' + (fields.length + (canDel ? 3 : 2)) + '" style="text-align:center;padding:28px;color:var(--muted)">' + (curQuery ? 'Tidak ditemukan data yang cocok.' : 'Belum ada data masuk.') + '</td></tr>';
     } else {
       tbody.innerHTML = j.entries.map(e => {
-        const cols = fields.map(f => '<td>' + esc(e.data[f.key] || '-') + '</td>').join('');
+        const cols = fields.map(f => {
+          const v = e.data[f.key];
+          if (v && typeof v === 'object' && v.__wf_file && v.id) {
+            const sz = Number(v.size || 0);
+            const szTxt = sz < 1024 ? (sz + ' B') : (sz < 1048576 ? (sz / 1024).toFixed(1) + ' KB' : (sz / 1048576).toFixed(2) + ' MB');
+            const dlHref = '/api/forms/' + encodeURIComponent(slug) + '/files/' + encodeURIComponent(v.id);
+            return '<td><a class="btn btn-s" style="padding:5px 10px;font-size:12px;white-space:nowrap" href="' + dlHref + '">📎 ' + esc(String(v.name || 'File').slice(0, 26)) + ' (' + esc(szTxt) + ')</a></td>';
+          }
+          return '<td>' + esc(v || '-') + '</td>';
+        }).join('');
         const safeCode = String(e.entryCode || '').replace(/[^A-Za-z0-9_-]/g, '');
         const delTd = canDel ? '<td><button class="btn btn-d" style="padding:5px 9px;font-size:12px" onclick="deleteEntry(' + Number(e.id) + ',\\'' + safeCode + '\\')">🗑️</button></td>' : '';
         return '<tr><td><span class="code-tag">#' + esc(e.entryCode) + '</span></td><td style="white-space:nowrap">' + esc(e.submittedAtWib) + '</td>' + cols + delTd + '</tr>';
@@ -990,8 +1000,13 @@ export async function handleClientPortalApiRoute(request, env, pathname, url, { 
       return jsonRes({ ok: false, error: "Izin hapus data tidak diaktifkan oleh Administrator." }, 403);
     }
     if (!entryIdParam) return jsonRes({ ok: false, error: "ID data tidak valid." }, 400);
+    const existingRow = await env.DB.prepare("SELECT entry_code FROM web_form_entries WHERE id = ? AND form_id = ?")
+      .bind(entryIdParam, form.id).first().catch(() => null);
     await env.DB.prepare("DELETE FROM web_form_entries WHERE id = ? AND form_id = ?")
       .bind(entryIdParam, form.id).run();
+    if (existingRow?.entry_code) {
+      await deleteFormFilesByEntryCode(env, form.id, existingRow.entry_code);
+    }
     return jsonRes({ ok: true, deletedId: entryIdParam }, 200);
   }
 
@@ -1057,7 +1072,12 @@ export async function handleClientPortalApiRoute(request, env, pathname, url, { 
     const filtered = q
       ? allRows.filter(r =>
           String(r.entryCode || "").toLowerCase().includes(q) ||
-          Object.values(r.data).some(v => String(v || "").toLowerCase().includes(q))
+          Object.values(r.data).some(v => {
+            if (v && typeof v === "object" && v.__wf_file) {
+              return String(v.name || "").toLowerCase().includes(q);
+            }
+            return String(v || "").toLowerCase().includes(q);
+          })
         )
       : allRows;
 
