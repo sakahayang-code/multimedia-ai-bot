@@ -90,6 +90,11 @@ import {
   handleExpiryCommand,
   runExpiryRemindersCron
 } from "./lib/expiry_reminders.js";
+import {
+  handleNotebookCallback,
+  handleNotebookAdminInput,
+  handleNotebookCommand
+} from "./lib/notebook_ai.js";
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -7392,7 +7397,8 @@ async function sendAdminMenu(env, chatId) {
             { text: "📝 Formulir Web", callback_data: "menu_admin_forms" }
           ],
           [
-            { text: "🔔 Pengingat Jatuh Tempo (Pajak/Domain/Servis)", callback_data: "menu_admin_expiry" }
+            { text: "🔔 Pengingat Tempo", callback_data: "menu_admin_expiry" },
+            { text: "📚 Ruang Materi AI", callback_data: "menu_admin_notebooks" }
           ],
           [
             { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" },
@@ -11203,6 +11209,11 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // --- SUBMENU & AKSI RUANG MATERI AI / NOTEBOOKLM MINI (ADMIN) ---
+  if (await handleNotebookCallback(env, query, chatId, admin)) {
+    return;
+  }
+
   // --- SUBMENU & AKSI PANTAU CCTV UNIVERSAL + AI SECURITY GUARD ---
   if (data === "menu_admin_cctv") {
     if (!admin) {
@@ -12130,6 +12141,26 @@ async function handleMessage(env, message) {
       reply_markup: getPersistentReplyKeyboard(admin)
     });
     return;
+  }
+
+  // Prioritas khusus Mode Ruang Materi AI (NotebookLM Mini) agar unggahan dokumen atau
+  // pertanyaan berisi kata "panduan", "website", "katalog", atau "pengaturan" tidak
+  // teralihkan ke shortcut keyboard bawah (kecuali tombol navigasi persis / perintah slash).
+  if (admin) {
+    const nbNavExact = new Set([
+      "🏠 menu utama", "👥 karyawan ai", "🌐 website & katalog",
+      "💎 beli kuota pesan", "📊 cek kuota", "💬 chat ai",
+      "👑 panel admin", "⚙️ pengaturan", "📖 panduan"
+    ]);
+    const isNavCommand = /^\/(start|menu|admin|settings|help|karyawan|staff|website|katalog|web|beli|topup|usage|kuota|cekkuota)\b/i.test(text);
+    if (!nbNavExact.has(lowerText) && !isNavCommand) {
+      const nbStateRow = await env.DB.prepare("SELECT value FROM settings WHERE key=?")
+        .bind(`admin_state_${userId}`).first();
+      if (nbStateRow?.value && nbStateRow.value.startsWith("awaiting_nb_")) {
+        const handled = await handleNotebookAdminInput(env, chatId, userId, nbStateRow.value, message);
+        if (handled !== false) return;
+      }
+    }
   }
 
   // 2. Tombol Menu Utama dari keyboard bawah & perintah start/menu
@@ -15238,6 +15269,12 @@ async function handleMessage(env, message) {
   // Perintah Pengingat Jatuh Tempo Aset, Pajak, Domain & Servis (Admin)
   if (/^\/(tempo|jatuh|jatuhtempo|pengingat)(\s|$)/i.test(text)) {
     await handleExpiryCommand(env, chatId, userId, text, admin);
+    return;
+  }
+
+  // Perintah Ruang Materi AI / NotebookLM Mini (Admin)
+  if (/^\/(materi|notebook|tanya)(\s|$)/i.test(text)) {
+    await handleNotebookCommand(env, chatId, userId, text, admin);
     return;
   }
 
