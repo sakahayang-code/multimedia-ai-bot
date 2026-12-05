@@ -10,6 +10,7 @@
  * - Kontrol Langganan & Penagihan Otomatis (MRR Dashboard, Perpanjang +30/+90 Hari, Auto-Pause saat Expired, Cron WIB H-7/H-3/H-1/Hari-H/Expired, Kartu Serah Terima Klien, Analitik Pertanyaan Belum Terjawab, & Ekspor CSV Omzet)
  */
 
+import { deleteTenantWaSession } from "./wa_tenant_gateway.js";
 import { sendText, answerCallback, sendDocument } from "./telegram.js";
 import { askGemini } from "./gemini.js";
 import {
@@ -274,6 +275,48 @@ export async function ensureCsSaasTables(env) {
     CREATE INDEX IF NOT EXISTS idx_cs_logs_tenant_day
     ON cs_ai_chat_logs(tenant_id, day_ymd)
   `).run();
+
+  // Kolom Portal Klien & WhatsApp CS AI (ditambahkan sekali per isolat Worker)
+  if (!csPortalColumnsEnsured) {
+    const extraCols = [
+      "portal_key TEXT DEFAULT ''",
+      "wa_session TEXT DEFAULT ''",
+      "wa_phone TEXT DEFAULT ''",
+      "wa_enabled INTEGER DEFAULT 1"
+    ];
+    for (const colDef of extraCols) {
+      try {
+        await env.DB.prepare(`ALTER TABLE cs_ai_tenants ADD COLUMN ${colDef}`).run();
+      } catch {
+        // Kolom sudah ada
+      }
+    }
+    csPortalColumnsEnsured = true;
+  }
+}
+
+let csPortalColumnsEnsured = false;
+
+export function generatePortalKey() {
+  const bytes = crypto.getRandomValues(new Uint8Array(6));
+  const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
+  let out = "";
+  for (const b of bytes) out += alphabet[b % alphabet.length];
+  const bytes2 = crypto.getRandomValues(new Uint8Array(6));
+  let out2 = "";
+  for (const b of bytes2) out2 += alphabet[b % alphabet.length];
+  return `${out}-${out2}`;
+}
+
+async function withPortalKey(env, tenant) {
+  if (!tenant) return tenant;
+  if (!tenant.portal_key) {
+    const key = generatePortalKey();
+    await env.DB.prepare("UPDATE cs_ai_tenants SET portal_key=? WHERE id=? AND (portal_key IS NULL OR portal_key='')").bind(key, tenant.id).run();
+    const fresh = await env.DB.prepare("SELECT * FROM cs_ai_tenants WHERE id=?").bind(tenant.id).first();
+    return fresh || tenant;
+  }
+  return tenant;
 }
 
 async function setSetting(env, key, value) {
@@ -372,12 +415,12 @@ export async function createCsTenant(env, opts = {}) {
 
 export async function getCsTenantById(env, id) {
   await ensureCsSaasTables(env);
-  return await env.DB.prepare("SELECT * FROM cs_ai_tenants WHERE id=?").bind(id).first();
+  return await withPortalKey(env, await env.DB.prepare("SELECT * FROM cs_ai_tenants WHERE id=?").bind(id).first());
 }
 
 export async function getCsTenantBySlug(env, slug) {
   await ensureCsSaasTables(env);
-  return await env.DB.prepare("SELECT * FROM cs_ai_tenants WHERE slug=?").bind(String(slug || "").toLowerCase().trim()).first();
+  return await withPortalKey(env, await env.DB.prepare("SELECT * FROM cs_ai_tenants WHERE slug=?").bind(String(slug || "").toLowerCase().trim()).first());
 }
 
 export async function getCsTenantByNotebookId(env, notebookId) {
@@ -396,7 +439,8 @@ export async function updateCsTenant(env, id, patch = {}) {
   const allowed = [
     "slug", "brand_name", "client_name", "client_wa", "welcome_msg", "quick_prompts",
     "accent_color", "pin_code", "plan_name", "monthly_price", "expires_at",
-    "daily_limit", "is_active", "lead_capture", "last_alert_stage"
+    "daily_limit", "is_active", "lead_capture", "last_alert_stage",
+    "portal_key", "wa_session", "wa_phone", "wa_enabled"
   ];
   const sets = [];
   const binds = [];
@@ -428,6 +472,10 @@ export async function renewCsTenant(env, id, addDays = 30, nowMs = Date.now()) {
 
 export async function deleteCsTenant(env, id) {
   await ensureCsSaasTables(env);
+  try {
+    const t = await env.DB.prepare("SELECT wa_session FROM cs_ai_tenants WHERE id=?").bind(id).first();
+    if (t?.wa_session) await deleteTenantWaSession(env, t.wa_session);
+  } catch {}
   await env.DB.prepare("DELETE FROM cs_ai_chat_logs WHERE tenant_id=?").bind(id).run();
   await env.DB.prepare("DELETE FROM cs_ai_leads WHERE tenant_id=?").bind(id).run();
   await env.DB.prepare("DELETE FROM cs_ai_tenants WHERE id=?").bind(id).run();
@@ -1376,6 +1424,7 @@ export async function sendCsTenantDetailMenu(env, chatId, tenantId, workerOrigin
   if (t.pin_code) msg += `🔐 PIN Akses: \`${escapeMd(t.pin_code)}\`\n`;
   msg += `📚 Basis Materi: *${escapeMd(nb?.title || "Ruang Terhapus")}* (${nb?.source_count || 0} sumber)\n`;
   msg += `📊 Pemakaian: *${todayChats}/${t.daily_limit}* chat hari ini • Total *${t.total_chats}* chat • *${t.total_leads}* prospek\n\n`;
+  msg += `🧑‍💼 *Portal Klien (isi materi & scan WA):*\n${workerOrigin}/portal/${t.slug}\n🔑 Kunci Login: \`${t.portal_key || "-"}\`${t.wa_phone ? `\n📲 WA CS AI: \`+${t.wa_phone}\`` : "\n📲 WA CS AI: _belum dihubungkan_"}\n\n`;
   msg += `🌐 *Link Chat Publik:*\n${chatUrl}\n`;
   msg += `🖨️ *Poster QR Siap Cetak:*\n${qrUrl}`;
 

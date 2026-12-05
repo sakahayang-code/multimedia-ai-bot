@@ -912,6 +912,7 @@ class WhatsAppSession {
   }
 
   async start() {
+    if (this.disposed) return;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -1981,6 +1982,53 @@ sessionConfigs.forEach(cfg => {
   sessions.set(cfg.id, new WhatsAppSession(cfg));
 });
 
+// ==========================================
+// SESI DINAMIS PER-KLIEN (CS AI Portal Klien): ID "cs_<tenantId>", dir sessions/<id>
+// ==========================================
+const TENANT_SESSION_ID_RE = /^cs_[A-Za-z0-9_-]{3,40}$/;
+const TENANT_SESSIONS_DIR = path.join(__dirname, "sessions");
+
+function isTenantSessionId(id) {
+  return typeof id === "string" && TENANT_SESSION_ID_RE.test(id);
+}
+
+function tenantSessionMetaPath(id) {
+  return path.join(TENANT_SESSIONS_DIR, id, "meta.json");
+}
+
+function registerTenantSession(id, name) {
+  if (!isTenantSessionId(id)) return null;
+  if (sessions.has(id)) return sessions.get(id);
+  const dir = path.join(TENANT_SESSIONS_DIR, id);
+  const sess = new WhatsAppSession({ id, name: name || id, dir });
+  sessions.set(id, sess);
+  try {
+    fs.writeFileSync(tenantSessionMetaPath(id), JSON.stringify({ id, name: sess.name }));
+  } catch {}
+  return sess;
+}
+
+// Pulihkan sesi klien yang tersimpan di disk saat gateway restart
+try {
+  if (fs.existsSync(TENANT_SESSIONS_DIR)) {
+    for (const entry of fs.readdirSync(TENANT_SESSIONS_DIR)) {
+      if (!isTenantSessionId(entry)) continue;
+      let name = entry;
+      try {
+        name = JSON.parse(fs.readFileSync(tenantSessionMetaPath(entry), "utf8")).name || entry;
+      } catch {}
+      registerTenantSession(entry, name);
+    }
+  }
+} catch (err) {
+  logger.warn({ err: err?.message }, "Gagal memuat sesi klien tersimpan");
+}
+
+// Sesi tanpa parameter (admin) tidak boleh jatuh ke sesi milik klien
+function isAdminSession(s) {
+  return !isTenantSessionId(s.id);
+}
+
 function getSession(req) {
   const reqId = req.query?.session || req.body?.session || req.headers["x-session-id"];
   if (reqId && sessions.has(reqId)) {
@@ -2132,7 +2180,7 @@ app.get("/qr.png", requireSecret, async (req, res) => {
   if (reqSess && sessions.has(reqSess)) {
     sess = sessions.get(reqSess);
   } else {
-    const all = Array.from(sessions.values());
+    const all = Array.from(sessions.values()).filter(isAdminSession);
     sess = all.find(s => !s.isConnected && s.currentQrBuffer) ||
            all.find(s => !s.isConnected) ||
            sessions.get("default");
@@ -2188,7 +2236,7 @@ app.get("/qr", requireSecret, async (req, res) => {
   if (reqSess && sessions.has(reqSess)) {
     sess = sessions.get(reqSess);
   } else {
-    const all = Array.from(sessions.values());
+    const all = Array.from(sessions.values()).filter(isAdminSession);
     sess = all.find(s => !s.isConnected && s.currentQr) ||
            all.find(s => !s.isConnected) ||
            sessions.get("default");
@@ -2476,6 +2524,48 @@ app.post("/logout", requireSecret, async (req, res) => {
   const sess = getSession(req);
   await sess.logout();
   res.json({ ok: true, session: sess.id, message: `${sess.name} berhasil diputuskan dan sesi telah dibersihkan.` });
+});
+
+/**
+ * Buat sesi WhatsApp baru untuk klien CS AI (idempoten)
+ */
+app.post("/sessions/create", requireSecret, (req, res) => {
+  const id = String(req.body?.id || "");
+  if (!isTenantSessionId(id)) {
+    return res.status(400).json({ ok: false, error: "ID sesi tidak valid (format: cs_<id>)." });
+  }
+  const existed = sessions.has(id);
+  const sess = registerTenantSession(id, String(req.body?.name || id).slice(0, 60));
+  res.json({ ok: true, id: sess.id, existed, connected: sess.isConnected });
+});
+
+/**
+ * Hapus sesi klien (logout dari WhatsApp + hapus file kredensial)
+ */
+app.post("/sessions/delete", requireSecret, async (req, res) => {
+  const id = String(req.body?.id || "");
+  if (!isTenantSessionId(id)) {
+    return res.status(400).json({ ok: false, error: "ID sesi tidak valid." });
+  }
+  const sess = sessions.get(id);
+  if (sess) {
+    try {
+      sess.stopKeepAlive();
+      sess.stopBufferFlushGuard();
+      sess.stopOfflineBatchDrainer();
+      sess.clearPendingAcks();
+      if (sess.reconnectTimer) clearTimeout(sess.reconnectTimer);
+      sess.disposed = true;
+      sess.sockToken++;
+      try { await sess.sock?.logout?.(); } catch {}
+      try { sess.sock?.end?.(new Error("Sesi klien dihapus")); } catch {}
+    } catch {}
+    sessions.delete(id);
+  }
+  try {
+    fs.rmSync(path.join(TENANT_SESSIONS_DIR, id), { recursive: true, force: true });
+  } catch {}
+  res.json({ ok: true, id });
 });
 
 /**
