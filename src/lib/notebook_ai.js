@@ -2695,30 +2695,162 @@ export async function handleNotebookCommand(env, chatId, userId, text, admin) {
  * INGEST UNTUK PORTAL KLIEN (upload file web / link / teks tempel)
  * ========================================================================== */
 
+const MEDIA_EXT_MIME = {
+  jpg: "image/jpeg", jpeg: "image/jpeg", jfif: "image/jpeg", png: "image/png", webp: "image/webp",
+  heic: "image/heic", heif: "image/heif", gif: "image/png", bmp: "image/png",
+  mp3: "audio/mp3", wav: "audio/wav", m4a: "audio/aac", aac: "audio/aac", ogg: "audio/ogg",
+  opus: "audio/ogg", flac: "audio/flac", amr: "audio/aac", "3gp": "video/3gpp",
+  mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm", mkv: "video/webm", avi: "video/x-msvideo"
+};
+
+const MEDIA_ANALYSIS_PROMPT = [
+  "Ekstrak seluruh informasi dari berkas media ini menjadi teks polos berbahasa Indonesia yang lengkap dan akurat.",
+  "Jika ada tulisan (gambar/video), salin semua teks apa adanya termasuk harga, angka, tanggal, dan tabel (pakai tanda | antar kolom).",
+  "Jika ada ucapan (audio/video), buat transkrip lengkap. Jika gambar tanpa teks, deskripsikan isinya secara faktual.",
+  "Jangan mengarang, jangan meringkas berlebihan."
+].join(" ");
+
+function sniffMime(u8) {
+  const b = u8;
+  const ascii = (a, n) => String.fromCharCode(...b.subarray(a, a + n));
+  if (b.length < 12) return "";
+  if (ascii(0, 4) === "%PDF") return "application/pdf";
+  if (b[0] === 0xFF && b[1] === 0xD8) return "image/jpeg";
+  if (b[0] === 0x89 && ascii(1, 3) === "PNG") return "image/png";
+  if (ascii(0, 4) === "RIFF" && ascii(8, 4) === "WEBP") return "image/webp";
+  if (ascii(0, 3) === "GIF") return "image/png";
+  if (ascii(4, 4) === "ftyp") {
+    const brand = ascii(8, 4);
+    return /^(heic|heix|mif1|heif)/.test(brand) ? "image/heic" : "video/mp4";
+  }
+  if (ascii(0, 4) === "RIFF" && ascii(8, 4) === "WAVE") return "audio/wav";
+  if (ascii(0, 3) === "ID3" || (b[0] === 0xFF && (b[1] & 0xE0) === 0xE0)) return "audio/mp3";
+  if (ascii(0, 4) === "OggS") return "audio/ogg";
+  if (ascii(0, 4) === "fLaC") return "audio/flac";
+  if (b[0] === 0x50 && b[1] === 0x4B) return "application/zip";
+  if (b[0] === 0xD0 && b[1] === 0xCF && b[2] === 0x11 && b[3] === 0xE0) return "application/x-ole";
+  return "";
+}
+
+function extractPrintableText(u8) {
+  // Ambil rangkaian teks terbaca (ASCII/UTF-8 & UTF-16LE) dari berkas biner, mis. .doc/.xls/.ppt lama
+  const out = [];
+  const latin = new TextDecoder("latin1").decode(u8);
+  const asciiRuns = latin.match(/[\x20-\x7E\u00C0-\u00FF\r\n\t]{6,}/g) || [];
+  out.push(...asciiRuns);
+  let cur = "";
+  for (let i = 0; i + 1 < u8.length; i += 2) {
+    const code = u8[i] | (u8[i + 1] << 8);
+    if ((code >= 32 && code < 0x2FFF) || code === 10 || code === 13 || code === 9) {
+      cur += String.fromCharCode(code);
+    } else {
+      if (cur.length >= 6) out.push(cur);
+      cur = "";
+    }
+  }
+  if (cur.length >= 6) out.push(cur);
+  const seen = new Set();
+  const lines = [];
+  for (const run of out) {
+    const t = run.replace(/\s+/g, " ").trim();
+    if (t.length < 6 || seen.has(t)) continue;
+    // buang noise biner (terlalu banyak simbol)
+    const letters = (t.match(/[A-Za-z0-9À-ÿ]/g) || []).length;
+    if (letters / t.length < 0.6) continue;
+    seen.add(t);
+    lines.push(t);
+  }
+  return lines.join("\n");
+}
+
+async function extractGenericZipText(u8) {
+  // OpenDocument (odt/ods/odp), EPUB, dan zip lain: baca semua entri XML/HTML/teks lalu strip tag
+  const entries = parseZipDirectory(u8);
+  const budgetRef = { remaining: MAX_ZIP_EXTRACT_BYTES };
+  const parts = [];
+  for (const e of entries.values()) {
+    if (!/(^|\/)(content\.xml|[^/]+\.(xhtml|html|htm|txt|md|csv))$/i.test(e.name)) continue;
+    if (/^META-INF\//i.test(e.name)) continue;
+    const raw = await readZipEntryText(u8, e, budgetRef);
+    const text = /\.(txt|md|csv)$/i.test(e.name) ? raw : stripHtmlToText(raw.replace(/<\/(text:p|text:h|table:table-row)>/g, "\n"));
+    if (text.trim()) parts.push(text.trim());
+    if (budgetRef.remaining <= 0) break;
+  }
+  return parts.join("\n\n");
+}
+
+async function extractMediaWithGemini(env, u8, mimeType, title) {
+  const rawText = await askGemini(env, {
+    prompt: MEDIA_ANALYSIS_PROMPT,
+    media: { bytes: u8, mimeType },
+    tier: "standard",
+    timeoutMs: 45000,
+    budgetMs: 55000,
+    disableThinking: true,
+    maxOutputTokens: 8192
+  });
+  return { title, sourceType: mimeType.startsWith("image/") ? "image" : "text", rawText };
+}
+
 export async function extractSourceFromWebFile(env, { fileName = "dokumen", mime = "", bytes, title = "" }) {
   const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   if (u8.byteLength > MAX_FILE_BYTES) {
     throw new Error("Ukuran file melebihi batas 10 MB.");
   }
+  if (u8.byteLength === 0) throw new Error("File kosong.");
   const cleanName = String(fileName || "dokumen").trim();
   const ext = getFileExtension(cleanName);
-  const mt = String(mime || "").toLowerCase();
+  let mt = String(mime || "").toLowerCase().split(";")[0].trim();
   const finalTitle = String(title || "").trim() || cleanName;
+  const sniffed = sniffMime(u8);
 
+  // 1. Teks / HTML
   if (PLAIN_TEXT_EXTS.has(ext) || mt.startsWith("text/plain") || mt === "text/csv" || mt === "application/json" || mt === "text/markdown") {
     return { title: finalTitle, sourceType: "text", rawText: new TextDecoder("utf-8", { fatal: false }).decode(u8) };
   }
   if (HTML_EXTS.has(ext) || mt === "text/html") {
     return { title: finalTitle, sourceType: "text", rawText: stripHtmlToText(new TextDecoder("utf-8", { fatal: false }).decode(u8)) };
   }
+
+  // 2. Office modern
   if (OFFICE_ZIP_EXTS.has(ext)) {
     const rawText = await extractTextFromZipOffice(u8, ext);
     return { title: finalTitle, sourceType: ext, rawText };
   }
-  if (ext === "pdf" || mt === "application/pdf") {
+
+  // 3. PDF
+  if (ext === "pdf" || mt === "application/pdf" || sniffed === "application/pdf") {
     return await extractPdfBytesWithFallback(env, u8, finalTitle, cleanName);
   }
-  throw new Error("Format file belum didukung. Gunakan PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), atau TXT/CSV.");
+
+  // 4. Gambar / audio / video via Gemini (OCR, transkrip, deskripsi)
+  const mediaMime = MEDIA_EXT_MIME[ext]
+    || (/^(image|audio|video)\//.test(mt) ? (MEDIA_EXT_MIME[mt.split("/")[1]] || mt) : "")
+    || (/^(image|audio|video)\//.test(sniffed) ? sniffed : "");
+  if (mediaMime) {
+    return await extractMediaWithGemini(env, u8, mediaMime, finalTitle);
+  }
+
+  // 5. Zip lain: OpenDocument, EPUB, atau Office tanpa ekstensi benar
+  if (sniffed === "application/zip" || ["odt", "ods", "odp", "epub", "zip"].includes(ext)) {
+    let rawText = "";
+    try { rawText = await extractTextFromZipOffice(u8, ext); } catch {}
+    if (!rawText || rawText.trim().length < 10) rawText = await extractGenericZipText(u8);
+    if (rawText && rawText.trim().length >= 10) return { title: finalTitle, sourceType: "text", rawText };
+  }
+
+  // 6. Format biner lama (.doc/.xls/.ppt) atau tak dikenal: ambil teks yang terbaca
+  const decoded = new TextDecoder("utf-8", { fatal: false }).decode(u8);
+  const nonPrintable = (decoded.match(/[\x00-\x08\x0E-\x1F\uFFFD]/g) || []).length;
+  if (nonPrintable / Math.max(1, decoded.length) < 0.02) {
+    return { title: finalTitle, sourceType: "text", rawText: decoded };
+  }
+  const printable = extractPrintableText(u8);
+  if (printable.length >= 20) {
+    return { title: finalTitle, sourceType: "text", rawText: printable };
+  }
+
+  throw new Error(`Tidak ada teks yang dapat dibaca dari file "${cleanName}". Coba simpan ulang sebagai PDF/Word/gambar, atau tempel teksnya langsung.`);
 }
 
 export async function extractSourceFromWebUrl(env, url, customTitle = "") {

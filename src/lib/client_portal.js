@@ -605,8 +605,8 @@ function renderPortalHtml(slug) {
       <div id="tab-file" class="hidden">
         <label for="fileTitle">Judul (opsional)</label>
         <input id="fileTitle" type="text" maxlength="90">
-        <label for="fileInput">File (PDF, Word, Excel, PowerPoint, TXT/CSV — maks 10 MB)</label>
-        <input id="fileInput" type="file" accept=".pdf,.docx,.xlsx,.pptx,.txt,.csv,.md,.json,.html">
+        <label for="fileInput">File apa saja: PDF, Word, Excel, PowerPoint, foto/gambar, audio, video, teks, dll — maks 10 MB</label>
+        <input id="fileInput" type="file">
         <button class="primary" id="addFileBtn">Upload &amp; Baca File</button>
       </div>
       <div id="tab-url" class="hidden">
