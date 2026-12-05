@@ -1454,7 +1454,7 @@ export async function deleteNotebookSource(env, sourceId) {
   await env.DB.prepare("DELETE FROM ai_notebook_sources WHERE id=?").bind(sourceId).run();
 }
 
-async function getNotebookChunks(env, notebookId) {
+export async function getNotebookChunks(env, notebookId) {
   await ensureNotebookTables(env);
   const { results } = await env.DB.prepare(
     "SELECT id, notebook_id, source_id, source_title, chunk_index, content FROM ai_notebook_chunks WHERE notebook_id=? ORDER BY source_id ASC, chunk_index ASC"
@@ -2134,6 +2134,9 @@ export async function sendNotebookDetailMenu(env, chatId, userId, notebookId) {
     [
       { text: `📄 Kelola Sumber (${nb.source_count})`, callback_data: `nb_srcs_${nb.id}` },
       { text: "🧹 Reset Chat", callback_data: `nb_clr_${nb.id}` }
+    ],
+    [
+      { text: "🤖 Jadikan CS AI Klien (Web/Widget)", callback_data: `cs_fromnb_${nb.id}` }
     ],
     [
       { text: "🗑️ Hapus Ruang", callback_data: `nb_delc_${nb.id}` },

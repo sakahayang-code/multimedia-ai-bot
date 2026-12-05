@@ -95,6 +95,14 @@ import {
   handleNotebookAdminInput,
   handleNotebookCommand
 } from "./lib/notebook_ai.js";
+import {
+  handleCsSaasCallback,
+  handleCsSaasAdminInput,
+  handleCsSaasCommand,
+  handleCsSaasPageRoute,
+  handleCsSaasApiRoute,
+  runCsSaasCron
+} from "./lib/cs_ai_saas.js";
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -7401,6 +7409,9 @@ async function sendAdminMenu(env, chatId) {
             { text: "📚 Ruang Materi AI", callback_data: "menu_admin_notebooks" }
           ],
           [
+            { text: "🤖 Sewa CS AI Klien (SaaS Web/Widget)", callback_data: "menu_admin_cs" }
+          ],
+          [
             { text: "📊 Atur Kuota Pengguna", callback_data: "edit_quota" },
             { text: "💎 Kelola Harga Kuota", callback_data: "menu_manage_quota_prices" }
           ],
@@ -11214,6 +11225,11 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  // --- SUBMENU & AKSI SEWA CS AI PINTAR / SAAS KLIEN (ADMIN) ---
+  if (await handleCsSaasCallback(env, query, chatId, admin, "https://multimedia-ai-bot.info-sakahayang.workers.dev")) {
+    return;
+  }
+
   // --- SUBMENU & AKSI PANTAU CCTV UNIVERSAL + AI SECURITY GUARD ---
   if (data === "menu_admin_cctv") {
     if (!admin) {
@@ -12159,6 +12175,11 @@ async function handleMessage(env, message) {
       if (nbStateRow?.value && nbStateRow.value.startsWith("awaiting_nb_")) {
         const handled = await handleNotebookAdminInput(env, chatId, userId, nbStateRow.value, message);
         if (handled !== false) return;
+      }
+      if (nbStateRow?.value && nbStateRow.value.startsWith("awaiting_cs_")) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+        await handleCsSaasAdminInput(env, chatId, userId, nbStateRow.value, text, "https://multimedia-ai-bot.info-sakahayang.workers.dev");
+        return;
       }
     }
   }
@@ -15275,6 +15296,12 @@ async function handleMessage(env, message) {
   // Perintah Ruang Materi AI / NotebookLM Mini (Admin)
   if (/^\/(materi|notebook|tanya)(\s|$)/i.test(text)) {
     await handleNotebookCommand(env, chatId, userId, text, admin);
+    return;
+  }
+
+  // Perintah Sewa CS AI Pintar / SaaS Klien (Admin)
+  if (/^\/(cs|csai)(\s|$)/i.test(text)) {
+    await handleCsSaasCommand(env, chatId, userId, text, admin, "https://multimedia-ai-bot.info-sakahayang.workers.dev");
     return;
   }
 
@@ -20595,6 +20622,17 @@ export default {
       });
       if (formSubmitResp) return formSubmitResp;
     }
+    if (url.pathname.startsWith("/cs/") && request.method === "GET") {
+      const csPageResp = await handleCsSaasPageRoute(request, env, url.pathname, url.origin);
+      if (csPageResp) return csPageResp;
+    }
+    if (url.pathname.startsWith("/api/cs/")) {
+      const csApiResp = await handleCsSaasApiRoute(request, env, url.pathname, {
+        notifyAdminFn: (txt, extra) => broadcastToAdmins(env, txt, extra),
+        sendWaFn: (toPhone, txt) => sendWaText(env, toPhone, txt)
+      });
+      if (csApiResp) return csApiResp;
+    }
     if (url.pathname === "/api/web-order" || url.pathname === "/api/order/create") {
       if (request.method === "OPTIONS") {
         return new Response(null, {
@@ -21327,6 +21365,14 @@ echo "=================================================="
       });
     } catch (e) {
       console.error("Scheduled expiry reminders error:", e);
+    }
+    try {
+      await runCsSaasCron(env, {
+        notifyAdminFn: (txt, extra) => broadcastToAdmins(env, txt, extra),
+        sendWaFn: (toPhone, txt) => sendWaText(env, toPhone, txt)
+      });
+    } catch (e) {
+      console.error("Scheduled CS AI SaaS cron error:", e);
     }
   }
 };
