@@ -18433,11 +18433,11 @@ async function loadCctvData() {
           "</div>" +
           "<div class='muted' style='font-size:12px;margin-bottom:10px'>IP: <code>" + escCctvHtml(c.host || "URL Kustom") + "</code> • Merek: " + escCctvHtml(c.brand || "auto") + " • Akun: " + escCctvHtml(c.username || "-") + (c.hasPassword ? " 🔒" : "") + "</div>" +
           "<div style='display:flex;gap:6px;flex-wrap:wrap'>" +
-            "<button onclick=\"viewCctvSnapshot('" + escCctvHtml(c.id) + "', false)\" style='width:auto;margin:0;padding:6px 10px;font-size:12px;background:#0284c7'>📸 Foto</button>" +
-            "<button onclick=\"viewCctvSnapshot('" + escCctvHtml(c.id) + "', true)\" style='width:auto;margin:0;padding:6px 10px;font-size:12px;background:#7c3aed'>🧠 AI Cek</button>" +
-            "<button onclick=\"recordCctvClip('" + escCctvHtml(c.id) + "')\" style='width:auto;margin:0;padding:6px 10px;font-size:12px;background:#059669'>🎬 Klip 8d</button>" +
-            "<button onclick=\"editCctvCamera('" + escCctvHtml(c.id) + "')\" style='width:auto;margin:0;padding:6px 10px;font-size:12px;background:#334155'>✏️ Edit</button>" +
-            "<button onclick=\"deleteCctvCamera('" + escCctvHtml(c.id) + "')\" style='width:auto;margin:0;padding:6px 10px;font-size:12px;background:#b91c1c'>🗑️</button>" +
+            "<button onclick=\\"viewCctvSnapshot('" + escCctvHtml(c.id) + "', false)\\" style='width:auto;margin:0;padding:6px 10px;font-size:12px;background:#0284c7'>📸 Foto</button>" +
+            "<button onclick=\\"viewCctvSnapshot('" + escCctvHtml(c.id) + "', true)\\" style='width:auto;margin:0;padding:6px 10px;font-size:12px;background:#7c3aed'>🧠 AI Cek</button>" +
+            "<button onclick=\\"recordCctvClip('" + escCctvHtml(c.id) + "')\\" style='width:auto;margin:0;padding:6px 10px;font-size:12px;background:#059669'>🎬 Klip 8d</button>" +
+            "<button onclick=\\"editCctvCamera('" + escCctvHtml(c.id) + "')\\" style='width:auto;margin:0;padding:6px 10px;font-size:12px;background:#334155'>✏️ Edit</button>" +
+            "<button onclick=\\"deleteCctvCamera('" + escCctvHtml(c.id) + "')\\" style='width:auto;margin:0;padding:6px 10px;font-size:12px;background:#b91c1c'>🗑️</button>" +
           "</div>" +
         "</div>";
       }).join("");
@@ -18483,7 +18483,7 @@ async function scanCctvWifi() {
       list.innerHTML = devs.map(function(d) {
         return "<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;background:#1e293b;padding:8px 10px;border-radius:8px'>" +
           "<div style='font-size:12.5px'><strong>" + escCctvHtml(d.ip) + "</strong> — " + escCctvHtml(d.hint || d.brand) + " <span class='muted'>(Port: " + escCctvHtml((d.ports || []).join(", ")) + ")</span></div>" +
-          "<button onclick=\"fillScannedCctv('" + escCctvHtml(d.ip) + "','" + escCctvHtml(d.brand || "auto") + "'," + Number(d.rtspPort || 554) + ",'" + escCctvHtml(d.hint || "") + "')\" style='width:auto;margin:0;padding:5px 10px;font-size:12px;background:#059669'>➕ Gunakan IP Ini</button>" +
+          "<button onclick=\\"fillScannedCctv('" + escCctvHtml(d.ip) + "','" + escCctvHtml(d.brand || "auto") + "'," + Number(d.rtspPort || 554) + ",'" + escCctvHtml(d.hint || "") + "')\\" style='width:auto;margin:0;padding:5px 10px;font-size:12px;background:#059669'>➕ Gunakan IP Ini</button>" +
         "</div>";
       }).join("");
     }
@@ -18561,10 +18561,10 @@ function renderViewerPtzBar(camId) {
   ];
   bar.innerHTML = "<span class='muted' style='font-size:12px;margin-right:4px'>🎮 PTZ:</span>" +
     btns.map(function(b) {
-      return "<button onclick=\"moveCctvPtz('" + escCctvHtml(camId) + "','" + b[1] + "')\" style='width:auto;margin:0;padding:5px 9px;font-size:12px;background:#1e293b;border:1px solid #334155'>" + b[0] + "</button>";
+      return "<button onclick=\\"moveCctvPtz('" + escCctvHtml(camId) + "','" + b[1] + "')\\" style='width:auto;margin:0;padding:5px 9px;font-size:12px;background:#1e293b;border:1px solid #334155'>" + b[0] + "</button>";
     }).join("") +
-    "<button onclick=\"viewCctvSnapshot('" + escCctvHtml(camId) + "', false)\" style='width:auto;margin:0;padding:5px 10px;font-size:12px;background:#0284c7'>🔄 Foto Ulang</button>" +
-    "<button onclick=\"viewCctvSnapshot('" + escCctvHtml(camId) + "', true)\" style='width:auto;margin:0;padding:5px 10px;font-size:12px;background:#7c3aed'>🧠 Analisis AI</button>";
+    "<button onclick=\\"viewCctvSnapshot('" + escCctvHtml(camId) + "', false)\\" style='width:auto;margin:0;padding:5px 10px;font-size:12px;background:#0284c7'>🔄 Foto Ulang</button>" +
+    "<button onclick=\\"viewCctvSnapshot('" + escCctvHtml(camId) + "', true)\\" style='width:auto;margin:0;padding:5px 10px;font-size:12px;background:#7c3aed'>🧠 Analisis AI</button>";
 }
 
 async function viewCctvSnapshot(camId, withAi) {
