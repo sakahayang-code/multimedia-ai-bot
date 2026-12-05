@@ -1270,14 +1270,19 @@ function sampleChunksEvenly(chunks, maxCount = 12, maxChars = 13000) {
 }
 
 /**
- * Bersihkan format Markdown GFM mentah dari jawaban AI agar rapi di Telegram tanpa risiko parse error.
+ * Bersihkan format Markdown GFM mentah dan tag sitasi kurung siku berulang dari jawaban AI
+ * agar rapi di Telegram dan langsung siap dibaca/disalin.
  */
-function formatAiPlainForTelegram(rawText) {
+export function formatAiPlainForTelegram(rawText) {
   return String(rawText || "")
     .replace(/\r\n/g, "\n")
+    // Hapus tag sitasi inline seperti [Foto Dokumen (09.52 WIB), Bag. 1], [NamaFile.pdf, Bag. 2], [Sumber: ...]
+    .replace(/[ \t]*\[[^\]\n]*(?:,\s*(?:Bag\.?|Bagian|Potongan)\s*\d+|Sumber\s*:|Dokumen\s*:|Foto Dokumen\s*\([^)\n]*\))[^\]\n]*\]/gi, "")
     .replace(/^#{1,6}\s+(.+)$/gm, (_, h) => `▸ ${h.replace(/\*\*/g, "").trim().toUpperCase()}`)
     .replace(/\*\*([^*\n]+)\*\*/g, "$1")
     .replace(/^(\s*)[*-]\s+/gm, "$1• ")
+    .replace(/[ \t]+([.,;:!?])/g, "$1")
+    .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
@@ -1910,7 +1915,7 @@ export async function answerFromNotebook(env, notebookId, question, options = {}
   });
 
   const contextBlock = selectedChunks
-    .map(c => `--- [Sumber: ${c.source_title}, Bag. ${c.chunk_index}] ---\n${c.content}`)
+    .map(c => `=== DOKUMEN: ${c.source_title} ===\n${c.content}`)
     .join("\n\n");
 
   const systemPrompt = [
@@ -1918,7 +1923,7 @@ export async function answerFromNotebook(env, notebookId, question, options = {}
     "ATURAN KETAT ANTI-HALUSINASI (WAJIB DIPATUHI):",
     "1. Jawab HANYA berdasarkan potongan dokumen sumber yang disediakan pada konteks di bawah.",
     "2. DILARANG KERAS mengarang, menebak, atau menambahkan angka, aturan, tanggal, atau syarat dari pengetahuan luar yang tidak tertulis pada konteks.",
-    "3. WAJIB sertakan sitasi sumber tepat di akhir kalimat/poin relevan dengan format persis: [NamaSumber, Bag. X].",
+    "3. JANGAN menulis tag sitasi kurung siku seperti [NamaSumber, Bag. X], [Foto Dokumen (...)], [Sumber: ...], atau nama file/waktu unggah di dalam maupun di akhir poin/kalimat jawaban. Tulis jawaban yang bersih, natural, dan langsung siap dibaca atau disalin (daftar sumber sudah ditampilkan terpisah oleh sistem di bagian bawah).",
     "4. Jika informasi yang ditanyakan TIDAK ADA di dalam konteks sumber, jawab secara jujur dan tegas: \"⚠️ Informasi tersebut tidak ditemukan di dalam materi pada ruang ini.\" Lalu sebutkan singkat topik terdekat yang memang tersedia di dokumen (jika ada).",
     "5. Jawab dalam Bahasa Indonesia yang jelas, ringkas, rapi, menggunakan poin bernomor atau bullet (•), tanpa sintaks Markdown yang rumit."
   ].join("\n");
@@ -1970,7 +1975,7 @@ export async function generateNotebookStudyTool(env, notebookId, toolType = "sum
 
   const sampledChunks = sampleChunksEvenly(allChunks, 12, 13000);
   const contextBlock = sampledChunks
-    .map(c => `--- [Sumber: ${c.source_title}, Bag. ${c.chunk_index}] ---\n${c.content}`)
+    .map(c => `=== DOKUMEN: ${c.source_title} ===\n${c.content}`)
     .join("\n\n");
 
   const toolPrompts = {
@@ -1979,28 +1984,28 @@ export async function generateNotebookStudyTool(env, notebookId, toolType = "sum
       instruction: [
         "Buat RINGKASAN EKSEKUTIF (Study Guide) yang terstruktur dan mudah dipahami dari seluruh materi sumber di atas:",
         "1. Gambaran Umum (2-3 kalimat inti).",
-        "2. Poin Aturan / Ketentuan / Syarat Penting (dalam bentuk poin • disertai sitasi [NamaSumber, Bag. X]).",
-        "3. Angka, Nominal, Kuota, atau Jadwal Penting (jika ada di dokumen, dengan sitasi).",
+        "2. Poin Aturan / Ketentuan / Syarat Penting (dalam bentuk poin • yang bersih dan jelas).",
+        "3. Angka, Nominal, Kuota, atau Jadwal Penting (jika ada di dokumen).",
         "4. Daftar Istilah / Poin Kunci yang Wajib Diingat.",
-        "Hanya gunakan fakta yang benar-benar tertulis pada dokumen sumber."
+        "Hanya gunakan fakta yang benar-benar tertulis pada dokumen sumber, tanpa menempelkan tag sitasi kurung siku di akhir kalimat."
       ].join("\n")
     },
     faq: {
       title: "❓ DAFTAR FAQ OTOMATIS",
       instruction: [
-        "Susun 7 sampai 10 pertanyaan yang paling sering ditanyakan (FAQ) berdasarkan dokumen sumber di atas, lengkap dengan jawaban singkat, akurat, dan sitasi [NamaSumber, Bag. X] pada tiap jawaban.",
+        "Susun 7 sampai 10 pertanyaan yang paling sering ditanyakan (FAQ) berdasarkan dokumen sumber di atas, lengkap dengan jawaban singkat dan akurat.",
         "Format tiap nomor:",
         "1. Q: <pertanyaan>",
-        "   A: <jawaban akurat dari dokumen> [NamaSumber, Bag. X]",
-        "Dilarang membuat fakta di luar dokumen."
+        "   A: <jawaban akurat dari dokumen>",
+        "Dilarang membuat fakta di luar dokumen dan jangan menulis tag sitasi kurung siku [NamaSumber, Bag. X] di dalam jawaban."
       ].join("\n")
     },
     quiz: {
       title: "📝 KUIS & LATIHAN SOAL",
       instruction: [
         "Buat 5 soal pilihan ganda (A, B, C, D) yang menguji pemahaman penting terhadap dokumen sumber di atas.",
-        "Setelah 5 soal, sertakan bagian \"KUNCI JAWABAN & PEMBAHASAN\" di bagian paling bawah lengkap dengan sitasi [NamaSumber, Bag. X] untuk tiap soal.",
-        "Pastikan hanya ada satu jawaban paling benar sesuai dokumen sumber."
+        "Setelah 5 soal, sertakan bagian \"KUNCI JAWABAN & PEMBAHASAN\" di bagian paling bawah.",
+        "Pastikan hanya ada satu jawaban paling benar sesuai dokumen sumber, tanpa tag sitasi kurung siku [NamaSumber, Bag. X]."
       ].join("\n")
     }
   };
@@ -2009,7 +2014,7 @@ export async function generateNotebookStudyTool(env, notebookId, toolType = "sum
   const systemPrompt = [
     `Anda adalah Studio Analis Dokumen untuk Ruang Materi "${nb.title}".`,
     "Gunakan HANYA isi dokumen yang diberikan. Jangan mengarang informasi di luar sumber.",
-    "Sertakan sitasi [NamaSumber, Bag. X] untuk fakta penting. Gunakan Bahasa Indonesia yang rapi."
+    "JANGAN menulis tag sitasi dalam kurung siku seperti [NamaSumber, Bag. X] atau nama file/waktu unggah di akhir poin. Gunakan Bahasa Indonesia yang bersih dan rapi."
   ].join("\n");
 
   const rawOutput = await askGemini(env, {
@@ -2299,7 +2304,7 @@ export async function handleNotebookCallback(env, query, chatId, admin) {
       `💬 *MODE TANYA JAWAB AKTIF*\n` +
       `📚 Ruang: *${escapeMd(nb.title)}* (${nb.source_count} sumber, ${nb.total_chunks} bagian)\n\n` +
       "Ketik pertanyaan apa saja tentang isi dokumen di ruang ini.\n" +
-      "AI akan menjawab *hanya berdasarkan dokumen* lengkap dengan sitasi `[NamaFile, Bag. X]`.\n\n" +
+      "AI akan menjawab *hanya berdasarkan dokumen* di ruang ini secara bersih & rapi.\n\n" +
       "_Anda bisa bertanya berkali-kali. Klik tombol di bawah atau ketik_ `/selesai` _untuk keluar._",
       {
         parse_mode: "Markdown",
