@@ -21,6 +21,7 @@ Telegram AI bot berbasis Cloudflare Workers + D1 + Gemini API. Source code dikel
 - **Pengaturan Kuota Harian**: Langsung via chat admin (`/setkuota`, `/getkuota`, `/resetkuota`, `/resetuser`)
 - **Pengaturan Sandi Admin Web**: Langsung via chat admin (`/getpass`, `/setpass`, `/resetpass`)
 - **Analisis Multimodal**: Foto, dokumen PDF, dan pesan suara
+- **Portal Klien CS AI** (`/portal/<slug>`): klien login dengan Kunci Portal (ditampilkan admin di detail klien CS AI), mengisi materi sendiri (teks, link, upload PDF/Word/Excel/PPT/TXT), dan menautkan WhatsApp mereka via QR Code sebagai WhatsApp CS AI (sesi gateway `cs_<id>`). **Gateway WhatsApp harus di-update** ke versi terbaru agar mendukung `/sessions/create`.
 - **Dashboard Admin**: Statistik, daftar pengguna, broadcast pesan, link website
 - **CI/CD Otomatis**: GitHub Actions untuk migrasi D1 dan deployment ke Cloudflare Workers
 

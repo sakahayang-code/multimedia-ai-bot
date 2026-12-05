@@ -2690,3 +2690,37 @@ export async function handleNotebookCommand(env, chatId, userId, text, admin) {
   await deleteSetting(env, `admin_state_${uid}`);
   await sendAdminNotebooksMenu(env, chatId, uid, 0);
 }
+
+/* ============================================================================
+ * INGEST UNTUK PORTAL KLIEN (upload file web / link / teks tempel)
+ * ========================================================================== */
+
+export async function extractSourceFromWebFile(env, { fileName = "dokumen", mime = "", bytes, title = "" }) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (u8.byteLength > MAX_FILE_BYTES) {
+    throw new Error("Ukuran file melebihi batas 10 MB.");
+  }
+  const cleanName = String(fileName || "dokumen").trim();
+  const ext = getFileExtension(cleanName);
+  const mt = String(mime || "").toLowerCase();
+  const finalTitle = String(title || "").trim() || cleanName;
+
+  if (PLAIN_TEXT_EXTS.has(ext) || mt.startsWith("text/plain") || mt === "text/csv" || mt === "application/json" || mt === "text/markdown") {
+    return { title: finalTitle, sourceType: "text", rawText: new TextDecoder("utf-8", { fatal: false }).decode(u8) };
+  }
+  if (HTML_EXTS.has(ext) || mt === "text/html") {
+    return { title: finalTitle, sourceType: "text", rawText: stripHtmlToText(new TextDecoder("utf-8", { fatal: false }).decode(u8)) };
+  }
+  if (OFFICE_ZIP_EXTS.has(ext)) {
+    const rawText = await extractTextFromZipOffice(u8, ext);
+    return { title: finalTitle, sourceType: ext, rawText };
+  }
+  if (ext === "pdf" || mt === "application/pdf") {
+    return await extractPdfBytesWithFallback(env, u8, finalTitle, cleanName);
+  }
+  throw new Error("Format file belum didukung. Gunakan PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), atau TXT/CSV.");
+}
+
+export async function extractSourceFromWebUrl(env, url, customTitle = "") {
+  return await fetchPublicUrlSource(env, String(url || "").trim(), customTitle);
+}

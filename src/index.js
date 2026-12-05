@@ -1,5 +1,6 @@
 import { telegram, sendText, sendPhoto, sendVideo, answerCallback, getTelegramFile, sendDocument } from "./lib/telegram.js";
 import { WA_INDEX_BASE64, WA_PACKAGE_BASE64 } from "./wa-gateway-source.js";
+import { handleClientPortalRoute, handleClientWaEvent, isClientWaPayload } from "./lib/client_portal.js";
 import {
   getActiveGitHubToken,
   hasCustomGitHubToken,
@@ -5660,6 +5661,13 @@ async function generateWaRadarDigest(env) {
 async function handleWhatsAppWebhook(env, payload, origin, ctx = null) {
   if (!payload || !payload.event) {
     return json({ ok: false, error: "Missing event in payload" }, 400);
+  }
+
+  // Sesi WhatsApp milik klien CS AI (cs_<tenantId>) ditangani terpisah dari bot utama
+  if (isClientWaPayload(payload)) {
+    return await handleClientWaEvent(env, payload, {
+      notifyAdminFn: (txt, extra) => broadcastToAdmins(env, txt, extra)
+    });
   }
 
   if (payload.event === "register_gateway") {
@@ -20621,6 +20629,10 @@ export default {
         workerOrigin: url.origin
       });
       if (formSubmitResp) return formSubmitResp;
+    }
+    if (url.pathname.startsWith("/portal/") || url.pathname.startsWith("/api/portal/")) {
+      const portalResp = await handleClientPortalRoute(request, env, url);
+      if (portalResp) return portalResp;
     }
     if (url.pathname.startsWith("/cs/") && request.method === "GET") {
       const csPageResp = await handleCsSaasPageRoute(request, env, url.pathname, url.origin);
