@@ -5970,7 +5970,31 @@ async function sendAdminWhatsAppMenu(env, chatId) {
   const mode = await getWaReplyMode(env);
   const keywords = await getWaKeywords(env);
   const allowedDocs = await getWaDocAllowedNumbers(env);
-  const modeBadge = mode === "keyword_only" ? "🔒 *Hanya Kata Kunci (Dibatasi)*" : "🤖 *Semua Pesan (AI Bebas)*";
+  const modeBadge = mode === "keyword_only"
+    ? "🔒 *Hanya Kata Kunci (Dibatasi)*"
+    : "🤖 *Semua Pesan (AI Bebas)*";
+  const workerOrigin = "https://multimedia-ai-bot.info-sakahayang.workers.dev";
+
+  const commonRows = [
+    [{ text: "🎯 AI Radar & Filter WA", callback_data: "menu_wa_radar" }],
+    [
+      { text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" },
+      { text: "🔐 Izin Dokumen", callback_data: "wa_doc_access_menu" }
+    ],
+    [
+      { text: "🔁 Restart Koneksi WA", callback_data: "wa_restart_session" },
+      { text: "🛠️ Perbaiki Sesi Pesan", callback_data: "wa_repair_session" }
+    ],
+    [
+      { text: "🩺 Diagnostik & Log WA", callback_data: "wa_diag_check" },
+      { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }
+    ],
+    [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }],
+    [
+      { text: "👑 Panel Admin", callback_data: "menu_admin" },
+      { text: "🔙 Menu Utama", callback_data: "menu_home" }
+    ]
+  ];
 
   let statusText = "";
   let buttons = [];
@@ -5980,148 +6004,92 @@ async function sendAdminWhatsAppMenu(env, chatId) {
       "📱 *Integrasi WhatsApp Multi-Device (Multi-Bot)*\n\n" +
       "⚠️ *Status Gateway: Belum Dikonfigurasi*\n\n" +
       `🎯 *Mode Balasan:* ${modeBadge}\n` +
-      `📝 *Kata Kunci Aktif:* \`${keywords.length}\` kata kunci\n` +
-      `🔐 *Izin Akses Dokumen:* \`${allowedDocs.length}\` nomor diizinkan\n\n` +
-      "Server WhatsApp Gateway belum dihubungkan. Jalankan skrip instalasi di Termux HP Anda.";
-
+      `📝 *Kata Kunci Aktif:* ${keywords.length} kata kunci\n` +
+      `🔐 *Izin Akses Dokumen:* ${allowedDocs.length} nomor diizinkan\n\n` +
+      "Server WhatsApp Gateway belum dihubungkan. Atur URL Gateway terlebih dahulu.";
     buttons = [
-      [{ text: "📝 Kelola Kata Kunci & Jawaban", callback_data: "wa_manage_keywords" }],
-      [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
       [{ text: "⚙️ Atur URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "📖 Panduan Deploy Gateway", callback_data: "wa_guide" }],
-      [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
+      ...commonRows
     ];
   } else if (!status.ok) {
     statusText =
       "📱 *Integrasi WhatsApp Multi-Device (Multi-Bot)*\n\n" +
-      `🌐 *URL Gateway:* \`${url}\`\n` +
-      `⚠️ *Status:* 🔴 Offline / Tidak Dapat Dihubungi\n` +
+      `🌐 *URL Gateway:* ${url}\n` +
+      "🔴 *Status Gateway: OFFLINE / TIDAK DAPAT DIHUBUNGI*\n" +
       `Keterangan: ${status.error || "Gagal terkoneksi"}\n\n` +
       `🎯 *Mode Balasan:* ${modeBadge}\n` +
-      `📝 *Kata Kunci Aktif:* \`${keywords.length}\` kata kunci\n` +
-      `🔐 *Izin Akses Dokumen:* \`${allowedDocs.length}\` nomor diizinkan\n\n` +
-      "Pastikan Termux di HP Anda sedang aktif.";
-
-    const workerOrigin = "https://multimedia-ai-bot.info-sakahayang.workers.dev";
+      `📝 *Kata Kunci Aktif:* ${keywords.length} kata kunci\n` +
+      `🔐 *Izin Akses Dokumen:* ${allowedDocs.length} nomor diizinkan\n\n` +
+      "Pastikan WhatsApp Gateway di Termux berjalan dan URL dapat diakses.";
     buttons = [
       [{ text: "🚀 Buka Termux di HP", url: `${workerOrigin}/wa/open` }],
       [{ text: "🔄 Coba Hubungkan Ulang", callback_data: "wa_refresh_status" }],
-      [{ text: "⚡ Panduan Auto-Start 24/7", callback_data: "wa_autostart_guide" }],
-      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }],
-      [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
-      [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
+      ...commonRows
     ];
-  } else if (Array.isArray(status.sessions) && status.sessions.length > 0) {
-    // Mode Multi-Session
+  } else {
+    // Sesi pelanggan CS AI tidak boleh tampil sebagai bot admin di menu ini.
+    const sessions = Array.isArray(status.sessions)
+      ? status.sessions.filter(s => s && !String(s.id || "").startsWith("cs_"))
+      : [];
     const sessionDetails = [];
-    const actionRows = [];
+    const sessionRows = [];
 
-    for (let i = 0; i < status.sessions.length; i++) {
-      const s = status.sessions[i];
-      const sName = s.name || (s.id === "bot2" ? "Bot Kedua" : "Bot Utama");
-      const sId = s.id || `bot${i + 1}`;
-
-      if (s.connected) {
-        const phone = s.user?.phone || "Aktif";
-        const userName = s.user?.name || "WhatsApp Bot";
-        const pongLine = typeof s.lastPongAgoSec === "number"
-          ? `\n• Kesehatan Sinyal: ${s.lastPongAgoSec <= 120 ? "💚 Stabil" : "🟠 Lambat"} (ping ${s.lastPongAgoSec} dtk lalu)`
+    for (const [index, session] of sessions.entries()) {
+      const id = String(session.id || (index === 0 ? "default" : `bot${index + 1}`));
+      const name = session.name || (id === "default" ? "Bot Utama" : id === "bot2" ? "Bot Kedua" : `Bot ${index + 1}`);
+      if (session.connected) {
+        const phone = session.user?.phone ? `+${session.user.phone}` : "Aktif";
+        const account = session.user?.name || "WhatsApp";
+        const ping = typeof session.lastPongAgoSec === "number"
+          ? `\n• Ping terakhir: ${session.lastPongAgoSec} detik lalu`
           : "";
         sessionDetails.push(
-          `🤖 *${i + 1}. ${sName}* (\`${sId}\`)\n` +
-          `• Status: 🟢 *TERHUBUNG*\n` +
-          `• Nomor: \`+${phone}\`\n` +
-          `• Akun: ${userName}${pongLine}`
+          `🤖 *${name}* (${id})\n• Status: 🟢 *TERHUBUNG*\n• Nomor: ${phone}\n• Akun: ${account}${ping}`
         );
-        actionRows.push([{ text: `🔌 Logout ${sName}`, callback_data: `wa_disconnect_${sId}` }]);
+        sessionRows.push([{ text: `🔌 Logout ${name}`, callback_data: `wa_disconnect_${id}` }]);
       } else {
-        const ld = s.lastDisconnect;
-        const statusLabel = s.hasSavedSession
-          ? (s.status === "connecting" ? "🟡 *MENYAMBUNG ULANG*" : "🟠 *TERPUTUS (SESI TERSIMPAN)*")
-          : "🟡 *MENUNGGU SCAN QR*";
-        const reasonNote = ld?.statusCode
-          ? `Terputus (kode ${ld.statusCode})`
-          : (s.hasSavedSession ? "Memulihkan sesi tersimpan" : "Belum terhubung");
-        sessionDetails.push(
-          `🤖 *${i + 1}. ${sName}* (\`${sId}\`)\n` +
-          `• Status: ${statusLabel}\n` +
-          `• Keterangan: ${reasonNote}`
-        );
-        if (s.hasSavedSession) {
-          actionRows.push([
-            { text: `📷 Scan QR ${sName}`, callback_data: `wa_scan_qr_${sId}` },
-            { text: `🔌 Reset ${sName}`, callback_data: `wa_disconnect_${sId}` }
-          ]);
-        } else {
-          actionRows.push([{ text: `📷 Scan QR ${sName}`, callback_data: `wa_scan_qr_${sId}` }]);
-        }
+        const state = session.hasQr
+          ? "🟡 *QR SIAP DIPINDAI*"
+          : session.status === "connecting" || session.status === "reconnecting"
+            ? "🟠 *SEDANG MENYAMBUNG*"
+            : session.hasSavedSession
+              ? "🟠 *TERPUTUS (SESI TERSIMPAN)*"
+              : "⚪ *BELUM TERHUBUNG*";
+        const reason = session.lastDisconnect?.message
+          ? `\n• Keterangan: ${String(session.lastDisconnect.message).slice(0, 180)}`
+          : "";
+        sessionDetails.push(`🤖 *${name}* (${id})\n• Status: ${state}${reason}`);
+        sessionRows.push([{ text: `📷 Tampilkan QR ${name}`, callback_data: `wa_scan_qr_${id}` }]);
       }
     }
 
+    if (!sessions.length && status.connected) {
+      sessionDetails.push(
+        `🤖 *Bot Utama*\n• Status: 🟢 *TERHUBUNG*\n• Nomor: ${status.user?.phone ? "+" + status.user.phone : "Aktif"}`
+      );
+      sessionRows.push([{ text: "🔌 Logout Bot Utama", callback_data: "wa_disconnect_default" }]);
+    } else if (!sessions.length) {
+      sessionDetails.push("Belum ada sesi WhatsApp admin yang terdaftar.");
+      sessionRows.push([{ text: "📷 Minta QR Code WhatsApp", callback_data: "wa_scan_qr_default" }]);
+    }
+
     statusText =
-      "📱 *Integrasi WhatsApp Multi-Device (Multi-Bot)*\n\n" +
-      `🌐 *URL Gateway:* \`${url}\`\n` +
+      "📱 *Kelola WhatsApp Multi-Device*\n\n" +
+      `🌐 *Gateway:* ${url}\n` +
+      "🟢 *Status Gateway: ONLINE*\n" +
       `🎯 *Mode Balasan:* ${modeBadge}\n` +
-      `📝 *Kata Kunci Aktif:* \`${keywords.length}\` kata kunci\n` +
-      `🔐 *Izin Akses Dokumen:* \`${allowedDocs.length}\` nomor diizinkan\n\n` +
-      "──────── *Status Sesi WhatsApp* ────────\n" +
-      sessionDetails.join("\n\n") + "\n" +
-      "────────────────────────────────────\n\n" +
+      `📝 *Kata Kunci Aktif:* ${keywords.length}\n` +
+      `🔐 *Nomor Izin Dokumen:* ${allowedDocs.length}\n\n` +
+      "──────── *STATUS SESI ADMIN* ────────\n" +
+      sessionDetails.join("\n\n") +
+      "\n\n────────────────────────────────\n" +
       (mode === "keyword_only"
-        ? "🔒 *Aturan Aktif:* Seluruh bot WhatsApp yang terhubung hanya membalas pesan yang cocok dengan kata kunci terdaftar. Pengambilan dokumen hanya dilayani bagi nomor yang diizinkan."
-        : "🤖 *Aturan Aktif:* Seluruh bot WhatsApp yang terhubung membalas semua pesan menggunakan AI Gemini. Pengambilan berkas fisik dokumen dibatasi hanya bagi nomor yang diizinkan.");
+        ? "\n🔒 Bot hanya membalas pesan yang cocok dengan kata kunci terdaftar."
+        : "\n🤖 Bot membalas pesan masuk menggunakan AI Gemini.") +
+      "\n📌 Sesi pelanggan CS AI tidak ditampilkan di menu admin ini.";
 
-    buttons = [
-      ...actionRows,
-      [{ text: "🎯 AI Radar & Filter WA", callback_data: "menu_wa_radar" }],
-      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }, { text: "🔐 Izin Dokumen", callback_data: "wa_doc_access_menu" }],
-      [{ text: "🔁 Restart Koneksi WA", callback_data: "wa_restart_session" }, { text: "🛠️ Perbaiki Sesi Pesan", callback_data: "wa_repair_session" }],
-      [{ text: "🩺 Diagnostik & Log WA", callback_data: "wa_diag_check" }, { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }],
-      [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }],
-      [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
-    ];
-  } else if (status.connected) {
-    const phone = status.user?.phone || "Aktif";
-    statusText =
-      "📱 *Integrasi WhatsApp Multi-Device (Multi-Bot)*\n\n" +
-      `🌐 *URL Gateway:* \`${url}\`\n` +
-      `🟢 *Status Koneksi:* **TERHUBUNG**\n` +
-      `📱 *Nomor WhatsApp:* \`+${phone}\`\n` +
-      `👤 *Nama:* ${status.user?.name || "-"}\n\n` +
-      `🎯 *Mode Balasan:* ${modeBadge}\n` +
-      `📝 *Kata Kunci Aktif:* \`${keywords.length}\` kata kunci\n` +
-      `🔐 *Izin Akses Dokumen:* \`${allowedDocs.length}\` nomor diizinkan\n\n` +
-      (mode === "keyword_only"
-        ? "🔒 *Aturan Aktif:* Bot hanya akan membalas pesan WhatsApp yang cocok dengan kata kunci terdaftar. Pengambilan dokumen hanya dilayani bagi nomor yang diizinkan."
-        : "🤖 *Aturan Aktif:* Bot membalas semua pesan WhatsApp yang masuk menggunakan AI Gemini. Pengambilan berkas fisik dokumen dibatasi hanya bagi nomor yang diizinkan.");
-
-    buttons = [
-      [{ text: "🎯 AI Radar & Filter WA", callback_data: "menu_wa_radar" }],
-      [{ text: "📷 Scan QR Bot Kedua", callback_data: "wa_scan_qr_bot2" }],
-      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }],
-      [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
-      [{ text: "🛠️ Perbaiki Sesi Pesan", callback_data: "wa_repair_session" }],
-      [{ text: "🔄 Refresh Status", callback_data: "wa_refresh_status" }, { text: "⚡ Update Kode Gateway", callback_data: "wa_update_gateway" }],
-      [{ text: "🔌 Logout WhatsApp Utama", callback_data: "wa_disconnect_default" }],
-      [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
-    ];
-  } else {
-    statusText =
-      "📱 *Integrasi WhatsApp Multi-Device (Multi-Bot)*\n\n" +
-      `🌐 *URL Gateway:* \`${url}\`\n` +
-      `🟡 *Status Koneksi:* **MENUNGGU SCAN QR CODE**\n\n` +
-      `🎯 *Mode Balasan:* ${modeBadge}\n` +
-      `📝 *Kata Kunci Aktif:* \`${keywords.length}\` kata kunci\n` +
-      `🔐 *Izin Akses Dokumen:* \`${allowedDocs.length}\` nomor diizinkan\n\n` +
-      "Klik tombol **📷 Minta QR Code WhatsApp** di bawah untuk menampilkan QR Code langsung di chat ini, lalu scan dari aplikasi WhatsApp di HP Anda.";
-
-    buttons = [
-      [{ text: "📷 Minta QR Code WhatsApp", callback_data: "wa_scan_qr_default" }],
-      [{ text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" }],
-      [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
-      [{ text: "🔄 Cek Status Koneksi", callback_data: "wa_refresh_status" }],
-      [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
-    ];
+    buttons = [...sessionRows, ...commonRows];
   }
 
   await sendText(env, chatId, statusText, {
