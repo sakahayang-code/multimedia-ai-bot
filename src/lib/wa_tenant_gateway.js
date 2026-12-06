@@ -76,16 +76,32 @@ export async function getTenantWaStatus(env, sessionId) {
   if (r.error) return { ok: false, error: r.error };
   if (!r.ok) return { ok: false, error: `Gateway HTTP ${r.status}` };
   const data = await r.res.json().catch(() => ({}));
-  // Gateway mengembalikan daftar semua sesi bila ID tidak dikenal
-  if (data.id !== sessionId) return { ok: true, exists: false, connected: false, status: "none" };
+
+  // Gateway versi terbaru mengembalikan satu sesi pada /status?session=<id>.
+  // Beberapa versi/konfigurasi lama mengembalikan daftar sessions[].
+  // Cari ID tenant secara eksplisit agar status bot utama tidak pernah
+  // dianggap sebagai status WhatsApp milik klien.
+  const session = data.id === sessionId
+    ? data
+    : (Array.isArray(data.sessions)
+        ? data.sessions.find(item => item && String(item.id || "") === String(sessionId))
+        : null);
+
+  if (!session) {
+    return { ok: true, exists: false, connected: false, status: "none", hasQr: false };
+  }
+
+  const status = String(session.status || "unknown").toLowerCase();
+  const connected = session.connected === true || status === "connected";
   return {
     ok: true,
     exists: true,
-    connected: Boolean(data.connected),
-    status: data.status || "unknown",
-    phone: data.user?.phone || null,
-    name: data.user?.name || null,
-    hasQr: Boolean(data.hasQr)
+    connected,
+    status: connected ? "connected" : status,
+    phone: session.user?.phone || session.user?.id?.split("@")[0] || null,
+    name: session.user?.name || null,
+    hasQr: Boolean(session.hasQr),
+    hasSavedSession: Boolean(session.hasSavedSession)
   };
 }
 
