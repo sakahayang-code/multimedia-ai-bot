@@ -3750,8 +3750,6 @@ async function sendAdminAbmMenu(env, chatId) {
     ]
   ];
 
-  buttons.push([{ text: "⚙️ Pengaturan URL Gateway", callback_data: "wa_set_url_prompt" }]);
-
   await sendText(env, chatId, statusText, {
     parse_mode: "Markdown",
     reply_markup: { inline_keyboard: buttons }
@@ -5989,6 +5987,7 @@ async function sendAdminWhatsAppMenu(env, chatId) {
     buttons = [
       [{ text: "📝 Kelola Kata Kunci & Jawaban", callback_data: "wa_manage_keywords" }],
       [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
+      [{ text: "⚙️ Atur URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "📖 Panduan Deploy Gateway", callback_data: "wa_guide" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
     ];
