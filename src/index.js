@@ -3750,6 +3750,8 @@ async function sendAdminAbmMenu(env, chatId) {
     ]
   ];
 
+  buttons.push([{ text: "⚙️ Pengaturan URL Gateway", callback_data: "wa_set_url_prompt" }]);
+
   await sendText(env, chatId, statusText, {
     parse_mode: "Markdown",
     reply_markup: { inline_keyboard: buttons }
@@ -5987,7 +5989,6 @@ async function sendAdminWhatsAppMenu(env, chatId) {
     buttons = [
       [{ text: "📝 Kelola Kata Kunci & Jawaban", callback_data: "wa_manage_keywords" }],
       [{ text: "🔐 Izin Akses Dokumen", callback_data: "wa_doc_access_menu" }],
-      [{ text: "⚙️ Atur URL Gateway", callback_data: "wa_set_url_prompt" }],
       [{ text: "📖 Panduan Deploy Gateway", callback_data: "wa_guide" }],
       [{ text: "👑 Panel Admin", callback_data: "menu_admin" }, { text: "🔙 Menu Utama", callback_data: "menu_home" }]
     ];
@@ -17889,28 +17890,61 @@ async function loadWaConfig() {
 
     if (res.gatewayStatus && res.gatewayStatus.ok) {
       const gs = res.gatewayStatus;
-      if (gs.connected) {
+      // /status Gateway mengirim sessions[] dan hasQr, bukan properti qr.
+      // Dashboard hanya menampilkan sesi admin (default/bot2), bukan sesi pelanggan CS AI.
+      const adminSessions = Array.isArray(gs.sessions)
+        ? gs.sessions.filter(s => s && !String(s.id || "").startsWith("cs_"))
+        : [];
+      const connectedSessions = adminSessions.filter(s => s.connected);
+      const qrSessions = adminSessions.filter(s => s.hasQr);
+      const sessionLabel = s => s.name || (s.id === "bot2" ? "Bot Kedua" : "Bot Utama");
+      const sessionLines = adminSessions.map(s => {
+        const state = s.connected
+          ? "🟢 TERHUBUNG" 
+          : (s.hasQr ? "🟡 QR SIAP DIPINDAI" : "⚪ " + (s.status || "Terputus"));
+        const phone = s.connected && s.user?.phone ? " — +" + esc(s.user.phone) : "";
+        return "<div><b>" + esc(sessionLabel(s)) + ":</b> " + state + phone + "</div>";
+      }).join("");
+
+      if (connectedSessions.length) {
+        const first = connectedSessions[0];
         if (badge) {
           badge.className = "badge badge-green";
-          badge.textContent = "🟢 Terhubung: " + (gs.user?.phone || gs.user?.id || "WhatsApp");
+          badge.textContent = "🟢 Terhubung (" + connectedSessions.length + ")";
         }
-        if (details) details.innerHTML = "WhatsApp aktif dan terhubung sebagai <b>+" + (gs.user?.phone || gs.user?.id || "") + "</b> (" + esc(gs.user?.name || "WhatsApp Bot") + "). Gateway: <code>" + esc(res.url) + "</code>";
-      } else if (gs.qr) {
+        if (details) {
+          details.innerHTML =
+            sessionLines +
+            "<div style='margin-top:6px'>Gateway: <code>" + esc(res.url) + "</code></div>" +
+            (qrSessions.length ? "<div>QR tersedia untuk: " + qrSessions.map(s => esc(sessionLabel(s))).join(", ") + "</div>" : "");
+        }
+      } else if (qrSessions.length) {
         if (badge) {
           badge.className = "badge";
           badge.style.background = "#854d0e";
           badge.style.color = "#fef08a";
-          badge.textContent = "🟡 Siap Scan QR";
+          badge.textContent = "🟡 QR Siap Dipindai";
         }
-        if (details) details.innerHTML = "Gateway online, QR Code tersedia! Buka bot Telegram dan ketik <code>/whatsapp</code> lalu klik <b>📷 Scan QR Code</b> untuk menghubungkan perangkat.";
+        if (details) {
+          details.innerHTML =
+            "Gateway online. QR Code tersedia untuk " + qrSessions.map(s => "<b>" + esc(sessionLabel(s)) + "</b>").join(", ") +
+            ". Buka bot Telegram, ketik <code>/whatsapp</code>, lalu pilih tombol Scan QR." +
+            "<div style='margin-top:6px'>" + sessionLines + "</div>";
+        }
       } else {
+        const legacyConnected = !adminSessions.length && Boolean(gs.connected);
         if (badge) {
           badge.className = "badge";
-          badge.style.background = "#1e293b";
-          badge.style.color = "#94a3b8";
-          badge.textContent = "⚪ " + (gs.status || "Disconnected");
+          badge.style.background = legacyConnected ? "#14532d" : "#1e293b";
+          badge.style.color = legacyConnected ? "#86efac" : "#94a3b8";
+          badge.textContent = legacyConnected
+            ? "🟢 Terhubung: " + (gs.user?.phone || gs.user?.id || "WhatsApp")
+            : "⚪ " + (adminSessions[0]?.status || gs.status || "Disconnected");
         }
-        if (details) details.innerHTML = "Gateway online di <code>" + esc(res.url) + "</code>, status: <b>" + esc(gs.status || "disconnected") + "</b>. Buka bot Telegram untuk scan QR.";
+        if (details) {
+          details.innerHTML = (sessionLines || "Gateway online, tetapi belum ada sesi WhatsApp admin yang terhubung atau QR tersedia.") +
+            "<div style='margin-top:6px'>Gateway: <code>" + esc(res.url) + "</code>. Buka bot Telegram untuk meminta QR.</div>";
+        }
       }
     } else {
       if (badge) {
@@ -17929,7 +17963,6 @@ async function loadWaConfig() {
     if (details) details.textContent = e.message;
   }
 }
-
 async function saveWaConfig() {
   const url = (document.getElementById("waGatewayUrl").value || "").trim();
   const secret = (document.getElementById("waGatewaySecret").value || "").trim();
