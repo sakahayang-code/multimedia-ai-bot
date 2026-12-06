@@ -20436,6 +20436,62 @@ export default {
       await registerTelegramBotCommands(env);
     } catch {}
     const url = new URL(request.url);
+    // --- UPDATE URL CLOUDFLARE QUICK TUNNEL WHATSAPP GATEWAY ---
+    if (url.pathname === "/api/wa-gateway/tunnel-update") {
+      if (request.method !== "POST") {
+        return json({ ok: false, error: "Method not allowed" }, 405);
+      }
+      const expectedSecret = String(env.WA_TUNNEL_UPDATE_SECRET || "");
+      const incomingSecret = String(request.headers.get("x-wa-tunnel-secret") || "");
+      if (!expectedSecret) {
+        return json({ ok: false, error: "Endpoint belum dikonfigurasi" }, 503);
+      }
+      // Perbandingan tetap memeriksa seluruh karakter untuk mengurangi kebocoran timing.
+      let diff = expectedSecret.length ^ incomingSecret.length;
+      const maxLength = Math.max(expectedSecret.length, incomingSecret.length);
+      for (let i = 0; i < maxLength; i++) {
+        diff |= (expectedSecret.charCodeAt(i) || 0) ^ (incomingSecret.charCodeAt(i) || 0);
+      }
+      if (diff !== 0) return json({ ok: false, error: "Unauthorized" }, 401);
+      if (!env.DB) return json({ ok: false, error: "D1 binding tidak tersedia" }, 503);
+      const contentLength = Number(request.headers.get("content-length") || 0);
+      if (contentLength > 2048) return json({ ok: false, error: "Payload terlalu besar" }, 413);
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ ok: false, error: "JSON tidak valid" }, 400);
+      }
+      const tunnelUrl = String(body?.url || "").trim();
+      let parsed;
+      try {
+        parsed = new URL(tunnelUrl);
+      } catch {
+        return json({ ok: false, error: "URL Tunnel tidak valid" }, 400);
+      }
+      if (
+        parsed.protocol !== "https:" ||
+        !parsed.hostname.endsWith(".trycloudflare.com") ||
+        parsed.hostname === "trycloudflare.com" ||
+        parsed.username ||
+        parsed.password ||
+        parsed.port ||
+        parsed.pathname !== "/" ||
+        parsed.search ||
+        parsed.hash
+      ) {
+        return json({ ok: false, error: "Hanya URL HTTPS Cloudflare Quick Tunnel yang diizinkan" }, 400);
+      }
+      try {
+        await env.DB.prepare(
+          "INSERT INTO settings (key, value) VALUES ('wa_gateway_url', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        ).bind(parsed.origin).run();
+        return json({ ok: true, updated: "wa_gateway_url", url: parsed.origin });
+      } catch (error) {
+        console.error("Gagal memperbarui URL WhatsApp Tunnel:", error);
+        return json({ ok: false, error: "Gagal menyimpan URL Tunnel ke D1" }, 500);
+      }
+    }
     if (url.pathname === "/health") return json({ ok: true, app: env.APP_NAME || "Multimediatama Ai Bot" });
     if (url.pathname === "/assets/banner.jpg") {
       return Response.redirect("https://raw.githubusercontent.com/sakahayang-code/multimedia-ai-bot/main/assets/banner.jpg", 302);
