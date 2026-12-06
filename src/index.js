@@ -1376,7 +1376,23 @@ async function getWaGatewayStatus(env) {
       return { ok: false, configured: true, error: `Gateway HTTP ${res.status}` };
     }
     const data = await res.json();
-    return { ok: true, configured: true, ...data };
+    // Normalisasi lintas versi Gateway: dukung sessions[], health[] dan format legacy.
+    const rawSessions = Array.isArray(data.sessions) ? data.sessions : (Array.isArray(data.health) ? data.health : []);
+    const activeIds = Array.isArray(data.activeSessions) ? data.activeSessions.map(String) : [];
+    const sessions = rawSessions.map((s, index) => {
+      const id = String(s?.id || activeIds[index] || (index === 0 ? "default" : `bot${index + 1}`));
+      const connected = typeof s?.connected === "boolean" ? s.connected
+        : typeof s?.isConnected === "boolean" ? s.isConnected
+        : String(s?.status || "").toLowerCase() === "connected";
+      return { ...s, id, connected, status: s?.status || (connected ? "connected" : "disconnected") };
+    });
+    // Gateway lama hanya melaporkan sesi default di level teratas.
+    if (sessions.length === 0 && (data.connected === true || data.status === "connected")) {
+      sessions.push({ id: "default", name: data.name || "Bot Utama", connected: true, status: "connected", user: data.user || null });
+    }
+    const adminSessions = sessions.filter(s => !String(s.id || "").startsWith("cs_"));
+    const adminConnected = adminSessions.some(s => s.connected === true);
+    return { ...data, ok: true, configured: true, sessions, connected: adminConnected || (adminSessions.length === 0 && data.connected === true) };
   } catch (e) {
     return { ok: false, configured: true, error: "Tidak dapat menjangkau server gateway: " + e.message };
   }
