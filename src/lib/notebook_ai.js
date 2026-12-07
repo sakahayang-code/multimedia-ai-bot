@@ -2145,7 +2145,7 @@ async function findBestAdminNotebookForQuestion(env, notebooks, question, prefer
     if (!chunks.length) continue;
 
     const title = String(notebook.title || "").toLowerCase();
-    const sourceTitles = Array.from(new Set(chunks.map(c => String(c.source_title || "")));
+    const sourceTitles = Array.from(new Set(chunks.map(c => String(c.source_title || ""))));
     const titleText = (title + " " + sourceTitles.join(" ")).toLowerCase();
     let score = 0;
     let evidenceChunks = 0;
