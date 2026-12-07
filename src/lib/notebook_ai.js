@@ -2201,6 +2201,10 @@ export async function sendNotebookDetailMenu(env, chatId, userId, notebookId) {
 }
 
 async function sendNotebookSourcesMenu(env, chatId, notebookId) {
+  if (!(await isAdminNotebookId(env, notebookId))) {
+    await sendText(env, chatId, "🔒 Sumber materi ini bukan milik Bot Utama.");
+    return;
+  }
   const nb = await getNotebookById(env, notebookId);
   if (!nb) {
     await sendText(env, chatId, "⚠️ Ruang Materi tidak ditemukan.");
@@ -2391,6 +2395,11 @@ export async function handleNotebookCallback(env, query, chatId, admin) {
   }
 
   if (data.startsWith("nb_sum_") || data.startsWith("nb_faq_") || data.startsWith("nb_quiz_")) {
+    const requestedId = data.replace(/^nb_(sum|faq|quiz)_/, "");
+    if (!(await isAdminNotebookId(env, requestedId))) {
+      await answerCallback(env, query.id, "Ruang ini bukan milik Bot Utama.", true);
+      return true;
+    }
     const toolType = data.startsWith("nb_sum_") ? "summary" : data.startsWith("nb_faq_") ? "faq" : "quiz";
     const nbId = data.replace(/^nb_(sum|faq|quiz)_/, "");
     const labelMap = { summary: "Ringkasan Eksekutif", faq: "Daftar FAQ", quiz: "Kuis & Latihan Soal" };
@@ -2421,6 +2430,10 @@ export async function handleNotebookCallback(env, query, chatId, admin) {
 
   if (data.startsWith("nb_srcs_")) {
     const nbId = data.slice("nb_srcs_".length);
+    if (!(await isAdminNotebookId(env, nbId))) {
+      await answerCallback(env, query.id, "Ruang ini bukan milik Bot Utama.", true);
+      return true;
+    }
     await answerCallback(env, query.id, "Membuka daftar sumber...");
     await sendNotebookSourcesMenu(env, chatId, nbId);
     return true;
@@ -2441,6 +2454,10 @@ export async function handleNotebookCallback(env, query, chatId, admin) {
 
   if (data.startsWith("nb_delc_")) {
     const nbId = data.slice("nb_delc_".length);
+    if (!(await isAdminNotebookId(env, nbId))) {
+      await answerCallback(env, query.id, "Ruang ini bukan milik Bot Utama.", true);
+      return true;
+    }
     const nb = await getNotebookById(env, nbId);
     if (!nb) {
       await answerCallback(env, query.id, "Ruang tidak ditemukan", true);
@@ -2465,6 +2482,10 @@ export async function handleNotebookCallback(env, query, chatId, admin) {
 
   if (data.startsWith("nb_deld_")) {
     const nbId = data.slice("nb_deld_".length);
+    if (!(await isAdminNotebookId(env, nbId))) {
+      await answerCallback(env, query.id, "Ruang ini bukan milik Bot Utama.", true);
+      return true;
+    }
     await deleteNotebook(env, nbId);
     await deleteSetting(env, `nb_hist_${userId}_${nbId}`);
     const activeId = await getSetting(env, `nb_active_${userId}`);
