@@ -23,7 +23,7 @@ import { askGemini } from "./gemini.js";
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB aman untuk memori Worker
 const MAX_URL_BYTES = 512 * 1024;        // 512 KB halaman web
 const MAX_ZIP_EXTRACT_BYTES = 6 * 1024 * 1024; // 6 MB anti zip-bomb
-const MAX_CHUNKS_PER_SOURCE = 60;
+const MAX_CHUNKS_PER_SOURCE = 300;
 const CHUNK_SIZE = 1200;
 const CHUNK_OVERLAP = 150;
 const NOTEBOOKS_PER_PAGE = 6;
@@ -1134,8 +1134,8 @@ function tokenizeForSearch(text) {
  * Jika total potongan ringkas (<= topK dan <= maxTotalChars), seluruh potongan dikembalikan (recall 100%).
  */
 export function scoreAndRetrieveChunks(chunks, query, options = {}) {
-  const topK = Math.max(1, Number(options.topK || 8));
-  const maxTotalChars = Math.max(1000, Number(options.maxTotalChars || 11000));
+  const topK = Math.max(1, Number(options.topK || 14));
+  const maxTotalChars = Math.max(1000, Number(options.maxTotalChars || 18000));
   if (!Array.isArray(chunks) || chunks.length === 0) return [];
 
   const queryLower = String(query || "").toLowerCase().trim();
@@ -2043,8 +2043,8 @@ export async function answerFromNotebook(env, notebookId, question, options = {}
   }
   if (selectedChunks.length === 0) {
     selectedChunks = scoreAndRetrieveChunks(allChunks, retrievalQuery, {
-      topK: 8,
-      maxTotalChars: 11000
+      topK: 14,
+      maxTotalChars: 18000
     });
   }
 
@@ -2186,8 +2186,8 @@ async function findBestAdminNotebookForQuestion(env, notebooks, question, prefer
       if (evidenceChunks === 0 || matchedSignals.size < 2) continue;
     } else {
       const matched = scoreAndRetrieveChunks(chunks, expandNotebookQuestion(question), {
-        topK: 6,
-        maxTotalChars: 9000
+        topK: 10,
+        maxTotalChars: 14000
       });
       if (!matched.length) continue;
       evidenceChunks = matched.length;
