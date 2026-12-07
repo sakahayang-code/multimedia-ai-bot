@@ -2134,35 +2134,72 @@ function expandNotebookQuestion(question) {
 }
 
 async function findBestAdminNotebookForQuestion(env, notebooks, question, preferredId = "") {
-  const expandedQuestion = expandNotebookQuestion(question);
+  const lower = String(question || "").toLowerCase();
+  const isStudentTransferQuery =
+    /\\b(mutasi|pindah|perpindahan)\\b/.test(lower) &&
+    /\\b(siswa|peserta didik|murid|sekolah)\\b/.test(lower);
+
   const candidates = [];
   for (const notebook of notebooks || []) {
     const chunks = await getNotebookChunks(env, notebook.id);
     if (!chunks.length) continue;
-    const matched = scoreAndRetrieveChunks(chunks, expandedQuestion, {
-      topK: 6,
-      maxTotalChars: 9000
-    });
-    if (!matched.length) continue;
 
-    const sourceCount = new Set(matched.map(chunk => chunk.source_id)).size;
-    const titleText = `${notebook.title || ""} ${matched.map(chunk => chunk.source_title || "").join(" ")}`.toLowerCase();
-    let domainBoost = 0;
-    if (/mutasi|peserta didik|siswa|sekolah|kesiswaan/.test(expandedQuestion.toLowerCase()) &&
-        /siswa|peserta didik|kesiswaan|sekolah|mutasi/.test(titleText)) domainBoost += 8;
-    if (/ptk|tenaga kependidikan/.test(titleText) &&
-        /mutasi|pindah|peserta didik|siswa/.test(expandedQuestion.toLowerCase())) domainBoost -= 12;
+    const title = String(notebook.title || "").toLowerCase();
+    const sourceTitles = Array.from(new Set(chunks.map(c => String(c.source_title || "")));
+    const titleText = (title + " " + sourceTitles.join(" ")).toLowerCase();
+    let score = 0;
+    let evidenceChunks = 0;
+    const matchedSignals = new Set();
 
-    candidates.push({
-      notebook,
-      matchedCount: matched.length,
-      sourceCount,
-      score: matched.length * 3 + sourceCount * 2 + domainBoost +
-        (String(notebook.id) === String(preferredId) ? 0.25 : 0)
-    });
+    if (isStudentTransferQuery) {
+      // Hanya sinyal khusus mutasi peserta didik yang boleh menentukan ruang.
+      // Kata generik seperti "sekolah", "akun", atau "operator" tidak cukup.
+      const signalPatterns = [
+        [/\\b(mutasi|pindah|perpindahan)\\b/g, 5, "mutasi/pindah"],
+        [/\\b(siswa|peserta didik|murid)\\b/g, 4, "siswa/peserta didik"],
+        [/\\b(surat keterangan pindah|surat pindah|surat mutasi)\\b/g, 7, "surat pindah"],
+        [/\\b(sekolah asal|sekolah tujuan)\\b/g, 5, "asal/tujuan"],
+        [/\\b(rapor|nisn|dapodik|ijazah|akta kelahiran|kartu keluarga)\\b/g, 3, "dokumen siswa"]
+      ];
+
+      for (const chunk of chunks) {
+        const text = String(chunk.content || "").toLowerCase();
+        let chunkScore = 0;
+        for (const [pattern, weight, label] of signalPatterns) {
+          pattern.lastIndex = 0;
+          const matches = text.match(pattern);
+          if (matches?.length) {
+            chunkScore += weight * Math.min(matches.length, 3);
+            matchedSignals.add(label);
+          }
+        }
+        if (chunkScore >= 7) {
+          evidenceChunks++;
+          score += Math.min(chunkScore, 18);
+        }
+      }
+
+      if (/mutasi|siswa|peserta didik|kesiswaan|administrasi peserta didik|pindah sekolah/.test(titleText)) score += 12;
+      if (/diba gtk|gtk|operator sekolah|login|password|verifikasi akun|keamanan akun/.test(titleText)) score -= 18;
+
+      // Jangan memilih ruang yang hanya cocok karena kata generik.
+      if (evidenceChunks === 0 || matchedSignals.size < 2) continue;
+    } else {
+      const matched = scoreAndRetrieveChunks(chunks, expandNotebookQuestion(question), {
+        topK: 6,
+        maxTotalChars: 9000
+      });
+      if (!matched.length) continue;
+      evidenceChunks = matched.length;
+      score = matched.length * 3 + new Set(matched.map(c => c.source_id)).size * 2;
+      if (String(notebook.id) === String(preferredId)) score += 0.25;
+    }
+
+    candidates.push({ notebook, score, evidenceChunks, matchedSignals: Array.from(matchedSignals) });
   }
-  candidates.sort((a, b) => b.score - a.score);
-  return candidates[0]?.notebook || (notebooks || []).find(n => String(n.id) === String(preferredId)) || (notebooks || [])[0] || null;
+
+  candidates.sort((a, b) => b.score - a.score || b.evidenceChunks - a.evidenceChunks);
+  return candidates[0]?.notebook || null;
 }
 
 export async function generateNotebookStudyTool(env, notebookId, toolType = "summary") {
@@ -2893,6 +2930,15 @@ export async function handleNotebookCommand(env, chatId, userId, text, admin) {
     let targetNb = question
       ? await findBestAdminNotebookForQuestion(env, notebooks, question, activeId)
       : (notebooks.find(n => n.id === activeId) || notebooks[0]);
+
+    if (question && !targetNb) {
+      await sendText(env, chatId,
+        "⚠️ Saya belum menemukan Ruang Materi yang benar-benar memuat pembahasan tentang mutasi siswa. Saya tidak akan mengarahkan pertanyaan ini ke DIBA GTK atau DATABASE PTK hanya karena ada kata yang mirip.\n\nSilakan periksa apakah dokumen persyaratan mutasi peserta didik sudah diunggah ke salah satu Ruang Materi administrator.",
+        { reply_markup: { inline_keyboard: [[{ text: "📚 Buka Daftar Ruang Materi", callback_data: "menu_admin_notebooks" }]] } }
+      );
+      return;
+    }
+
     if (!question) {
       await setSetting(env, `admin_state_${uid}`, `awaiting_nb_ask_${targetNb.id}`);
       await setSetting(env, `nb_active_${uid}`, targetNb.id);
