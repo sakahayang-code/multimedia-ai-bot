@@ -1138,8 +1138,71 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
   const maxTotalChars = Math.max(1000, Number(options.maxTotalChars || 11000));
   if (!Array.isArray(chunks) || chunks.length === 0) return [];
 
+  const queryLower = String(query || "").toLowerCase().trim();
+  const isLinearityQuery =
+    /\b(linearitas|linieritas|linear|linier)\b/i.test(queryLower) &&
+    /\b(mata pelajaran|mapel|ekonomi|sejarah|geografi|sosiologi|matematika|bahasa|ipa|ips|fisika|kimia|biologi|informatika|ppkn|pkn|pai)\b/i.test(queryLower);
+
+  // Pertanyaan linearitas mapel diarahkan ke dokumen regulasi yang diunggah,
+  // bukan ke database/data PTK yang kebetulan memuat nama prodi atau jabatan.
+  if (isLinearityQuery) {
+    const regulationPattern = /(permendikdasmen|permendikbud|peraturan\s+menteri|keputusan\s+menteri|peraturan\s+bersama|juknis|petunjuk\s+teknis)/i;
+    const regulationChunks = chunks.filter(c => regulationPattern.test(String(c.source_title || "")));
+    if (regulationChunks.length > 0) {
+      const subjectMatch = queryLower.match(/\b(ekonomi|sejarah|geografi|sosiologi|matematika|fisika|kimia|biologi|informatika|ppkn|pkn|pai|bahasa indonesia|bahasa inggris|pjok|seni budaya|prakarya)\b/i);
+      const subject = subjectMatch ? subjectMatch[1] : "";
+      const legalTerms = [
+        "linearitas", "linieritas", "kesesuaian", "keselarasan",
+        "kualifikasi akademik", "program studi", "bidang studi",
+        "mata pelajaran", "guru mata pelajaran", "sertifikat pendidik",
+        "rumpun ilmu", "ijazah", "lampiran", "bidang tugas",
+        "jenjang", "kualifikasi", "mengajar"
+      ];
+      const scoredRegulations = regulationChunks.map((chunk, index) => {
+        const content = String(chunk.content || "").toLowerCase();
+        let score = 0;
+        if (subject && (" " + content.replace(/[^a-z0-9]+/g, " ") + " ").includes(" " + subject + " ")) score += 12;
+        for (const term of legalTerms) {
+          if (content.includes(term)) {
+            score += ["linearitas", "linieritas", "kesesuaian", "kualifikasi akademik", "program studi", "bidang studi", "mata pelajaran"].includes(term) ? 3 : 1;
+          }
+        }
+        return { chunk, score, index };
+      }).sort((a, b) => b.score - a.score || a.index - b.index);
+
+      const chosen = new Map();
+      const add = chunk => {
+        if (chunk && !chosen.has(chunk.id)) chosen.set(chunk.id, chunk);
+      };
+      for (const item of scoredRegulations) {
+        if (item.score <= 0 || chosen.size >= Math.min(topK, 5)) break;
+        add(item.chunk);
+        const sameSource = regulationChunks.filter(c => c.source_id === item.chunk.source_id);
+        const pos = sameSource.findIndex(c => c.id === item.chunk.id);
+        if (pos > 0) add(sameSource[pos - 1]);
+        if (pos >= 0 && pos + 1 < sameSource.length) add(sameSource[pos + 1]);
+      }
+
+      const regulationSelected = Array.from(chosen.values()).sort((a, b) =>
+        String(a.source_title || "").localeCompare(String(b.source_title || "")) ||
+        String(a.source_id || "").localeCompare(String(b.source_id || "")) ||
+        (Number(a.chunk_index) || 0) - (Number(b.chunk_index) || 0)
+      );
+      const limited = [];
+      let usedChars = 0;
+      for (const chunk of regulationSelected) {
+        const len = String(chunk.content || "").length;
+        if (limited.length > 0 && usedChars + len > maxTotalChars) continue;
+        limited.push(chunk);
+        usedChars += len;
+        if (limited.length >= topK) break;
+      }
+      if (limited.length > 0) return limited;
+    }
+  }
+
   const totalCharsAll = chunks.reduce((acc, c) => acc + String(c.content || "").length, 0);
-  if (chunks.length <= topK && totalCharsAll <= maxTotalChars) {
+  if (!isLinearityQuery && chunks.length <= topK && totalCharsAll <= maxTotalChars) {
     return [...chunks].sort((a, b) =>
       String(a.source_title || "").localeCompare(String(b.source_title || "")) ||
       (Number(a.chunk_index) || 0) - (Number(b.chunk_index) || 0)
@@ -1147,14 +1210,12 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
   }
 
   const baseQueryTokens = tokenizeForSearch(query);
-  const queryLower = String(query || "").toLowerCase().trim();
-
-  // Ekspansi istilah domain pendidikan Indonesia: linearitas dinilai dari
-  // kecocokan kualifikasi/prodi dengan bidang atau mata pelajaran yang diajar.
   const educationAliases = [
     [/\b(linearitas|linieritas|linear|linier)\b/i, [
-      "kesesuaian", "keselarasan", "kualifikasi", "program", "studi",
-      "prodi", "jurusan", "bidang", "mapel", "guru", "mengajar", "jabatan"
+      "kesesuaian", "keselarasan", "kualifikasi akademik", "program studi",
+      "prodi", "jurusan", "bidang studi", "rumpun ilmu", "ijazah",
+      "sertifikat pendidik", "guru mata pelajaran", "bidang tugas",
+      "lampiran", "mengajar", "mata pelajaran"
     ]],
     [/\b(mata pelajaran|mapel)\b/i, [
       "guru", "mengajar", "bidang studi", "jabatan", "mata pelajaran"
@@ -1166,44 +1227,31 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
   }
   const queryTokens = Array.from(new Set(expanded));
   const baseTerms = new Set(baseQueryTokens);
-  const uniqueQueryTerms = queryTokens;
-
-  // Bangun bigram untuk boost kecocokan frasa persis
   const bigrams = [];
-  for (let i = 0; i + 1 < queryTokens.length; i++) {
-    bigrams.push(`${queryTokens[i]} ${queryTokens[i + 1]}`);
-  }
+  for (let i = 0; i + 1 < queryTokens.length; i++) bigrams.push(queryTokens[i] + " " + queryTokens[i + 1]);
 
   const docTokenLists = chunks.map(c => tokenizeForSearch(c.content));
   const avgDocLen = docTokenLists.reduce((sum, list) => sum + list.length, 0) / Math.max(1, chunks.length);
   const N = chunks.length;
-
-  // Hitung document frequency untuk tiap term query
   const dfMap = new Map();
-  for (const term of uniqueQueryTerms) {
+  for (const term of queryTokens) {
     let df = 0;
-    for (const tokens of docTokenLists) {
-      if (tokens.includes(term)) df++;
-    }
+    for (const tokens of docTokenLists) if (tokens.includes(term)) df++;
     dfMap.set(term, df);
   }
 
   const k1 = 1.5;
   const b = 0.75;
-
   const scored = chunks.map((chunk, idx) => {
     const tokens = docTokenLists[idx];
     const docLen = Math.max(1, tokens.length);
     const contentLower = String(chunk.content || "").toLowerCase();
     const titleLower = String(chunk.source_title || "").toLowerCase();
-
-    // Hitung frekuensi term di chunk
     const tfMap = new Map();
     for (const t of tokens) tfMap.set(t, (tfMap.get(t) || 0) + 1);
-
     let score = 0;
     let matchedTerms = 0;
-    for (const term of uniqueQueryTerms) {
+    for (const term of queryTokens) {
       const df = dfMap.get(term) || 0;
       const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
       const tf = tfMap.get(term) || 0;
@@ -1220,22 +1268,11 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
       if (matched) matchedTerms++;
       if (titleLower.includes(term)) score += weight * 2.0;
     }
-
-    // Pertanyaan multi-istilah harus memiliki setidaknya dua bukti berbeda.
-    // Satu kata umum seperti "ekonomi" tidak cukup untuk memilih potongan.
-    const minimumMatches = baseQueryTokens.length <= 1 ? 1 : 2;
-    if (matchedTerms < minimumMatches) score = 0;
-
-    for (const bg of bigrams) {
-      if (contentLower.includes(bg)) score += 3.5;
-    }
-    if (queryLower.length >= 6 && contentLower.includes(queryLower)) {
-      score += 5.0;
-    }
-
+    if (matchedTerms < (baseQueryTokens.length <= 1 ? 1 : 2)) score = 0;
+    for (const bg of bigrams) if (contentLower.includes(bg)) score += 3.5;
+    if (queryLower.length >= 6 && contentLower.includes(queryLower)) score += 5.0;
     return { chunk, score, idx };
   });
-
   scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
 
   let selected = [];
@@ -1249,13 +1286,8 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
       usedChars += len;
     }
   } else if (queryTokens.length === 0) {
-    // Hanya permintaan umum tanpa kata kunci topikal yang boleh memakai sampel.
     selected = sampleChunksEvenly(chunks, topK, maxTotalChars);
-  } else {
-    // Jangan mengirim potongan acak yang tidak relevan ke AI.
-    selected = [];
   }
-
   return selected.sort((a, b) =>
     String(a.source_title || "").localeCompare(String(b.source_title || "")) ||
     (Number(a.chunk_index) || 0) - (Number(b.chunk_index) || 0)
@@ -2007,7 +2039,7 @@ export async function answerFromNotebook(env, notebookId, question, options = {}
     "3. JANGAN menulis tag sitasi kurung siku seperti [NamaSumber, Bag. X], [Foto Dokumen (...)], [Sumber: ...], atau nama file/waktu unggah di dalam maupun di akhir poin/kalimat jawaban. Tulis jawaban yang bersih, natural, dan langsung siap dibaca atau disalin (daftar sumber sudah ditampilkan terpisah oleh sistem di bagian bawah).",
     "4. Jika informasi yang ditanyakan TIDAK ADA di dalam konteks sumber, jawab secara jujur dan tegas: \"⚠️ Informasi tersebut tidak ditemukan di dalam materi pada ruang ini.\" Lalu sebutkan singkat topik terdekat yang memang tersedia di dokumen (jika ada).",
     "5. Jawab dalam Bahasa Indonesia yang jelas, ringkas, rapi, menggunakan poin bernomor atau bullet (•), tanpa sintaks Markdown yang rumit.",
-    "6. Untuk pertanyaan analisis seperti linearitas prodi dengan mata pelajaran, tunjukkan data pendukung yang benar-benar ditemukan (prodi/kualifikasi dan jabatan/mapel), lalu bedakan fakta dokumen dari kesimpulan. Jika dokumen tidak memuat aturan atau dasar penilaian linearitas, nyatakan bahwa status resmi belum dapat dipastikan; jangan membuat keputusan sendiri."
+    "6. Untuk pertanyaan linearitas mata pelajaran, prioritaskan dokumen peraturan yang diunggah (misalnya Permendikdasmen/Permendikbud dan lampirannya), bukan data daftar PTK. Temukan pasal, tabel, lampiran, jenjang, dan baris mata pelajaran yang sesuai dengan mapel yang ditanyakan. Kutip substansi ketentuannya, nomor/tahun peraturan jika tertulis, serta jelaskan konteks dan syaratnya. Jika dokumen yang diberikan tidak memuat ketentuan tersebut atau teks tabel tidak terbaca, katakan secara jujur bagian mana yang tidak ditemukan; jangan mengganti jawaban dengan daftar nama/alamat PTK dan jangan mengarang dasar hukum."
   ].join("\n");
 
   const prompt = [
