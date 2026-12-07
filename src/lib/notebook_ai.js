@@ -1146,9 +1146,27 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
     );
   }
 
-  const queryTokens = tokenizeForSearch(query);
-  const uniqueQueryTerms = Array.from(new Set(queryTokens));
+  const baseQueryTokens = tokenizeForSearch(query);
   const queryLower = String(query || "").toLowerCase().trim();
+
+  // Ekspansi istilah domain pendidikan Indonesia: linearitas dinilai dari
+  // kecocokan kualifikasi/prodi dengan bidang atau mata pelajaran yang diajar.
+  const educationAliases = [
+    [/\\b(linearitas|linieritas|linear|linier)\\b/i, [
+      "kesesuaian", "keselarasan", "kualifikasi", "program", "studi",
+      "prodi", "jurusan", "bidang", "mapel", "guru", "mengajar", "jabatan"
+    ]],
+    [/\\b(mata pelajaran|mapel)\\b/i, [
+      "guru", "mengajar", "bidang studi", "jabatan", "mata pelajaran"
+    ]]
+  ];
+  const expanded = [...baseQueryTokens];
+  for (const [pattern, aliases] of educationAliases) {
+    if (pattern.test(queryLower)) expanded.push(...aliases.flatMap(tokenizeForSearch));
+  }
+  const queryTokens = Array.from(new Set(expanded));
+  const baseTerms = new Set(baseQueryTokens);
+  const uniqueQueryTerms = queryTokens;
 
   // Bangun bigram untuk boost kecocokan frasa persis
   const bigrams = [];
@@ -1184,22 +1202,29 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
     for (const t of tokens) tfMap.set(t, (tfMap.get(t) || 0) + 1);
 
     let score = 0;
+    let matchedTerms = 0;
     for (const term of uniqueQueryTerms) {
       const df = dfMap.get(term) || 0;
       const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
       const tf = tfMap.get(term) || 0;
+      const weight = baseTerms.has(term) ? 1 : 0.55;
+      let matched = false;
       if (tf > 0) {
-        score += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (docLen / Math.max(1, avgDocLen)))));
-        if (/^\d+$/.test(term)) score += 2.5; // Boost angka persis (tahun, pasal, persen, biaya)
+        matched = true;
+        score += weight * idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (docLen / Math.max(1, avgDocLen)))));
+        if (/^\\d+$/.test(term)) score += 2.5;
       } else if (term.length >= 4 && contentLower.includes(term)) {
-        // Substring match (mis. imbuhan bahasa Indonesia: "honor" cocok dengan "honorarium")
-        score += idf * 0.65;
+        matched = true;
+        score += weight * idf * 0.65;
       }
-
-      if (titleLower.includes(term)) {
-        score += 2.0;
-      }
+      if (matched) matchedTerms++;
+      if (titleLower.includes(term)) score += weight * 2.0;
     }
+
+    // Pertanyaan multi-istilah harus memiliki setidaknya dua bukti berbeda.
+    // Satu kata umum seperti "ekonomi" tidak cukup untuk memilih potongan.
+    const minimumMatches = baseQueryTokens.length <= 1 ? 1 : 2;
+    if (matchedTerms < minimumMatches) score = 0;
 
     for (const bg of bigrams) {
       if (contentLower.includes(bg)) score += 3.5;
@@ -1223,10 +1248,12 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
       selected.push(item.chunk);
       usedChars += len;
     }
-  } else {
-    // Jika tidak ada kecocokan kata kunci (mis. pertanyaan umum "apa inti dokumen ini?"),
-    // ambil sampel merata dari setiap sumber di notebook
+  } else if (queryTokens.length === 0) {
+    // Hanya permintaan umum tanpa kata kunci topikal yang boleh memakai sampel.
     selected = sampleChunksEvenly(chunks, topK, maxTotalChars);
+  } else {
+    // Jangan mengirim potongan acak yang tidak relevan ke AI.
+    selected = [];
   }
 
   return selected.sort((a, b) =>
@@ -1956,6 +1983,17 @@ export async function answerFromNotebook(env, notebookId, question, options = {}
     topK: 8,
     maxTotalChars: 11000
   });
+
+  if (selectedChunks.length === 0) {
+    return {
+      empty: true,
+      notebook: nb,
+      answer: "⚠️ Saya belum menemukan potongan materi yang cukup relevan untuk menjawab pertanyaan tersebut. Saya tidak akan menyimpulkan jawaban dari data yang hanya memiliki kemiripan satu kata. Coba gunakan istilah lain atau pastikan dokumen yang membahas topik tersebut sudah diunggah.",
+      citations: [],
+      chunkCountUsed: 0,
+      totalChunks: allChunks.length
+    };
+  }
 
   const contextBlock = selectedChunks
     .map(c => `=== DOKUMEN: ${c.source_title} ===\n${c.content}`)
