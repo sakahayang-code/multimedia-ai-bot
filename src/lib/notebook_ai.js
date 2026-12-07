@@ -2592,6 +2592,21 @@ export async function handleNotebookAdminInput(env, chatId, userId, adminState, 
       return false;
     }
 
+    // State lama dapat masih menunjuk notebook klien CS. Validasi ke daftar
+    // admin SEBELUM menampilkan status pencarian atau membaca satu chunk pun.
+    const adminNotebooks = await listAdminNotebooks(env);
+    const isAllowedNotebook = adminNotebooks.some(nb => nb.id === nbId);
+    if (!isAllowedNotebook) {
+      await deleteSetting(env, `admin_state_${uid}`);
+      const activeId = await getSetting(env, `nb_active_${uid}`);
+      if (activeId === nbId) await deleteSetting(env, `nb_active_${uid}`);
+      await sendText(env, chatId,
+        "🔒 Mode Tanya Jawab sebelumnya sudah tidak valid. Bot Utama hanya dapat menggunakan Ruang Materi milik administrator. Materi CS AI klien tidak pernah dicari atau dibaca.",
+        { reply_markup: { inline_keyboard: [[{ text: "📚 Buka Ruang Materi Bot Utama", callback_data: "menu_admin_notebooks" }]] } }
+      );
+      return true;
+    }
+
     if (!rawText) {
       await sendText(env, chatId, "💬 Anda sedang di Mode Tanya Jawab. Ketik pertanyaan teks, atau klik *📎 Tambah Materi* untuk mengunggah dokumen.", {
         parse_mode: "Markdown",
@@ -2650,7 +2665,8 @@ export async function handleNotebookCommand(env, chatId, userId, text, admin) {
   const tanyaMatch = raw.match(/^\/tanya(?:\s+([\s\S]+))?$/i);
   if (tanyaMatch) {
     const question = (tanyaMatch[1] || "").trim();
-    const notebooks = await listNotebooks(env);
+    // Bot Utama hanya boleh memilih ruang yang tidak dimiliki tenant CS.
+    const notebooks = await listAdminNotebooks(env);
     if (notebooks.length === 0) {
       await sendText(env, chatId,
         "📚 Anda belum memiliki Ruang Materi.\nKetik `/materi buat <Judul>` untuk membuat ruang pertama Anda.",
