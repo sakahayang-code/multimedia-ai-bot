@@ -1343,7 +1343,7 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
 
 // Pemeringkatan semantik tahap kedua. BM25 menemukan kandidat; Gemini menilai
 // kesesuaian makna pertanyaan dengan isi tiap kandidat, bukan sekadar kata serupa.
-async async function rerankChunksWithGemini(env, question, candidates, limit = 14) {
+async function rerankChunksWithGemini(env, question, candidates, limit = 14) {
   if (!Array.isArray(candidates) || candidates.length <= limit) return candidates || [];
   const indexed = candidates.slice(0, 32).map((chunk, index) => ({
     key: "C" + (index + 1),
