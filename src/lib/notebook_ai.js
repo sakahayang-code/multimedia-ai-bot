@@ -2031,7 +2031,7 @@ export async function answerFromNotebook(env, notebookId, question, options = {}
   // yang saling melengkapi bisa berada di halaman/lampiran yang berjauhan.
   let selectedChunks = [];
   if (isLinearityQuery) {
-    const regulationTitlePattern = /(permendikdasmen|permendikbud|peraturan\\s+menteri|keputusan\\s+menteri|peraturan\\s+bersama)/i;
+    const regulationTitlePattern = /(permendikdasmen|permendikbud|peraturan\s+menteri|keputusan\s+menteri|peraturan\s+bersama)/i;
     const regulationSourceIds = new Set(
       allChunks
         .filter(c => regulationTitlePattern.test(String(c.source_title || "")))
@@ -2136,8 +2136,8 @@ function expandNotebookQuestion(question) {
 async function findBestAdminNotebookForQuestion(env, notebooks, question, preferredId = "") {
   const lower = String(question || "").toLowerCase();
   const isStudentTransferQuery =
-    /\\b(mutasi|pindah|perpindahan)\\b/.test(lower) &&
-    /\\b(siswa|peserta didik|murid|sekolah)\\b/.test(lower);
+    /\b(mutasi|pindah|perpindahan)\b/.test(lower) &&
+    /\b(siswa|peserta didik|murid|sekolah)\b/.test(lower);
 
   const candidates = [];
   for (const notebook of notebooks || []) {
@@ -2155,11 +2155,11 @@ async function findBestAdminNotebookForQuestion(env, notebooks, question, prefer
       // Hanya sinyal khusus mutasi peserta didik yang boleh menentukan ruang.
       // Kata generik seperti "sekolah", "akun", atau "operator" tidak cukup.
       const signalPatterns = [
-        [/\\b(mutasi|pindah|perpindahan)\\b/g, 5, "mutasi/pindah"],
-        [/\\b(siswa|peserta didik|murid)\\b/g, 4, "siswa/peserta didik"],
-        [/\\b(surat keterangan pindah|surat pindah|surat mutasi)\\b/g, 7, "surat pindah"],
-        [/\\b(sekolah asal|sekolah tujuan)\\b/g, 5, "asal/tujuan"],
-        [/\\b(rapor|nisn|dapodik|ijazah|akta kelahiran|kartu keluarga)\\b/g, 3, "dokumen siswa"]
+        [/\b(mutasi|pindah|perpindahan)\b/g, 5, "mutasi/pindah"],
+        [/\b(siswa|peserta didik|murid)\b/g, 4, "siswa/peserta didik"],
+        [/\b(surat keterangan pindah|surat pindah|surat mutasi)\b/g, 7, "surat pindah"],
+        [/\b(sekolah asal|sekolah tujuan)\b/g, 5, "asal/tujuan"],
+        [/\b(rapor|nisn|dapodik|ijazah|akta kelahiran|kartu keluarga)\b/g, 3, "dokumen siswa"]
       ];
 
       for (const chunk of chunks) {
