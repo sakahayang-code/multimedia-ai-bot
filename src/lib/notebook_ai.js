@@ -23,7 +23,7 @@ import { askGemini } from "./gemini.js";
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB aman untuk memori Worker
 const MAX_URL_BYTES = 512 * 1024;        // 512 KB halaman web
 const MAX_ZIP_EXTRACT_BYTES = 6 * 1024 * 1024; // 6 MB anti zip-bomb
-const MAX_CHUNKS_PER_SOURCE = 300;
+const MAX_CHUNKS_PER_SOURCE = 2000;
 const CHUNK_SIZE = 1200;
 const CHUNK_OVERLAP = 150;
 const NOTEBOOKS_PER_PAGE = 6;
@@ -1227,14 +1227,6 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
     }
   }
 
-  const totalCharsAll = chunks.reduce((acc, c) => acc + String(c.content || "").length, 0);
-  if (!isLinearityQuery && chunks.length <= topK && totalCharsAll <= maxTotalChars) {
-    return [...chunks].sort((a, b) =>
-      String(a.source_title || "").localeCompare(String(b.source_title || "")) ||
-      (Number(a.chunk_index) || 0) - (Number(b.chunk_index) || 0)
-    );
-  }
-
   const baseQueryTokens = tokenizeForSearch(query);
   const educationAliases = [
     [/\b(linearitas|linieritas|linear|linier)\b/i, [
@@ -1611,7 +1603,7 @@ export async function addNotebookSource(env, { notebookId, title, sourceType = "
     char_count: totalChars,
     chunk_count: chunks.length,
     preview,
-    wasTruncated: String(rawText || "").length > totalChars + CHUNK_SIZE
+    wasTruncated: chunks.length >= MAX_CHUNKS_PER_SOURCE && String(rawText || "").length > MAX_CHUNKS_PER_SOURCE * (CHUNK_SIZE - CHUNK_OVERLAP)
   };
 }
 
@@ -2267,7 +2259,7 @@ async function findBestAdminNotebookForQuestion(env, notebooks, question, prefer
       // Jangan memilih ruang yang hanya cocok karena kata generik.
       if (evidenceChunks === 0 || matchedSignals.size < 2) continue;
     } else {
-      const matched = scoreAndRetrieveChunks(chunks, expandNotebookQuestion(question), {
+      const matched = scoreAndRetrieveChunks(chunks, question, {
         topK: 10,
         maxTotalChars: 14000
       });
@@ -2872,7 +2864,7 @@ export async function handleNotebookAdminInput(env, chatId, userId, adminState, 
       }
       receipt += `📊 Terindeks: *${saved.chunk_count} bagian* (${formatNumber(saved.char_count)} huruf)\n`;
       if (saved.wasTruncated) {
-        receipt += `⚠️ _Dokumen sangat panjang — ${MAX_CHUNKS_PER_SOURCE} bagian pertama disimpan agar pencarian tetap cepat._\n`;
+        receipt += `⚠️ _Dokumen melampaui batas indeks; ${MAX_CHUNKS_PER_SOURCE} bagian pertama disimpan. Pecah dokumen menjadi beberapa file agar seluruh isi dapat dicari._\n`;
       }
       receipt += `📦 Total ruang ini: *${updatedNb.source_count} sumber* (${updatedNb.total_chunks} bagian)\n\n`;
       receipt += "_Kirim file/link/teks berikutnya untuk menambah materi lagi, atau klik tombol di bawah._";
