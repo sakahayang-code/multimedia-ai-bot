@@ -1351,8 +1351,8 @@ async function rerankChunksWithGemini(env, question, candidates, limit = 14) {
   }));
   const catalogue = indexed.map(({ key, chunk }) =>
     key + " | " + String(chunk.source_title || "Dokumen") + " | " +
-    String(chunk.content || "").replace(/\\s+/g, " ").slice(0, 760)
-  ).join("\\n");
+    String(chunk.content || "").replace(/\s+/g, " ").slice(0, 760)
+  ).join("\n");
   try {
     const raw = await askGemini(env, {
       tier: "light",
@@ -1364,14 +1364,14 @@ async function rerankChunksWithGemini(env, question, candidates, limit = 14) {
         "Anda adalah mesin pemeringkat hasil pencarian dokumen (semantic reranker).",
         "Nilai relevansi berdasarkan maksud, konteks, entitas, syarat, dan hubungan konsep; jangan tertipu kemiripan kata umum.",
         "Jangan menjawab pertanyaan. Jangan menambah pengetahuan dari luar katalog.",
-        "Keluarkan JSON valid saja dengan format: {\\"ranked_ids\\":[\\"C3\\",\\"C1\\"]}.",
+        "Keluarkan JSON valid saja dengan format: {\"ranked_ids\":[\"C3\",\"C1\"]}.",
         "Urutkan kandidat paling relevan ke paling tidak relevan. Abaikan kandidat yang tidak benar-benar membantu menjawab."
-      ].join("\\n"),
-      prompt: "PERTANYAAN ASLI:\\n" + String(question || "") +
-        "\\n\\nKANDIDAT DOKUMEN:\\n" + catalogue +
-        "\\n\\nPilih maksimal " + limit + " kandidat paling relevan. Balas JSON saja."
+      ].join("\n"),
+      prompt: "PERTANYAAN ASLI:\n" + String(question || "") +
+        "\n\nKANDIDAT DOKUMEN:\n" + catalogue +
+        "\n\nPilih maksimal " + limit + " kandidat paling relevan. Balas JSON saja."
     });
-    const jsonText = String(raw || "").match(/\\{[\\s\\S]*\\}/)?.[0];
+    const jsonText = String(raw || "").match(/\{[\s\S]*\}/)?.[0];
     if (!jsonText) return candidates.slice(0, limit);
     const parsed = JSON.parse(jsonText);
     const byKey = new Map(indexed.map(item => [item.key, item.chunk]));
@@ -1385,7 +1385,6 @@ async function rerankChunksWithGemini(env, question, candidates, limit = 14) {
     return candidates.slice(0, limit);
   }
 }
-
 function sampleChunksEvenly(chunks, maxCount = 12, maxChars = 13000) {
   if (!chunks.length) return [];
   const bySource = new Map();
