@@ -2006,7 +2006,8 @@ export async function answerFromNotebook(env, notebookId, question, options = {}
     "2. DILARANG KERAS mengarang, menebak, atau menambahkan angka, aturan, tanggal, atau syarat dari pengetahuan luar yang tidak tertulis pada konteks.",
     "3. JANGAN menulis tag sitasi kurung siku seperti [NamaSumber, Bag. X], [Foto Dokumen (...)], [Sumber: ...], atau nama file/waktu unggah di dalam maupun di akhir poin/kalimat jawaban. Tulis jawaban yang bersih, natural, dan langsung siap dibaca atau disalin (daftar sumber sudah ditampilkan terpisah oleh sistem di bagian bawah).",
     "4. Jika informasi yang ditanyakan TIDAK ADA di dalam konteks sumber, jawab secara jujur dan tegas: \"⚠️ Informasi tersebut tidak ditemukan di dalam materi pada ruang ini.\" Lalu sebutkan singkat topik terdekat yang memang tersedia di dokumen (jika ada).",
-    "5. Jawab dalam Bahasa Indonesia yang jelas, ringkas, rapi, menggunakan poin bernomor atau bullet (•), tanpa sintaks Markdown yang rumit."
+    "5. Jawab dalam Bahasa Indonesia yang jelas, ringkas, rapi, menggunakan poin bernomor atau bullet (•), tanpa sintaks Markdown yang rumit.",
+    "6. Untuk pertanyaan analisis seperti linearitas prodi dengan mata pelajaran, tunjukkan data pendukung yang benar-benar ditemukan (prodi/kualifikasi dan jabatan/mapel), lalu bedakan fakta dokumen dari kesimpulan. Jika dokumen tidak memuat aturan atau dasar penilaian linearitas, nyatakan bahwa status resmi belum dapat dipastikan; jangan membuat keputusan sendiri."
   ].join("\n");
 
   const prompt = [
