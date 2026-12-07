@@ -1152,11 +1152,11 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
   // Ekspansi istilah domain pendidikan Indonesia: linearitas dinilai dari
   // kecocokan kualifikasi/prodi dengan bidang atau mata pelajaran yang diajar.
   const educationAliases = [
-    [/\\b(linearitas|linieritas|linear|linier)\\b/i, [
+    [/\b(linearitas|linieritas|linear|linier)\b/i, [
       "kesesuaian", "keselarasan", "kualifikasi", "program", "studi",
       "prodi", "jurusan", "bidang", "mapel", "guru", "mengajar", "jabatan"
     ]],
-    [/\\b(mata pelajaran|mapel)\\b/i, [
+    [/\b(mata pelajaran|mapel)\b/i, [
       "guru", "mengajar", "bidang studi", "jabatan", "mata pelajaran"
     ]]
   ];
@@ -1212,7 +1212,7 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
       if (tf > 0) {
         matched = true;
         score += weight * idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (docLen / Math.max(1, avgDocLen)))));
-        if (/^\\d+$/.test(term)) score += 2.5;
+        if (/^\d+$/.test(term)) score += 2.5;
       } else if (term.length >= 4 && contentLower.includes(term)) {
         matched = true;
         score += weight * idf * 0.65;
