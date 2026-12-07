@@ -1390,18 +1390,24 @@ export async function listNotebooks(env) {
 // Daftar ini khusus dipakai oleh fitur Ruang Materi admin Telegram.
 export async function listAdminNotebooks(env) {
   await ensureNotebookTables(env);
-  const { results } = await env.DB.prepare(`
-    SELECT n.*,
-      (SELECT COUNT(*) FROM ai_notebook_sources s WHERE s.notebook_id = n.id) AS source_count,
-      (SELECT COALESCE(SUM(s.char_count), 0) FROM ai_notebook_sources s WHERE s.notebook_id = n.id) AS total_chars,
-      (SELECT COALESCE(SUM(s.chunk_count), 0) FROM ai_notebook_sources s WHERE s.notebook_id = n.id) AS total_chunks
-    FROM ai_notebooks n
-    WHERE NOT EXISTS (
-      SELECT 1 FROM cs_ai_tenants t WHERE t.notebook_id = n.id
-    )
-    ORDER BY n.created_at DESC, n.id DESC
-  `).all();
-  return results || [];
+  try {
+    const { results } = await env.DB.prepare(`
+      SELECT n.*,
+        (SELECT COUNT(*) FROM ai_notebook_sources s WHERE s.notebook_id = n.id) AS source_count,
+        (SELECT COALESCE(SUM(s.char_count), 0) FROM ai_notebook_sources s WHERE s.notebook_id = n.id) AS total_chars,
+        (SELECT COALESCE(SUM(s.chunk_count), 0) FROM ai_notebook_sources s WHERE s.notebook_id = n.id) AS total_chunks
+      FROM ai_notebooks n
+      WHERE NOT EXISTS (
+        SELECT 1 FROM cs_ai_tenants t WHERE t.notebook_id = n.id
+      )
+      ORDER BY n.created_at DESC, n.id DESC
+    `).all();
+    return results || [];
+  } catch (err) {
+    // Instalasi lama tanpa tabel CS: belum ada tenant yang bisa dikecualikan.
+    if (/no such table.*cs_ai_tenants/i.test(String(err?.message || err))) return await listNotebooks(env);
+    throw err;
+  }
 }
 
 export async function deleteNotebook(env, notebookId) {
@@ -1907,9 +1913,14 @@ async function extractSourceFromTelegramMessage(env, message) {
 export async function answerFromNotebook(env, notebookId, question, options = {}) {
   // Pertahanan kedua: meskipun ID ruang tenant diketahui/tersimpan sebagai ruang aktif,
   // mesin Q&A admin Telegram tidak boleh membaca materi milik klien CS.
-  const tenantOwner = await env.DB.prepare(
-    "SELECT id FROM cs_ai_tenants WHERE notebook_id=? LIMIT 1"
-  ).bind(String(notebookId || "")).first();
+  let tenantOwner = null;
+  try {
+    tenantOwner = await env.DB.prepare(
+      "SELECT id FROM cs_ai_tenants WHERE notebook_id=? LIMIT 1"
+    ).bind(String(notebookId || "")).first();
+  } catch (err) {
+    if (!/no such table.*cs_ai_tenants/i.test(String(err?.message || err))) throw err;
+  }
   if (tenantOwner) {
     throw new Error("Akses ditolak: ruang materi ini khusus untuk CS AI klien.");
   }
