@@ -4562,6 +4562,26 @@ async function captureCctvSnapshot(cam, opts = {}) {
   // 3. Coba RTSP Stream via ffmpeg
   const allRtsp = onvifStreamUrl ? [onvifStreamUrl, ...rtspUrls.filter(u => u !== onvifStreamUrl)] : rtspUrls;
   if (allRtsp.length > 0) {
+    // Periksa port RTSP sekali sebelum mencoba banyak variasi path yang memakai host/port sama.
+    // Connection refused adalah masalah layanan/port/jaringan, bukan autentikasi RTSP.
+    try {
+      const firstRtsp = new URL(allRtsp[0]);
+      const rtspHost = firstRtsp.hostname;
+      const rtspPort = Number(firstRtsp.port) || (firstRtsp.protocol === "rtsps:" ? 322 : 554);
+      const portOpen = await tcpProbePort(rtspHost, rtspPort, 1200);
+      if (!portOpen) {
+        return {
+          ok: false,
+          ffmpegAvailable: Boolean(ffmpegBin),
+          rtspPortClosed: true,
+          host: rtspHost,
+          port: rtspPort,
+          error: "Kamera " + rtspHost + " menolak koneksi pada port RTSP " + rtspPort + " (Connection refused). Periksa apakah IP kamera benar, HP dan kamera berada pada Wi-Fi/LAN yang sama, serta layanan RTSP sudah diaktifkan pada kamera. Jika kamera memakai port RTSP lain, sesuaikan port/URL RTSP pada konfigurasi kamera. Username/password belum dapat diuji karena port RTSP belum menerima koneksi."
+        };
+      }
+    } catch (probeErr) {
+      logger.debug({ err: probeErr?.message }, "[CCTV] RTSP port preflight dilewati");
+    }
     if (!ffmpegBin) {
       return {
         ok: false,
