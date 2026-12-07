@@ -1219,6 +1219,16 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
     ]],
     [/\b(mata pelajaran|mapel)\b/i, [
       "guru", "mengajar", "bidang studi", "jabatan", "mata pelajaran"
+    ]],
+    [/\b(mutasi|pindah|perpindahan)\b/i, [
+      "persyaratan mutasi siswa", "mutasi peserta didik", "pindah sekolah",
+      "surat keterangan pindah", "sekolah asal", "sekolah tujuan",
+      "dokumen persyaratan", "rapor", "nisn", "dapodik",
+      "rekomendasi", "surat permohonan", "peserta didik"
+    ]],
+    [/\b(siswa|peserta didik|murid)\b/i, [
+      "administrasi peserta didik", "penerimaan peserta didik",
+      "mutasi siswa", "pindah sekolah", "sekolah asal", "sekolah tujuan"
     ]]
   ];
   const expanded = [...baseQueryTokens];
@@ -2012,8 +2022,8 @@ export async function answerFromNotebook(env, notebookId, question, options = {}
   }
 
   const isLinearityQuery =
-    /\\b(linearitas|linieritas|linear|linier)\\b/i.test(retrievalQuery) &&
-    /\\b(mata pelajaran|mapel|ekonomi|sejarah|geografi|sosiologi|matematika|bahasa|ipa|ips|fisika|kimia|biologi|informatika|ppkn|pkn|pai)\\b/i.test(retrievalQuery);
+    /\b(linearitas|linieritas|linear|linier)\b/i.test(retrievalQuery) &&
+    /\b(mata pelajaran|mapel|ekonomi|sejarah|geografi|sosiologi|matematika|bahasa|ipa|ips|fisika|kimia|biologi|informatika|ppkn|pkn|pai)\b/i.test(retrievalQuery);
 
   // Mode pencarian menyeluruh: jika pertanyaan membahas linearitas mapel,
   // masukkan SEMUA chunk dari setiap sumber regulasi yang terunggah.
@@ -2098,6 +2108,61 @@ export async function answerFromNotebook(env, notebookId, question, options = {}
     chunkCountUsed: selectedChunks.length,
     totalChunks: allChunks.length
   };
+}
+
+/**
+ * Pilih ruang materi admin yang paling relevan dengan pertanyaan.
+ * Ini mencegah /tanya selalu memakai notebook aktif/pertama (mis. DATABASE PTK)
+ * ketika pertanyaan sebenarnya membahas administrasi siswa atau topik lain.
+ */
+function expandNotebookQuestion(question) {
+  const q = String(question || "").trim();
+  const lower = q.toLowerCase();
+  const aliases = [];
+  if (/\b(mutasi|pindah|perpindahan)\b/.test(lower) && /\b(siswa|peserta didik|murid|sekolah)\b/.test(lower)) {
+    aliases.push(
+      "mutasi peserta didik", "persyaratan mutasi siswa", "pindah sekolah",
+      "surat keterangan pindah", "sekolah asal", "sekolah tujuan",
+      "dokumen persyaratan", "rapor", "NISN", "Dapodik",
+      "rekomendasi", "surat permohonan", "administrasi siswa"
+    );
+  }
+  if (/\b(linearitas|linieritas|linear|linier)\b/.test(lower)) {
+    aliases.push("kesesuaian bidang studi", "kualifikasi akademik", "program studi", "mata pelajaran", "lampiran peraturan");
+  }
+  return aliases.length ? `${q} ${aliases.join(" ")}` : q;
+}
+
+async function findBestAdminNotebookForQuestion(env, notebooks, question, preferredId = "") {
+  const expandedQuestion = expandNotebookQuestion(question);
+  const candidates = [];
+  for (const notebook of notebooks || []) {
+    const chunks = await getNotebookChunks(env, notebook.id);
+    if (!chunks.length) continue;
+    const matched = scoreAndRetrieveChunks(chunks, expandedQuestion, {
+      topK: 6,
+      maxTotalChars: 9000
+    });
+    if (!matched.length) continue;
+
+    const sourceCount = new Set(matched.map(chunk => chunk.source_id)).size;
+    const titleText = `${notebook.title || ""} ${matched.map(chunk => chunk.source_title || "").join(" ")}`.toLowerCase();
+    let domainBoost = 0;
+    if (/mutasi|peserta didik|siswa|sekolah|kesiswaan/.test(expandedQuestion.toLowerCase()) &&
+        /siswa|peserta didik|kesiswaan|sekolah|mutasi/.test(titleText)) domainBoost += 8;
+    if (/ptk|tenaga kependidikan/.test(titleText) &&
+        /mutasi|pindah|peserta didik|siswa/.test(expandedQuestion.toLowerCase())) domainBoost -= 12;
+
+    candidates.push({
+      notebook,
+      matchedCount: matched.length,
+      sourceCount,
+      score: matched.length * 3 + sourceCount * 2 + domainBoost +
+        (String(notebook.id) === String(preferredId) ? 0.25 : 0)
+    });
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0]?.notebook || (notebooks || []).find(n => String(n.id) === String(preferredId)) || (notebooks || [])[0] || null;
 }
 
 export async function generateNotebookStudyTool(env, notebookId, toolType = "summary") {
@@ -2825,7 +2890,9 @@ export async function handleNotebookCommand(env, chatId, userId, text, admin) {
     }
 
     let activeId = await getSetting(env, `nb_active_${uid}`);
-    let targetNb = notebooks.find(n => n.id === activeId) || notebooks[0];
+    let targetNb = question
+      ? await findBestAdminNotebookForQuestion(env, notebooks, question, activeId)
+      : (notebooks.find(n => n.id === activeId) || notebooks[0]);
     if (!question) {
       await setSetting(env, `admin_state_${uid}`, `awaiting_nb_ask_${targetNb.id}`);
       await setSetting(env, `nb_active_${uid}`, targetNb.id);
