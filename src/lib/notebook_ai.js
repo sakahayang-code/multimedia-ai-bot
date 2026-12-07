@@ -1237,20 +1237,20 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
 
   const baseQueryTokens = tokenizeForSearch(query);
   const educationAliases = [
-    [/\\b(linearitas|linieritas|linear|linier)\\b/i, [
+    [/\b(linearitas|linieritas|linear|linier)\b/i, [
       "kesesuaian", "keselarasan", "kualifikasi akademik", "program studi",
       "prodi", "jurusan", "bidang studi", "rumpun ilmu", "ijazah",
       "sertifikat pendidik", "guru mata pelajaran", "bidang tugas",
       "lampiran", "mengajar", "mata pelajaran"
     ]],
-    [/\\b(mata pelajaran|mapel)\\b/i, ["guru", "mengajar", "bidang studi", "mata pelajaran"]],
-    [/\\b(mutasi|pindah|perpindahan)\\b/i, [
+    [/\b(mata pelajaran|mapel)\b/i, ["guru", "mengajar", "bidang studi", "mata pelajaran"]],
+    [/\b(mutasi|pindah|perpindahan)\b/i, [
       "persyaratan mutasi siswa", "mutasi peserta didik", "pindah sekolah",
       "surat keterangan pindah", "sekolah asal", "sekolah tujuan",
       "dokumen persyaratan", "rapor", "nisn", "dapodik", "rekomendasi",
       "surat permohonan", "administrasi siswa"
     ]],
-    [/\\b(siswa|peserta didik|murid)\\b/i, [
+    [/\b(siswa|peserta didik|murid)\b/i, [
       "administrasi peserta didik", "mutasi siswa", "pindah sekolah",
       "sekolah asal", "sekolah tujuan"
     ]]
@@ -1343,7 +1343,7 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
 
 // Pemeringkatan semantik tahap kedua. BM25 menemukan kandidat; Gemini menilai
 // kesesuaian makna pertanyaan dengan isi tiap kandidat, bukan sekadar kata serupa.
-async function rerankChunksWithGemini(env, question, candidates, limit = 14) {
+async async function rerankChunksWithGemini(env, question, candidates, limit = 14) {
   if (!Array.isArray(candidates) || candidates.length <= limit) return candidates || [];
   const indexed = candidates.slice(0, 32).map((chunk, index) => ({
     key: "C" + (index + 1),
