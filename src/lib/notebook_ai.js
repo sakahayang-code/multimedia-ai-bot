@@ -1326,7 +1326,7 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
     if (selected.length >= topK || item.score <= 0) break;
     const len = String(item.chunk.content || "").length;
     if (selected.length > 0 && usedChars + len > maxTotalChars) continue;
-    selected.push(item.chunk);
+    selected.push({ ...item.chunk, _retrievalScore: item.score, _retrievalCoverage: item.coverage });
     usedChars += len;
   }
   return selected;
@@ -2274,7 +2274,7 @@ async function findBestAdminNotebookForQuestion(env, notebooks, question, prefer
       });
       if (!matched.length) continue;
       evidenceChunks = matched.length;
-      score = matched.length * 3 + new Set(matched.map(c => c.source_id)).size * 2;
+      score = matched.reduce((sum, chunk) => sum + Number(chunk._retrievalScore || 0), 0) + new Set(matched.map(c => c.source_id)).size * 2;
       if (String(notebook.id) === String(preferredId)) score += 0.25;
     }
 
