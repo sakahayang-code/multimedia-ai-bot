@@ -1410,6 +1410,12 @@ export async function listAdminNotebooks(env) {
   }
 }
 
+export async function isAdminNotebookId(env, notebookId) {
+  if (!notebookId) return false;
+  const notebooks = await listAdminNotebooks(env);
+  return notebooks.some(nb => String(nb.id) === String(notebookId));
+}
+
 export async function deleteNotebook(env, notebookId) {
   await ensureNotebookTables(env);
   await env.DB.prepare("DELETE FROM ai_notebook_chunks WHERE notebook_id=?").bind(notebookId).run();
@@ -2126,6 +2132,13 @@ export async function sendAdminNotebooksMenu(env, chatId, userId = "", page = 0)
 }
 
 export async function sendNotebookDetailMenu(env, chatId, userId, notebookId) {
+  // Jangan membaca metadata/sumber ruang tenant melalui callback lama.
+  if (!(await isAdminNotebookId(env, notebookId))) {
+    await sendText(env, chatId, "🔒 Ruang ini bukan milik Bot Utama atau sudah tidak tersedia.", {
+      reply_markup: { inline_keyboard: [[{ text: "📚 Daftar Ruang Materi Bot Utama", callback_data: "menu_admin_notebooks" }]] }
+    });
+    return;
+  }
   const nb = await getNotebookById(env, notebookId);
   if (!nb) {
     await sendText(env, chatId, "⚠️ Ruang Materi tidak ditemukan atau sudah dihapus.", {
@@ -2293,6 +2306,10 @@ export async function handleNotebookCallback(env, query, chatId, admin) {
 
   if (data.startsWith("nb_add_")) {
     const nbId = data.slice("nb_add_".length);
+    if (!(await isAdminNotebookId(env, nbId))) {
+      await answerCallback(env, query.id, "Ruang ini bukan milik Bot Utama.", true);
+      return true;
+    }
     const nb = await getNotebookById(env, nbId);
     if (!nb) {
       await answerCallback(env, query.id, "Ruang tidak ditemukan", true);
@@ -2327,6 +2344,10 @@ export async function handleNotebookCallback(env, query, chatId, admin) {
 
   if (data.startsWith("nb_chat_")) {
     const nbId = data.slice("nb_chat_".length);
+    if (!(await isAdminNotebookId(env, nbId))) {
+      await answerCallback(env, query.id, "Ruang ini bukan milik Bot Utama.", true);
+      return true;
+    }
     const nb = await getNotebookById(env, nbId);
     if (!nb) {
       await answerCallback(env, query.id, "Ruang tidak ditemukan", true);
@@ -2500,6 +2521,13 @@ export async function handleNotebookAdminInput(env, chatId, userId, adminState, 
   // 2. Mode Unggah Multi-Sumber (`awaiting_nb_src_<nbId>`) — tetap aktif sampai /selesai atau klik tombol
   if (adminState.startsWith("awaiting_nb_src_")) {
     const nbId = adminState.slice("awaiting_nb_src_".length);
+    if (!(await isAdminNotebookId(env, nbId))) {
+      await deleteSetting(env, `admin_state_${uid}`);
+      const activeId = await getSetting(env, `nb_active_${uid}`);
+      if (activeId === nbId) await deleteSetting(env, `nb_active_${uid}`);
+      await sendText(env, chatId, "🔒 Sesi unggah lama dibatalkan. Bot Utama tidak dapat menambah atau membaca materi di ruang CS AI klien.");
+      return true;
+    }
 
     if (lower === "/selesai" || lower === "selesai") {
       await deleteSetting(env, `admin_state_${uid}`);
