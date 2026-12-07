@@ -1580,6 +1580,15 @@ export async function addNotebookSource(env, { notebookId, title, sourceType = "
 
   const sourceId = generateShortId();
   const totalChars = chunks.reduce((sum, c) => sum + c.length, 0);
+  const normalizedRawText = String(rawText || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\u0000/g, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  const lastChunk = chunks[chunks.length - 1] || "";
+  const indexedEnd = lastChunk ? normalizedRawText.lastIndexOf(lastChunk) + lastChunk.length : 0;
+  const wasTruncated = chunks.length >= MAX_CHUNKS_PER_SOURCE && indexedEnd < normalizedRawText.length;
   const preview = truncateText(chunks[0], 110);
   const nowMs = Date.now();
 
@@ -1603,7 +1612,7 @@ export async function addNotebookSource(env, { notebookId, title, sourceType = "
     char_count: totalChars,
     chunk_count: chunks.length,
     preview,
-    wasTruncated: chunks.length >= MAX_CHUNKS_PER_SOURCE && String(rawText || "").length > MAX_CHUNKS_PER_SOURCE * (CHUNK_SIZE - CHUNK_OVERLAP)
+    wasTruncated
   };
 }
 
