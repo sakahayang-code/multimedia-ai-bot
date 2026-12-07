@@ -1120,12 +1120,38 @@ export function chunkText(rawText, options = {}) {
   return chunks;
 }
 
+function normalizeSearchToken(token) {
+  let value = String(token || "").toLowerCase();
+  // Normalisasi imbuhan Bahasa Indonesia agar "persyaratan", "disyaratkan",
+  // "perpindahan", dan "berpindah" dapat bertemu pada kata dasarnya.
+  const prefixes = ["meny", "meng", "men", "mem", "peng", "pen", "pem", "per", "ber", "ter", "di", "ke"];
+  for (const prefix of prefixes) {
+    if (value.startsWith(prefix) && value.length - prefix.length >= 4) {
+      value = value.slice(prefix.length);
+      if (["y", "m", "n"].includes(prefix.slice(-1)) && value.length >= 4) {
+        // Bentuk seperti menyusun -> susun; mengajar -> ajar.
+        if (prefix === "meny") value = "s" + value;
+      }
+      break;
+    }
+  }
+  for (const suffix of ["kan", "nya", "lah", "kah", "an", "i"]) {
+    if (value.endsWith(suffix) && value.length - suffix.length >= 4) {
+      value = value.slice(0, -suffix.length);
+      break;
+    }
+  }
+  return value;
+}
+
 function tokenizeForSearch(text) {
   const tokens = String(text || "")
     .toLowerCase()
     .replace(/[^a-z0-9\u00c0-\u024f]+/g, " ")
     .split(/\s+/)
-    .filter(t => t.length >= 2 && !STOPWORDS.has(t));
+    .filter(t => t.length >= 2 && !STOPWORDS.has(t))
+    .map(normalizeSearchToken)
+    .filter(t => t.length >= 2);
   return tokens;
 }
 
@@ -1211,34 +1237,34 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
 
   const baseQueryTokens = tokenizeForSearch(query);
   const educationAliases = [
-    [/\b(linearitas|linieritas|linear|linier)\b/i, [
+    [/\\b(linearitas|linieritas|linear|linier)\\b/i, [
       "kesesuaian", "keselarasan", "kualifikasi akademik", "program studi",
       "prodi", "jurusan", "bidang studi", "rumpun ilmu", "ijazah",
       "sertifikat pendidik", "guru mata pelajaran", "bidang tugas",
       "lampiran", "mengajar", "mata pelajaran"
     ]],
-    [/\b(mata pelajaran|mapel)\b/i, [
-      "guru", "mengajar", "bidang studi", "jabatan", "mata pelajaran"
-    ]],
-    [/\b(mutasi|pindah|perpindahan)\b/i, [
+    [/\\b(mata pelajaran|mapel)\\b/i, ["guru", "mengajar", "bidang studi", "mata pelajaran"]],
+    [/\\b(mutasi|pindah|perpindahan)\\b/i, [
       "persyaratan mutasi siswa", "mutasi peserta didik", "pindah sekolah",
       "surat keterangan pindah", "sekolah asal", "sekolah tujuan",
-      "dokumen persyaratan", "rapor", "nisn", "dapodik",
-      "rekomendasi", "surat permohonan", "peserta didik"
+      "dokumen persyaratan", "rapor", "nisn", "dapodik", "rekomendasi",
+      "surat permohonan", "administrasi siswa"
     ]],
-    [/\b(siswa|peserta didik|murid)\b/i, [
-      "administrasi peserta didik", "penerimaan peserta didik",
-      "mutasi siswa", "pindah sekolah", "sekolah asal", "sekolah tujuan"
+    [/\\b(siswa|peserta didik|murid)\\b/i, [
+      "administrasi peserta didik", "mutasi siswa", "pindah sekolah",
+      "sekolah asal", "sekolah tujuan"
     ]]
   ];
-  const expanded = [...baseQueryTokens];
+  const aliasTokens = [];
   for (const [pattern, aliases] of educationAliases) {
-    if (pattern.test(queryLower)) expanded.push(...aliases.flatMap(tokenizeForSearch));
+    if (pattern.test(queryLower)) aliasTokens.push(...aliases.flatMap(tokenizeForSearch));
   }
-  const queryTokens = Array.from(new Set(expanded));
-  const baseTerms = new Set(baseQueryTokens);
+  const baseTerms = Array.from(new Set(baseQueryTokens));
+  const aliasTerms = Array.from(new Set(aliasTokens)).filter(t => !baseTerms.includes(t));
+  const queryTokens = [...baseTerms, ...aliasTerms];
+  const baseTermSet = new Set(baseTerms);
   const bigrams = [];
-  for (let i = 0; i + 1 < queryTokens.length; i++) bigrams.push(queryTokens[i] + " " + queryTokens[i + 1]);
+  for (let i = 0; i + 1 < baseTerms.length; i++) bigrams.push(baseTerms[i] + " " + baseTerms[i + 1]);
 
   const docTokenLists = chunks.map(c => tokenizeForSearch(c.content));
   const avgDocLen = docTokenLists.reduce((sum, list) => sum + list.length, 0) / Math.max(1, chunks.length);
@@ -1256,52 +1282,108 @@ export function scoreAndRetrieveChunks(chunks, query, options = {}) {
     const tokens = docTokenLists[idx];
     const docLen = Math.max(1, tokens.length);
     const contentLower = String(chunk.content || "").toLowerCase();
-    const titleLower = String(chunk.source_title || "").toLowerCase();
+    const normalizedContent = " " + tokens.join(" ") + " ";
+    const titleTokens = tokenizeForSearch(chunk.source_title || "");
     const tfMap = new Map();
     for (const t of tokens) tfMap.set(t, (tfMap.get(t) || 0) + 1);
     let score = 0;
-    let matchedTerms = 0;
+    let matchedBase = 0;
+    let matchedAliases = 0;
     for (const term of queryTokens) {
       const df = dfMap.get(term) || 0;
       const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
       const tf = tfMap.get(term) || 0;
-      const weight = baseTerms.has(term) ? 1 : 0.55;
+      const isBase = baseTermSet.has(term);
+      const weight = isBase ? 1.8 : 0.28;
       let matched = false;
       if (tf > 0) {
         matched = true;
         score += weight * idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (docLen / Math.max(1, avgDocLen)))));
-        if (/^\d+$/.test(term)) score += 2.5;
+        if (/^\\d+$/.test(term)) score += isBase ? 3.5 : 0.5;
       } else if (term.length >= 4 && contentLower.includes(term)) {
         matched = true;
-        score += weight * idf * 0.65;
+        score += weight * idf * 0.45;
       }
-      if (matched) matchedTerms++;
-      if (titleLower.includes(term)) score += weight * 2.0;
+      if (matched) {
+        if (isBase) matchedBase++;
+        else matchedAliases++;
+      }
+      if (titleTokens.includes(term)) score += isBase ? 3.2 : 0.45;
     }
-    if (matchedTerms < (baseQueryTokens.length <= 1 ? 1 : 2)) score = 0;
-    for (const bg of bigrams) if (contentLower.includes(bg)) score += 3.5;
-    if (queryLower.length >= 6 && contentLower.includes(queryLower)) score += 5.0;
-    return { chunk, score, idx };
-  });
-  scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
 
-  let selected = [];
-  if (scored[0]?.score > 0) {
-    let usedChars = 0;
-    for (const item of scored) {
-      if (selected.length >= topK) break;
-      const len = String(item.chunk.content || "").length;
-      if (selected.length > 0 && usedChars + len > maxTotalChars) continue;
-      selected.push(item.chunk);
-      usedChars += len;
+    // Frasa hanya dihitung dari kata asli pengguna, bukan sinonim tambahan.
+    for (const phrase of bigrams) {
+      if (normalizedContent.includes(" " + phrase + " ")) score += 4.5;
     }
-  } else if (queryTokens.length === 0) {
-    selected = sampleChunksEvenly(chunks, topK, maxTotalChars);
+    const normalizedQuery = baseTerms.join(" ");
+    if (normalizedQuery.length >= 8 && normalizedContent.includes(" " + normalizedQuery + " ")) score += 7;
+    const coverage = baseTerms.length ? matchedBase / baseTerms.length : 0;
+    score *= 0.65 + Math.min(1, coverage) * 0.7;
+
+    // Cegah hasil yang hanya cocok karena sinonim/alias tanpa bukti dari istilah asli.
+    const requiredBaseMatches = baseTerms.length >= 5 ? 2 : 1;
+    if (baseTerms.length > 0 && matchedBase < requiredBaseMatches) score = 0;
+    if (baseTerms.length === 0 && matchedAliases === 0) score = 0;
+    return { chunk, score, idx, matchedBase, coverage };
+  });
+
+  scored.sort((a, b) => b.score - a.score || b.coverage - a.coverage || a.idx - b.idx);
+  const selected = [];
+  let usedChars = 0;
+  for (const item of scored) {
+    if (selected.length >= topK || item.score <= 0) break;
+    const len = String(item.chunk.content || "").length;
+    if (selected.length > 0 && usedChars + len > maxTotalChars) continue;
+    selected.push(item.chunk);
+    usedChars += len;
   }
-  return selected.sort((a, b) =>
-    String(a.source_title || "").localeCompare(String(b.source_title || "")) ||
-    (Number(a.chunk_index) || 0) - (Number(b.chunk_index) || 0)
-  );
+  return selected;
+}
+
+
+// Pemeringkatan semantik tahap kedua. BM25 menemukan kandidat; Gemini menilai
+// kesesuaian makna pertanyaan dengan isi tiap kandidat, bukan sekadar kata serupa.
+async function rerankChunksWithGemini(env, question, candidates, limit = 14) {
+  if (!Array.isArray(candidates) || candidates.length <= limit) return candidates || [];
+  const indexed = candidates.slice(0, 32).map((chunk, index) => ({
+    key: "C" + (index + 1),
+    chunk
+  }));
+  const catalogue = indexed.map(({ key, chunk }) =>
+    key + " | " + String(chunk.source_title || "Dokumen") + " | " +
+    String(chunk.content || "").replace(/\\s+/g, " ").slice(0, 760)
+  ).join("\\n");
+  try {
+    const raw = await askGemini(env, {
+      tier: "light",
+      disableThinking: true,
+      timeoutMs: 10000,
+      budgetMs: 14000,
+      maxOutputTokens: 900,
+      systemPrompt: [
+        "Anda adalah mesin pemeringkat hasil pencarian dokumen (semantic reranker).",
+        "Nilai relevansi berdasarkan maksud, konteks, entitas, syarat, dan hubungan konsep; jangan tertipu kemiripan kata umum.",
+        "Jangan menjawab pertanyaan. Jangan menambah pengetahuan dari luar katalog.",
+        "Keluarkan JSON valid saja dengan format: {\\"ranked_ids\\":[\\"C3\\",\\"C1\\"]}.",
+        "Urutkan kandidat paling relevan ke paling tidak relevan. Abaikan kandidat yang tidak benar-benar membantu menjawab."
+      ].join("\\n"),
+      prompt: "PERTANYAAN ASLI:\\n" + String(question || "") +
+        "\\n\\nKANDIDAT DOKUMEN:\\n" + catalogue +
+        "\\n\\nPilih maksimal " + limit + " kandidat paling relevan. Balas JSON saja."
+    });
+    const jsonText = String(raw || "").match(/\\{[\\s\\S]*\\}/)?.[0];
+    if (!jsonText) return candidates.slice(0, limit);
+    const parsed = JSON.parse(jsonText);
+    const byKey = new Map(indexed.map(item => [item.key, item.chunk]));
+    const ranked = Array.isArray(parsed.ranked_ids)
+      ? parsed.ranked_ids.map(key => byKey.get(String(key))).filter(Boolean)
+      : [];
+    const unique = Array.from(new Map(ranked.map(chunk => [String(chunk.id), chunk])).values());
+    return unique.length ? unique.slice(0, limit) : candidates.slice(0, limit);
+  } catch (error) {
+    console.warn("Notebook semantic reranking fallback to BM25:", error?.message || error);
+    return candidates.slice(0, limit);
+  }
 }
 
 function sampleChunksEvenly(chunks, maxCount = 12, maxChars = 13000) {
@@ -2042,10 +2124,11 @@ export async function answerFromNotebook(env, notebookId, question, options = {}
     }
   }
   if (selectedChunks.length === 0) {
-    selectedChunks = scoreAndRetrieveChunks(allChunks, retrievalQuery, {
-      topK: 14,
-      maxTotalChars: 18000
+    const lexicalCandidates = scoreAndRetrieveChunks(allChunks, retrievalQuery, {
+      topK: 32,
+      maxTotalChars: 36000
     });
+    selectedChunks = await rerankChunksWithGemini(env, retrievalQuery, lexicalCandidates, 14);
   }
 
   if (selectedChunks.length === 0) {
