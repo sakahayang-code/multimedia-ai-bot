@@ -2446,6 +2446,10 @@ export async function handleNotebookCallback(env, query, chatId, admin) {
       await answerCallback(env, query.id, "Sumber sudah terhapus", true);
       return true;
     }
+    if (!(await isAdminNotebookId(env, src.notebook_id))) {
+      await answerCallback(env, query.id, "Sumber ini bukan milik Bot Utama.", true);
+      return true;
+    }
     await deleteNotebookSource(env, srcId);
     await answerCallback(env, query.id, `Terhapus: ${truncateText(src.title, 30)}`);
     await sendNotebookSourcesMenu(env, chatId, src.notebook_id);
