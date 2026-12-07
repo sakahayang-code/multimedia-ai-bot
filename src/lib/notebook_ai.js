@@ -2011,10 +2011,32 @@ export async function answerFromNotebook(env, notebookId, question, options = {}
     if (lastUserMsg) retrievalQuery = `${retrievalQuery} ${lastUserMsg.slice(0, 120)}`;
   }
 
-  const selectedChunks = scoreAndRetrieveChunks(allChunks, retrievalQuery, {
-    topK: 8,
-    maxTotalChars: 11000
-  });
+  const isLinearityQuery =
+    /\\b(linearitas|linieritas|linear|linier)\\b/i.test(retrievalQuery) &&
+    /\\b(mata pelajaran|mapel|ekonomi|sejarah|geografi|sosiologi|matematika|bahasa|ipa|ips|fisika|kimia|biologi|informatika|ppkn|pkn|pai)\\b/i.test(retrievalQuery);
+
+  // Mode pencarian menyeluruh: jika pertanyaan membahas linearitas mapel,
+  // masukkan SEMUA chunk dari setiap sumber regulasi yang terunggah.
+  // Jangan batasi dengan topK/11.000 karakter karena tabel dan ketentuan
+  // yang saling melengkapi bisa berada di halaman/lampiran yang berjauhan.
+  let selectedChunks = [];
+  if (isLinearityQuery) {
+    const regulationTitlePattern = /(permendikdasmen|permendikbud|peraturan\\s+menteri|keputusan\\s+menteri|peraturan\\s+bersama)/i;
+    const regulationSourceIds = new Set(
+      allChunks
+        .filter(c => regulationTitlePattern.test(String(c.source_title || "")))
+        .map(c => c.source_id)
+    );
+    if (regulationSourceIds.size > 0) {
+      selectedChunks = allChunks.filter(c => regulationSourceIds.has(c.source_id));
+    }
+  }
+  if (selectedChunks.length === 0) {
+    selectedChunks = scoreAndRetrieveChunks(allChunks, retrievalQuery, {
+      topK: 8,
+      maxTotalChars: 11000
+    });
+  }
 
   if (selectedChunks.length === 0) {
     return {
@@ -2039,7 +2061,7 @@ export async function answerFromNotebook(env, notebookId, question, options = {}
     "3. JANGAN menulis tag sitasi kurung siku seperti [NamaSumber, Bag. X], [Foto Dokumen (...)], [Sumber: ...], atau nama file/waktu unggah di dalam maupun di akhir poin/kalimat jawaban. Tulis jawaban yang bersih, natural, dan langsung siap dibaca atau disalin (daftar sumber sudah ditampilkan terpisah oleh sistem di bagian bawah).",
     "4. Jika informasi yang ditanyakan TIDAK ADA di dalam konteks sumber, jawab secara jujur dan tegas: \"⚠️ Informasi tersebut tidak ditemukan di dalam materi pada ruang ini.\" Lalu sebutkan singkat topik terdekat yang memang tersedia di dokumen (jika ada).",
     "5. Jawab dalam Bahasa Indonesia yang jelas, ringkas, rapi, menggunakan poin bernomor atau bullet (•), tanpa sintaks Markdown yang rumit.",
-    "6. Untuk pertanyaan linearitas mata pelajaran, prioritaskan dokumen peraturan yang diunggah (misalnya Permendikdasmen/Permendikbud dan lampirannya), bukan data daftar PTK. Temukan pasal, tabel, lampiran, jenjang, dan baris mata pelajaran yang sesuai dengan mapel yang ditanyakan. Kutip substansi ketentuannya, nomor/tahun peraturan jika tertulis, serta jelaskan konteks dan syaratnya. Jika dokumen yang diberikan tidak memuat ketentuan tersebut atau teks tabel tidak terbaca, katakan secara jujur bagian mana yang tidak ditemukan; jangan mengganti jawaban dengan daftar nama/alamat PTK dan jangan mengarang dasar hukum."
+    "6. Untuk pertanyaan linearitas mata pelajaran, telaah SELURUH potongan dari dokumen peraturan yang diberikan, termasuk semua halaman, pasal, tabel, dan lampiran; jangan hanya memakai beberapa potongan teratas. Cari semua kemunculan nama mapel dan padanan/kelompok bidang studi, periksa ketentuan umum dan pengecualiannya, lalu gabungkan bukti dari bagian yang berbeda. Prioritaskan Permendikdasmen/Permendikbud dan lampirannya, bukan data daftar PTK. Sebut nomor/tahun peraturan, pasal/lampiran/tabel/halaman jika tersedia, jenjang, nama mapel, bidang studi atau kualifikasi yang dipersyaratkan, serta syarat dan pengecualian. Bedakan kutipan/isi eksplisit dokumen dari interpretasi. Jika ada tabel yang tidak terbaca atau dokumen yang tidak lengkap, jelaskan keterbatasannya. Jangan mengganti jawaban dengan daftar nama/alamat PTK dan jangan mengarang dasar hukum."
   ].join("\n");
 
   const prompt = [
