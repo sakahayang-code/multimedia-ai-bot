@@ -1386,6 +1386,24 @@ export async function listNotebooks(env) {
   return results || [];
 }
 
+// Ruang milik tenant CS adalah basis pengetahuan privat klien.
+// Daftar ini khusus dipakai oleh fitur Ruang Materi admin Telegram.
+export async function listAdminNotebooks(env) {
+  await ensureNotebookTables(env);
+  const { results } = await env.DB.prepare(`
+    SELECT n.*,
+      (SELECT COUNT(*) FROM ai_notebook_sources s WHERE s.notebook_id = n.id) AS source_count,
+      (SELECT COALESCE(SUM(s.char_count), 0) FROM ai_notebook_sources s WHERE s.notebook_id = n.id) AS total_chars,
+      (SELECT COALESCE(SUM(s.chunk_count), 0) FROM ai_notebook_sources s WHERE s.notebook_id = n.id) AS total_chunks
+    FROM ai_notebooks n
+    WHERE NOT EXISTS (
+      SELECT 1 FROM cs_ai_tenants t WHERE t.notebook_id = n.id
+    )
+    ORDER BY n.created_at DESC, n.id DESC
+  `).all();
+  return results || [];
+}
+
 export async function deleteNotebook(env, notebookId) {
   await ensureNotebookTables(env);
   await env.DB.prepare("DELETE FROM ai_notebook_chunks WHERE notebook_id=?").bind(notebookId).run();
@@ -1887,6 +1905,14 @@ async function extractSourceFromTelegramMessage(env, message) {
  * ========================================================================== */
 
 export async function answerFromNotebook(env, notebookId, question, options = {}) {
+  // Pertahanan kedua: meskipun ID ruang tenant diketahui/tersimpan sebagai ruang aktif,
+  // mesin Q&A admin Telegram tidak boleh membaca materi milik klien CS.
+  const tenantOwner = await env.DB.prepare(
+    "SELECT id FROM cs_ai_tenants WHERE notebook_id=? LIMIT 1"
+  ).bind(String(notebookId || "")).first();
+  if (tenantOwner) {
+    throw new Error("Akses ditolak: ruang materi ini khusus untuk CS AI klien.");
+  }
   const nb = await getNotebookById(env, notebookId);
   if (!nb) throw new Error("Ruang Materi tidak ditemukan.");
 
@@ -2037,7 +2063,7 @@ export async function generateNotebookStudyTool(env, notebookId, toolType = "sum
  * ========================================================================== */
 
 export async function sendAdminNotebooksMenu(env, chatId, userId = "", page = 0) {
-  const notebooks = await listNotebooks(env);
+  const notebooks = await listAdminNotebooks(env);
   const activeId = userId ? await getSetting(env, `nb_active_${userId}`) : null;
   const totalPages = Math.max(1, Math.ceil(notebooks.length / NOTEBOOKS_PER_PAGE));
   const safePage = Math.max(0, Math.min(page, totalPages - 1));
