@@ -48,6 +48,8 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
   if (!env.DB || !env.TELEGRAM_BOT_TOKEN) return null;
   const url = new URL(request.url);
   if (url.pathname !== "/webhook" || request.method !== "POST") return null;
+  // Buat tabel sebelum menerima update pertama; endpoint agent belum tentu pernah dipanggil.
+  await ensureClipperTables(env);
   let update;
   try { update = await request.clone().json(); } catch { return null; }
   const message = update?.message;
