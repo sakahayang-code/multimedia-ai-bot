@@ -1,0 +1,111 @@
+import worker from "./index.js";
+import {
+  getSelfHealingStatus,
+  runSelfHealingScan,
+  runSelfHealingCron,
+  setSelfHealingEnabled
+} from "./lib/self_healing.js";
+
+const json = (data, status = 200) => new Response(JSON.stringify(data), {
+  status,
+  headers: {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store"
+  }
+});
+
+function safeEqual(left, right) {
+  const a = String(left || "");
+  const b = String(right || "");
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+async function authorizeAdmin(request, env) {
+  const header = String(request.headers.get("authorization") || "");
+  if (!/^Basic\s+/i.test(header)) return false;
+  let decoded = "";
+  try { decoded = atob(header.replace(/^Basic\s+/i, "").trim()); }
+  catch { return false; }
+  const separator = decoded.indexOf(":");
+  if (separator < 0) return false;
+  const username = decoded.slice(0, separator);
+  const password = decoded.slice(separator + 1);
+  let expected = String(env.ADMIN_PASSWORD || "Muhdir@1200723476").trim();
+  try {
+    const row = await env.DB?.prepare("SELECT value FROM settings WHERE key='admin_password'").first();
+    if (row?.value) expected = String(row.value).trim();
+  } catch {}
+  return username === "Multimediatama Ai Bot" && safeEqual(password.trim(), expected);
+}
+
+async function handleSelfHealingApi(request, env, url) {
+  if (!env.DB) return json({ ok: false, error: "D1 tidak tersedia." }, 503);
+  if (!(await authorizeAdmin(request, env))) {
+    return json({ ok: false, error: "Unauthorized" }, 401);
+  }
+  const origin = request.headers.get("origin");
+  if (origin) {
+    try {
+      if (new URL(origin).origin !== url.origin) return json({ ok: false, error: "Origin tidak diizinkan." }, 403);
+    } catch {
+      return json({ ok: false, error: "Origin tidak valid." }, 403);
+    }
+  }
+
+  if (url.pathname === "/admin/api/self-healing" && request.method === "GET") {
+    return json(await getSelfHealingStatus(env));
+  }
+
+  if (url.pathname === "/admin/api/self-healing/scan" && request.method === "POST") {
+    const now = Date.now();
+    const last = await env.DB.prepare("SELECT value FROM settings WHERE key='self_healing_manual_scan_ms'").first();
+    if (now - Number(last?.value || 0) < 60000) {
+      return json({ ok: false, error: "Pemindaian manual dibatasi satu kali per 60 detik." }, 429);
+    }
+    await env.DB.prepare("INSERT INTO settings(key,value) VALUES('self_healing_manual_scan_ms',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .bind(String(now)).run();
+    return json(await runSelfHealingScan(env));
+  }
+
+  if (url.pathname === "/admin/api/self-healing/config" && request.method === "POST") {
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body.enabled !== "boolean") {
+      return json({ ok: false, error: "Body harus berisi boolean enabled." }, 400);
+    }
+    const config = await setSelfHealingEnabled(env, body.enabled);
+    return json({ ok: true, config });
+  }
+
+  return json({ ok: false, error: "Not found" }, 404);
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/admin/api/self-healing")) {
+      try { return await handleSelfHealingApi(request, env, url); }
+      catch (error) {
+        console.error("Self-Healing API error:", error?.message || error);
+        return json({ ok: false, error: "Self-Healing API mengalami kesalahan." }, 500);
+      }
+    }
+    return worker.fetch(request, env, ctx);
+  },
+
+  async scheduled(event, env, ctx) {
+    const tasks = [];
+    if (typeof worker.scheduled === "function") {
+      tasks.push(Promise.resolve().then(() => worker.scheduled(event, env, ctx)));
+    }
+    tasks.push(Promise.resolve().then(() => runSelfHealingCron(env)));
+    const results = await Promise.allSettled(tasks);
+    for (const result of results) {
+      if (result.status === "rejected") {
+        console.error("Scheduled task failed:", result.reason?.message || result.reason);
+      }
+    }
+  }
+};
