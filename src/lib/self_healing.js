@@ -486,6 +486,18 @@ async function processIncident(env, result, now, notifyCooldownMs = NOTIFY_COOLD
     }).catch(error => console.warn("Self-Healing approval request failed:", safeError(error)));
   }
 
+  const staleExecution = await env.DB.prepare(
+    "SELECT id FROM self_healing_approvals WHERE incident_key=? AND action_id='restart_whatsapp_gateway' AND status='execution_requested' AND requested_at_ms<=? LIMIT 1"
+  ).bind(incidentKey, now - 10 * 60 * 1000).first();
+  if (staleExecution) {
+    const failure = "Gateway belum pulih dalam 10 menit setelah permintaan restart yang disetujui.";
+    await env.DB.prepare("UPDATE self_healing_approvals SET status='execution_failed',result=? WHERE id=? AND status='execution_requested'")
+      .bind(failure, staleExecution.id).run();
+    await env.DB.prepare("UPDATE self_healing_actions SET status='execution_failed',result=?,completed_at_ms=? WHERE incident_key=? AND action_id='restart_whatsapp_gateway' AND status='execution_requested'")
+      .bind(failure, now, incidentKey).run();
+    await notifyAdmins(env, "⚠️ SELF-HEALING: " + failure + "\nKomponen: " + result.component);
+  }
+
   if (assessment?.action === "retry_probe" || assessment?.action === "verify_recovery") {
     const actionId = crypto.randomUUID();
     await env.DB.prepare(
