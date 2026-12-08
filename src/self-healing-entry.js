@@ -28,9 +28,10 @@ function safeEqual(left, right) {
 
 async function authorizeAdmin(request, env) {
   const header = String(request.headers.get("authorization") || "");
-  if (!/^Basic\\s+/i.test(header)) return false;
+  const token = extractBasicToken(header);
+  if (!token) return false;
   let decoded = "";
-  try { decoded = atob(header.replace(/^Basic\\s+/i, "").trim()); }
+  try { decoded = atob(token); }
   catch { return false; }
   const separator = decoded.indexOf(":");
   if (separator < 0) return false;
