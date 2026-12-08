@@ -13,8 +13,8 @@ Use the Gemini integration already installed in Multimedia AI Bot as the reasoni
 3. Incident manager: deduplicates failures, stores state and evidence, recognizes recovery, and applies notification cooldowns.
 4. Gemini incident analyst: analyzes bounded diagnostic evidence and returns a constrained JSON assessment.
 5. Deterministic policy engine: validates AI-suggested action IDs and assigns risk independently of AI output. AI text is never executable.
-6. Approval manager: creates expiring D1 approval requests for high/critical proposals and exposes administrator-only Telegram approve/reject callbacks. Approval queues work; it does not execute it.
-7. Safe recovery runner: performs bounded retries and subsequent verification only. Higher-risk actions remain queued until a separately authenticated, allowlisted executor is implemented.
+6. Approval manager: creates expiring D1 approval requests for high/critical proposals and exposes administrator-only Telegram approve/reject callbacks.
+7. Safe recovery runner: performs bounded retries and subsequent verification. After approval, the only high-risk executor enabled is the existing HTTPS WhatsApp Gateway /restart API, guarded by a fresh /ping preflight. Other approved actions remain queued until dedicated authenticated executors are reviewed.
 8. Audit and notification: persists checks, incidents, approvals, decisions, and safe actions in D1; sends incident/recovery reports to configured Telegram administrators.
 8. Optional local adapters: Termux or Windows agents may later expose authenticated, allowlisted capabilities. They are not required for the cloud core and must never accept arbitrary shell commands.
 
@@ -26,7 +26,7 @@ Hybrid policy:
 - Automatic: bounded retries, health rechecks, incident deduplication, cooldown, and verification.
 - Approval required: local service restarts, source changes, dependency changes, database migrations, credential/security/network changes, destructive operations, rollback, and production deployment. The current approval flow records approval and queues the action; it does not yet execute these operations.
 
-The implementation currently provides the cloud monitor, Gemini diagnosis, D1 incident/action/approval audit, Telegram administrator approval buttons, protected status/scan/config API, and bounded retry behavior. It does not pretend to restart processes on devices it cannot reach.
+The implementation currently provides the cloud monitor, Gemini diagnosis, D1 incident/action/approval audit, Telegram administrator approval buttons, protected status/scan/config API, bounded retries, and an approval-gated WhatsApp session restart through the existing Gateway API. It does not restart the Termux/Node process or execute arbitrary commands. It does not pretend to restart processes on devices it cannot reach.
 
 ## Monitored scope and limitations
 
