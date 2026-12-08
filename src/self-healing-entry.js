@@ -103,11 +103,43 @@ async function handleApplicationFactoryRequest(request, env, url) {
   const buildRoute = url.pathname.match(/^\/admin\/api\/application-factory\/projects\/([a-f0-9-]{36})\/build$/i);
   if (buildRoute && request.method === "POST") {
     const now = Date.now();
-    const slot = await env.DB.prepare("INSERT INTO settings(key,value) VALUES('application_factory_build_ms',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(settings.value AS INTEGER) <= ? RETURNING value")
-      .bind(String(now), String(now - 120000)).first();
-    if (!slot) return json({ ok: false, error: "Build dibatasi satu kali per 120 detik." }, 429);
-    const result = await buildApplicationProject(env, buildRoute[1]);
-    return json(result, result.ok ? 200 : 400);
+    const settingKey = "application_factory_build_ms";
+    const slot = await env.DB.prepare("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(settings.value AS INTEGER) <= ? RETURNING value")
+      .bind(settingKey, String(now), String(now - 120000)).first();
+
+    if (!slot) {
+      const last = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(settingKey).first();
+      const elapsed = Math.max(0, now - Number(last?.value || now));
+      const retryAfterSeconds = Math.max(1, Math.ceil((120000 - elapsed) / 1000));
+      return new Response(JSON.stringify({
+        ok: false,
+        error: `Build berhasil dibatasi maksimal satu kali setiap 120 detik. Coba lagi dalam ${retryAfterSeconds} detik.`,
+        retryAfterSeconds
+      }), {
+        status: 429,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "retry-after": String(retryAfterSeconds)
+        }
+      });
+    }
+
+    // Reserve the slot atomically to prevent concurrent builds. Failed builds release
+    // their reservation so users do not have to wait 120 seconds after an internal error.
+    try {
+      const result = await buildApplicationProject(env, buildRoute[1]);
+      if (!result.ok) {
+        await env.DB.prepare("DELETE FROM settings WHERE key = ? AND value = ?")
+          .bind(settingKey, String(now)).run();
+      }
+      return json(result, result.ok ? 200 : 400);
+    } catch (error) {
+      await env.DB.prepare("DELETE FROM settings WHERE key = ? AND value = ?")
+        .bind(settingKey, String(now)).run().catch(() => {});
+      console.error("Application Factory build failed:", error);
+      return json({ ok: false, error: "Build gagal karena kesalahan internal. Silakan coba lagi." }, 500);
+    }
   }
   if (buildRoute && request.method === "GET") {
     const result = await getApplicationBuild(env, buildRoute[1]);
