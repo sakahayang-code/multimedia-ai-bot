@@ -420,6 +420,10 @@ async function processIncident(env, result, now, notifyCooldownMs = NOTIFY_COOLD
     if (previous?.status === "open") {
       await env.DB.prepare("UPDATE self_healing_incidents SET status='recovered', recovered_at_ms=?, last_seen_ms=? WHERE incident_key=?")
         .bind(now, now, key).run();
+      await env.DB.prepare("UPDATE self_healing_approvals SET status='verified',result='Gateway kembali sehat setelah permintaan restart yang disetujui administrator.' WHERE incident_key=? AND action_id='restart_whatsapp_gateway' AND status='execution_requested'")
+        .bind(key).run();
+      await env.DB.prepare("UPDATE self_healing_actions SET status='verified',result='Health check berikutnya mengonfirmasi Gateway kembali sehat.' WHERE incident_key=? AND action_id='restart_whatsapp_gateway' AND status='execution_requested'")
+        .bind(key).run();
       await notifyAdmins(env, "🟢 SELF-HEALING: " + result.component + " kembali normal.\nPemeriksaan: " + cleanText(result.detail, 180));
     }
     return;
