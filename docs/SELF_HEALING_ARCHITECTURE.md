@@ -1,87 +1,59 @@
 # Multimedia AI Self-Healing Architecture
 
-Status: proposal and implementation plan. This document does not enable production recovery.
+Status: implementation proposal and cloud-native foundation. This PR does not merge or deploy to production.
 
-## Goals
+## Goal
 
-Build a hybrid self-healing system for the complete Multimedia AI environment:
-- Cloudflare Worker, D1, Telegram webhook and Gemini API
-- Termux Android Local Recovery Agent
-- WhatsApp Gateway and Cloudflare Tunnel
-- CCTV/network reachability checks
-- GitHub Actions and deployment health
+Use the Gemini integration already installed in Multimedia AI Bot as the reasoning engine for a full-mode, hybrid-policy Self-Healing Core. The core runs in Cloudflare Workers and does not depend on Termux for cloud-side monitoring.
 
-The Cloudflare Worker is the control plane. A separate Node.js agent in Termux is the local execution plane. The agent initiates outbound HTTPS requests; the Worker must never attempt to execute shell commands on the Android device.
+## Architecture
 
-## Hybrid policy
+1. Cloudflare Worker wrapper: preserves the existing application entry point and adds scheduled Self-Healing execution plus protected admin API routes.
+2. Health monitor: checks D1, Gemini credential/binding configuration, Telegram Bot API, and the configured WhatsApp Gateway HTTPS ping.
+3. Incident manager: deduplicates failures, stores state and evidence, recognizes recovery, and applies notification cooldowns.
+4. Gemini incident analyst: analyzes bounded diagnostic evidence and returns a constrained JSON assessment.
+5. Deterministic policy engine: validates AI-suggested action IDs and risk classes. AI text is never executable.
+6. Safe recovery runner: performs bounded retries and subsequent verification only.
+7. Audit and notification: persists checks, incidents, and safe actions in D1; sends incident/recovery reports to configured Telegram administrators.
+8. Optional local adapters: Termux or Windows agents may later expose authenticated, allowlisted capabilities. They are not required for the cloud core and must never accept arbitrary shell commands.
 
-### Automatic, low-risk actions
-- bounded retries with exponential backoff for transient API failures
-- repeat HTTP/TCP health checks
-- restart only explicitly registered services through fixed, administrator-configured action IDs
-- stop after a small retry budget and apply a cooldown
-- verify recovery after every action
+## Full mode / Hybrid policy
 
-### Approval required
-- source-code edits, dependency installation/upgrades, migrations and database writes beyond normal application operation
-- credential, firewall, security and network configuration changes
-- production deployment and rollback
-- deleting files/data or running arbitrary shell commands
+Full mode means the core continuously monitors supported components, diagnoses incidents, attempts safe recovery, verifies outcomes, learns from retained incident history, and reports status.
 
-AI output is diagnostic input only. It is never interpreted as shell, JavaScript, SQL, or executable configuration. The deterministic policy engine validates every proposed action against a local allowlist.
+Hybrid policy:
+- Automatic: bounded retries, health rechecks, incident deduplication, cooldown, and verification.
+- Approval required: local service restarts, source changes, dependency changes, database migrations, credential/security/network changes, destructive operations, rollback, and production deployment.
 
-## Components
+The implementation currently provides the cloud monitor, Gemini diagnosis, D1 incident/action audit, protected status/scan/config API, and bounded retry behavior. It does not pretend to restart processes on devices it cannot reach.
 
-1. Health Monitor: scheduled checks and status snapshots.
-2. Incident Manager: deduplicates failures and tracks open/recovered incidents.
-3. Error Analyzer: summarizes bounded, redacted diagnostic evidence.
-4. Repair Planner: proposes a typed action, risk class, rationale and verification.
-5. Policy/Approval Manager: permits safe actions and gates risky changes.
-6. Local Recovery Agent: polls the Worker over outbound HTTPS and runs only fixed local action IDs.
-7. Recovery Verifier: repeats the original check and records the result.
-8. Audit Log: append-only incident/action history with timestamps and outcome.
+## Monitored scope and limitations
 
-## Termux agent MVP (this PR)
+- Cloudflare D1: direct query check.
+- Gemini: credential/binding configuration check; live model availability is exercised only when Gemini is asked to analyze an incident.
+- Telegram: Bot API connectivity.
+- WhatsApp Gateway: configured public HTTPS /ping endpoint.
+- CCTV: only indirectly observable through the Gateway; private camera IPs are not reachable from the Cloudflare edge without a secure network connector.
+- Local Termux/Windows processes: detection requires a reachable authenticated agent. Restart requires an explicit allowlisted executor and approval policy.
+- GitHub code repair: future work should create a branch and Pull Request, run CI, and wait for owner approval. No production deployment is automated.
 
-The initial agent is deliberately read-only. It supports:
-- HTTP health checks
-- TCP port checks
-- PID-file process checks
-- one-shot and periodic monitoring
-- JSON output and graceful shutdown
+## Security requirements
 
-It does not yet poll the Worker, receive remote commands, restart services, modify files, or access secrets. These capabilities will be introduced only after the Worker-side authenticated queue, approval flow, replay protection, and audit trail are implemented and tested.
+- AI output is untrusted diagnostic data, never shell/SQL/JavaScript.
+- Action IDs must be deterministic and allowlisted.
+- Bound every timeout, retry count, notification rate, and job lifetime.
+- Keep credentials out of logs and AI prompts.
+- Authenticate admin API routes with the existing dashboard Basic credentials.
+- Use HTTPS, replay protection, idempotency, per-agent authorization, and audit records before enabling any remote local-agent action.
+- Never auto-merge or auto-deploy code.
 
-## Proposed Worker API (future phase)
+## Rollout
 
-- `POST /api/self-healing/heartbeat`: authenticated agent status
-- `GET /api/self-healing/agent/poll`: retrieve one queued, expiring job
-- `POST /api/self-healing/agent/ack`: acknowledge job and report result
-- `GET /api/self-healing/status`: admin-only health summary
-- `POST /api/self-healing/approval`: admin-only approval/rejection
+1. Cloud-native monitoring, incident tracking, Gemini analysis, safe retries, and protected admin API (this PR).
+2. Local adapter registration and authenticated heartbeat, initially read-only.
+3. Explicit allowlisted local recovery actions with verification and approval gates.
+4. GitHub PR-based code remediation with tests and owner-controlled merge/deployment.
 
-Use a dedicated agent credential, HTTPS, request timestamp + nonce or short-lived signed token, constant-time secret comparison where applicable, strict payload schemas, per-agent authorization, job expiry, idempotency keys, and rate limits. Never reuse Telegram, Gemini, WhatsApp, or Cloudflare API credentials.
+## Production boundary
 
-## Rollout sequence
-
-1. Read-only local monitoring (this PR).
-2. Worker health registry, incident storage and Telegram reporting.
-3. Authenticated Termux heartbeat and outbound job polling.
-4. Fixed allowlisted recovery actions with bounded retries and verification.
-5. Telegram approval UI for medium/high-risk changes.
-6. GitHub PR-based code repair, CI tests, and owner-approved deployment.
-
-## Operational safeguards
-
-- Keep the current production branch unchanged until the owner reviews and merges a PR.
-- Do not run migrations or deploy as part of the agent.
-- No arbitrary command execution and no AI-generated shell commands.
-- Use least-privilege Android/Termux permissions.
-- Redact tokens, query strings and personal data from logs.
-- Enforce per-action timeout, retry ceiling, cooldown and global circuit breaker.
-- Preserve incident and action audit records.
-- If the agent or Worker is unavailable, report monitoring as unknown; do not infer that services are healthy.
-
-## Validation
-
-Before enabling automatic recovery, test transient timeout, persistent outage, invalid configuration, unreachable Termux device, duplicate job delivery, expired job, unauthorized request, failed restart, and successful restart followed by verification.
+No production branch modification, D1 remote migration, secret change, merge, or deployment is part of this PR. Review and owner approval are required before any release.
