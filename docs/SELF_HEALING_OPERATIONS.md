@@ -2,48 +2,63 @@
 
 ## Scope
 
-The Cloudflare-native Self-Healing Core runs inside the existing Multimedia AI Bot Worker. It uses the Gemini integration already present in src/lib/gemini.js; it does not install a second AI provider and does not require Termux for cloud-side monitoring.
+The Cloudflare-native Self-Healing Core runs inside the existing Multimedia AI Bot Worker. It uses the Gemini integration already present in src/lib/gemini.js and does not require Termux for cloud-side monitoring.
 
-The Worker wrapper in src/self-healing-entry.js delegates normal requests to the existing application and runs the Self-Healing cron alongside the existing scheduled tasks. The existing src/index.js application logic is not rewritten.
+The Worker wrapper delegates normal requests to the existing application and runs Self-Healing during the existing five-minute scheduled trigger.
 
 ## Monitored components
 
 - Cloudflare D1: lightweight SELECT 1 check.
-- Gemini: verifies that an API key or Workers AI binding is configured. A live Gemini request is made only when an incident needs AI analysis, to avoid spending tokens on every five-minute heartbeat.
+- Gemini: verifies API key or AI binding configuration; Gemini performs incident analysis only when needed.
 - Telegram Bot API: getMe connectivity check.
-- WhatsApp Gateway: HTTPS /ping check using the configured gateway secret.
+- WhatsApp Gateway: configured public HTTPS /ping check using its gateway secret.
 
-A missing optional Gateway URL is reported as not_configured, not as an outage. CCTV is not independently reachable from Cloudflare when its camera network is private; this version can only report the Gateway dependency.
+A missing optional Gateway URL is reported as not_configured. Private CCTV networks and local processes cannot be reached directly by Cloudflare without a secure connector.
 
-## Recovery and Hybrid policy
+## Hybrid recovery policy
 
-- Low-risk automatic behavior: bounded health-check retries with short backoff, incident deduplication, and recovery verification on the next scheduled scan.
-- AI analysis: Gemini returns a constrained JSON assessment. The parser accepts only the action identifiers retry_probe, verify_recovery, request_admin, and none.
-- AI text is never executed as shell, JavaScript, SQL, or configuration.
-- Restarting local services, modifying code/configuration, database migrations, deleting data, credential/security changes, rollback, and production deployment are not automatically executed. They remain administrator-controlled.
-- Persistent incidents are stored in D1 and reported to configured Telegram administrators. Notifications are deduplicated and rate-limited.
+- Automatic: bounded probe retries, health rechecks, incident deduplication, cooldown, and recovery verification.
+- Gemini may propose a known action ID. The deterministic policy engine assigns the risk; Gemini cannot lower it.
+- High/critical proposals create a D1 approval request and send Telegram inline buttons to configured administrators.
+- Approval requests expire after 30 minutes. Only configured Telegram administrators can approve or reject them.
+- Approval changes the proposal to approved_queued and writes an audit record. **Approval does not execute the action.**
+- No arbitrary AI-generated shell, SQL, JavaScript, or configuration is executed.
 
-This phase establishes the cloud-native monitoring, incident, AI diagnosis, and safe retry foundation. It does not claim to restart an offline Termux/Windows process or repair a private CCTV network. Those actions require a separate authenticated executor and explicit approval workflow.
+The following action IDs may be proposed for later executor integration:
+- restart_whatsapp_gateway
+- restart_local_service
+- change_gateway_config
+- create_github_pr
+- database_migration
+- production_deploy
+
+No executor for those high-risk actions is enabled in this phase. Approved work remains queued until a separately authenticated, allowlisted executor with verification and idempotency is implemented. Database migration and production deployment remain subject to a separate explicit release process even after executor support exists.
+
+## Admin Telegram approvals
+
+Each approval card includes:
+- component, proposed action, deterministic risk, and AI rationale
+- approve (queue only) and reject buttons
+- 30-minute expiry
+
+The callback handler checks the sender against the existing administrator allowlist. A request can transition only once from pending. Replayed, expired, or already decided requests are rejected.
 
 ## Admin API
 
-All routes require HTTP Basic authentication using the existing dashboard credentials (username: Multimediatama Ai Bot).
+Routes require HTTP Basic authentication using the existing dashboard username and administrator password:
+- GET /admin/api/self-healing — checks, incidents, actions, and approvals.
+- POST /admin/api/self-healing/scan — manual scan, limited to once per 60 seconds.
+- POST /admin/api/self-healing/config — JSON body {"enabled":true} or {"enabled":false}.
 
-- GET /admin/api/self-healing — current configuration, latest checks, incidents, and action audit.
-- POST /admin/api/self-healing/scan — run a manual scan; limited to one request per 60 seconds.
-- POST /admin/api/self-healing/config — JSON body {"enabled":true} or {"enabled":false} to pause/resume scheduled monitoring.
-
-The API returns Cache-Control: no-store and rejects cross-origin POST requests.
+The API uses Cache-Control: no-store and rejects cross-origin requests.
 
 ## Storage
 
-Tables are created lazily by the Worker in D1; no remote migration is run by this feature:
-
+Tables are initialized lazily by the Worker; no remote migration is run:
 - self_healing_checks
 - self_healing_incidents
 - self_healing_actions
-
-Check history is capped at 500 rows. Incident and action records are retained for audit.
+- self_healing_approvals
 
 ## Validation
 
@@ -54,8 +69,8 @@ npm test
 npx wrangler dev
 ~~~
 
-Then authenticate to the local Worker and test the status and manual scan endpoints. Do not run npm run deploy as part of review. The PR must be reviewed and explicitly approved before merge or production deployment.
+Do not run npm run deploy during review. Merge and deployment require the owner's explicit approval.
 
 ## Termux agent
 
-local-agent/ remains an optional, read-only diagnostic utility. The Cloudflare Self-Healing Core does not depend on it, and it does not receive remote commands or restart local services.
+local-agent/ remains optional and read-only. It is not required by cloud monitoring and does not receive remote commands.
