@@ -14,6 +14,7 @@ function allowedPath(path) {
   const value = String(path || "");
   return ALLOWED_PREFIXES.some(prefix => value.startsWith(prefix)) &&
     !value.includes("..") && !value.startsWith("/") &&
+    !/^\\.github\\/workflows\\/.*(deploy|release|publish)/i.test(value) &&
     !/(^|\/)(\.env|secrets?)(\/|$)/i.test(value);
 }
 
