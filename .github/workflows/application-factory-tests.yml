@@ -8,6 +8,7 @@ on:
       - "src/self-healing-entry.js"
       - "migrations/0013_application_factory.sql"
       - "migrations/0014_application_factory_builds.sql"
+      - "migrations/0014_application_factory_builds.sql"
       - "test/application_factory.test.js"
       - "docs/AI_APPLICATION_FACTORY.md"
       - ".github/workflows/application-factory-tests.yml"
