@@ -67,9 +67,19 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
       await sendText(env, chatId, `🎬 Permintaan clipping diterima. ID: ${id.slice(0, 8)}\nAI akan memilih momen terbaik secara otomatis dan mengirim klip ke chat ini.`);
       return json({ ok: true, autoClipper: true });
     }
+    const attachedMedia = message.video || (message.document && /^video\\//i.test(String(message.document.mime_type || "")) ? message.document : null);
+    if (attachedMedia) {
+      if (Number(attachedMedia.file_size || 0) > MAX_TELEGRAM_UPLOAD) {
+        await sendText(env, chatId, "Video melebihi batas 20 MB untuk pengambilan file melalui Bot API. Gunakan link YouTube melalui /clip.");
+        return json({ ok: true, autoClipper: true });
+      }
+      const id = await enqueue(env, { chatId, userId, sourceType: "telegram_file", sourceValue: attachedMedia.file_id });
+      await sendText(env, chatId, `🎬 Video diterima. AI mulai menganalisis. ID: ${id.slice(0, 8)}`);
+      return json({ ok: true, autoClipper: true });
+    }
     await env.DB.prepare("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
       .bind(`auto_clipper_waiting_${userId}`, String(chatId)).run();
-    await sendText(env, chatId, "🎬 Silakan kirim video sebagai file atau video Telegram. Batas ukuran mengikuti batas unduhan Bot API Telegram (20 MB).");
+    await sendText(env, chatId, "🎬 Silakan kirim video sebagai file atau video Telegram. Batas unduhan Bot API 20 MB.");
     return json({ ok: true, autoClipper: true });
   }
 
