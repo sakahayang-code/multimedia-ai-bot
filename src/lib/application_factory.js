@@ -108,6 +108,10 @@ export async function createApplicationPlan(env, { description, targetHosting = 
 
 
 
+export function isBuildTargetSupported(targetHosting) {
+  return ["auto", "rumahweb-cpanel", "generic-cpanel", "hostinger-cpanel"].includes(String(targetHosting || ""));
+}
+
 const BUILD_LIMITS = { files: 16, fileBytes: 14000, totalBytes: 100000 };
 const ALLOWED_BUILD_PATH = /^(?:index\.php|README\.md|\.htaccess|config\/database\.example\.php|database\/schema\.sql|app\/[a-z0-9_-]+\.php|assets\/[a-z0-9_-]+\.(?:css|js))$/i;
 const BLOCKED_PHP_CALLS = /\b(?:eval|exec|shell_exec|system|passthru|proc_open|popen|assert|unserialize)\s*\(/i;
@@ -171,7 +175,7 @@ export async function buildApplicationProject(env, projectId) {
   }
   let project;
   try { project = JSON.parse(row.plan_json); } catch { return { ok: false, error: "Blueprint proyek rusak." }; }
-  if (!["auto", "rumahweb-cpanel", "generic-cpanel", "hostinger-cpanel"].includes(row.target_hosting)) {
+  if (!isBuildTargetSupported(row.target_hosting)) {
     return { ok: false, error: "Build engine tahap ini hanya mendukung target PHP/MySQL pada cPanel. VPS dan Cloudflare memerlukan generator/runtime khusus." };
   }
   const stack = project?.plan?.recommendedStack || {};
