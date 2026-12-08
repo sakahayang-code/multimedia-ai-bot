@@ -301,6 +301,68 @@ export async function createSelfHealingApproval(env, {
   return { ok: true, id, status: "pending", expiresAt: expires };
 }
 
+async function executeApprovedSelfHealingAction(env, approval) {
+  // This is the only high-risk executor enabled in this phase.
+  // It calls the existing authenticated Gateway API; it never invokes shell commands.
+  if (approval.action_id !== "restart_whatsapp_gateway") {
+    return {
+      status: "approved_queued",
+      result: "Disetujui administrator; belum ada eksekutor yang diaktifkan untuk tindakan ini."
+    };
+  }
+
+  let rows;
+  try {
+    rows = await env.DB.prepare(
+      "SELECT key,value FROM settings WHERE key IN ('wa_gateway_url','wa_gateway_secret')"
+    ).all();
+  } catch {
+    return { status: "execution_failed", result: "Tidak dapat membaca konfigurasi Gateway dari D1." };
+  }
+  const settings = new Map((rows?.results || []).map(row => [row.key, row.value]));
+  const baseUrl = String(settings.get("wa_gateway_url") || env.WA_GATEWAY_URL || "").trim().replace(/\/+$/, "");
+  if (!baseUrl) {
+    return { status: "execution_failed", result: "URL WhatsApp Gateway belum dikonfigurasi." };
+  }
+
+  let parsed;
+  try { parsed = new URL(baseUrl); }
+  catch { return { status: "execution_failed", result: "URL WhatsApp Gateway tidak valid." }; }
+  const host = parsed.hostname.toLowerCase();
+  const ipLiteral = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(":") || host.startsWith("[");
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.search || parsed.hash ||
+      (parsed.pathname !== "/" && parsed.pathname !== "") || ipLiteral || !host.includes(".") ||
+      host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
+    return { status: "execution_failed", result: "Gateway harus menggunakan domain publik HTTPS yang valid." };
+  }
+
+  const secret = String(settings.get("wa_gateway_secret") || env.WA_GATEWAY_SECRET || "multimedia-wa-secret-2026");
+  try {
+    const response = await fetch(baseUrl + "/restart", {
+      method: "POST",
+      headers: { "x-gateway-secret": secret },
+      signal: AbortSignal.timeout(12000),
+      redirect: "manual"
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data?.ok !== true) {
+      return {
+        status: "execution_failed",
+        result: "Gateway menolak permintaan restart (HTTP " + response.status + ")."
+      };
+    }
+    return {
+      status: "execution_requested",
+      result: "Gateway menerima permintaan restart sesi WhatsApp. Hasil akan diverifikasi pada pemeriksaan kesehatan berikutnya."
+    };
+  } catch (error) {
+    return {
+      status: "execution_failed",
+      result: "Permintaan restart Gateway gagal: " + safeError(error)
+    };
+  }
+}
+
 export async function resolveSelfHealingApproval(env, id, decision, adminId) {
   if (!(await ensureTables(env))) return { ok: false, error: "D1 tidak tersedia." };
   if (!/^[a-f0-9]{20}$/.test(String(id || ""))) return { ok: false, error: "ID persetujuan tidak valid." };
@@ -316,7 +378,7 @@ export async function resolveSelfHealingApproval(env, id, decision, adminId) {
   }
   const status = decision === "approve" ? "approved_queued" : "rejected";
   const result = decision === "approve"
-    ? "Disetujui administrator; menunggu eksekutor terautentikasi. Belum ada tindakan yang dijalankan."
+    ? "Disetujui administrator; memeriksa eksekutor yang tersedia."
     : "Ditolak administrator; tidak ada tindakan yang dijalankan.";
   const update = await env.DB.prepare(
     "UPDATE self_healing_approvals SET status=?,decided_by=?,decided_at_ms=?,result=? WHERE id=? AND status='pending' AND expires_at_ms>?"
@@ -324,10 +386,23 @@ export async function resolveSelfHealingApproval(env, id, decision, adminId) {
   if (Number(update?.meta?.changes || 0) !== 1) {
     return { ok: false, error: "Permintaan sudah berubah atau kedaluwarsa. Muat ulang status." };
   }
+  const execution = decision === "approve"
+    ? await executeApprovedSelfHealingAction(env, row)
+    : { status, result };
+  await env.DB.prepare("UPDATE self_healing_approvals SET status=?,result=? WHERE id=? AND status='approved_queued'")
+    .bind(execution.status, execution.result, id).run();
   await env.DB.prepare(
     "INSERT INTO self_healing_actions(id,incident_key,action_id,risk,status,result,created_at_ms,completed_at_ms) VALUES(?,?,?,?,?,?,?,?)"
-  ).bind(crypto.randomUUID(), row.incident_key, row.action_id, row.risk, status, result, now, now).run();
-  return { ok: true, status, action: ACTION_LABELS[row.action_id] || row.action_id, result };
+  ).bind(crypto.randomUUID(), row.incident_key, row.action_id, row.risk, execution.status, execution.result, now, now).run();
+  await notifyAdmins(env,
+    (execution.status === "execution_requested" ? "🔁 SELF-HEALING: EKSEKUSI DIMINTA" :
+      execution.status === "execution_failed" ? "⚠️ SELF-HEALING: EKSEKUSI GAGAL" :
+      decision === "approve" ? "🟡 SELF-HEALING: TINDAKAN MASUK ANTREAN" : "⛔ SELF-HEALING: TINDAKAN DITOLAK") +
+    "\\nTindakan: " + (ACTION_LABELS[row.action_id] || row.action_id) +
+    "\\nStatus: " + execution.status +
+    "\\n" + execution.result
+  );
+  return { ok: true, status: execution.status, action: ACTION_LABELS[row.action_id] || row.action_id, result: execution.result };
 }
 
 async function saveCheck(env, result, now) {
