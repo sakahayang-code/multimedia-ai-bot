@@ -7390,7 +7390,6 @@ async function sendAdminMenu(env, chatId) {
             { text: "🖥️ Buka Dashboard Web", url: urls.baseUrl }
           ],
           [
-            { text: "🏭 AI Application Factory", url: `${urls.baseUrl.replace(/\/admin\/?$/, "")}/admin/application-factory` }
           ],
           [
             { text: "📱 Kelola WhatsApp", callback_data: "menu_whatsapp" },
