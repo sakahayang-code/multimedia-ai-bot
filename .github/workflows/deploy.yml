@@ -3,8 +3,17 @@ on:
   # Production deployment is deliberately manual. Merging a PR into main
   # must never deploy or apply remote D1 migrations automatically.
   workflow_dispatch:
+    inputs:
+      confirm_production_deploy:
+        description: 'Pilih YES hanya jika deploy produksi memang sudah disetujui'
+        required: true
+        type: choice
+        options:
+          - 'NO'
+          - 'YES'
 jobs:
   deploy:
+    if: github.event.inputs.confirm_production_deploy == 'YES'
     runs-on: ubuntu-latest
     # Configure the "production" GitHub Environment with required reviewers.
     # The job will pause for approval when that protection rule is enabled.
