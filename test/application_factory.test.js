@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkHostingCompatibility, createApplicationPlan, getApplicationFactoryCatalog, listApplicationProjects, getApplicationProject, normalizeBuildFiles, scanGeneratedApplication, buildApplicationProject, getApplicationBuild, createZipArchive, isBuildTargetSupported } from "../src/lib/application_factory.js";
+import { checkHostingCompatibility, createApplicationPlan, getApplicationFactoryCatalog, listApplicationProjects, getApplicationProject, normalizeBuildFiles, scanGeneratedApplication, buildApplicationProject, getApplicationBuild, createZipArchive, isBuildTargetSupported, normalizeBuildStack } from "../src/lib/application_factory.js";
 
 test("catalog exposes RumahWeb and gated deployment phases", () => {
   const c = getApplicationFactoryCatalog();
@@ -15,6 +15,17 @@ test("default auto target is supported by the PHP/MySQL build engine", () => {
   assert.equal(isBuildTargetSupported("rumahweb-cpanel"), true);
   assert.equal(isBuildTargetSupported("vps"), false);
   assert.equal(isBuildTargetSupported("cloudflare"), false);
+});
+test("cPanel build stack is normalized even when Gemini proposes another runtime", () => {
+  const stack = normalizeBuildStack({ frontend: "HTML", backend: "Node.js", runtime: "node", database: "postgres" }, "auto");
+  assert.equal(stack.runtime, "php");
+  assert.equal(stack.database, "mysql");
+  assert.match(stack.notes, /generator PHP 8\+/);
+});
+test("unsupported targets are not rewritten to the cPanel stack", () => {
+  const stack = normalizeBuildStack({ runtime: "workers", database: "d1" }, "cloudflare");
+  assert.equal(stack.runtime, "workers");
+  assert.equal(stack.database, "d1");
 });
 test("cPanel rejects unconfirmed Node runtime", () => {
   const r = checkHostingCompatibility({ runtime: "node", database: "mysql" }, "rumahweb-cpanel", {});
