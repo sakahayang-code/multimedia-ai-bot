@@ -8171,8 +8171,8 @@ async function handleCallbackQuery(env, query) {
     if (result.ok && chatId) {
       await sendText(env, chatId,
         (decision === "approve" ? "✅ Persetujuan dicatat." : "⛔ Usulan perbaikan ditolak.") +
-        "\\nTindakan: " + result.action +
-        "\\nStatus: " + result.status +
+        "\nTindakan: " + result.action +
+        "\nStatus: " + result.status +
         "\\n" + result.result
       );
     }
