@@ -25,3 +25,12 @@ test("GitHub repair requires a bounded problem statement and file list", async (
   assert.equal(short.ok, false);
   assert.match(short.error, /minimal 12 karakter/);
 });
+
+test("GitHub repair rejects deployment workflow paths", async () => {
+  const result = await analyzeGitHubRepair({}, {
+    problem: "Perbaiki pemeriksaan health check yang gagal",
+    paths: [".github/workflows/deploy-production.yml"]
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /diizinkan/);
+});
