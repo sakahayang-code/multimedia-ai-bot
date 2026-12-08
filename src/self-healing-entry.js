@@ -1,4 +1,5 @@
 import worker from "./index.js";
+import { extractBasicToken } from "./lib/admin_auth.js";
 import {
   getSelfHealingStatus,
   runSelfHealingScan,
