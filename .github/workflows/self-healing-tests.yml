@@ -8,6 +8,8 @@ on:
       - "src/lib/ai_doctor.js"
       - "src/lib/github_repair.js"
       - "src/self-healing-entry.js"
+      - "src/lib/manual_scan_limiter.js"
+      - "test/manual_scan_limiter.test.js"
       - "src/index.js"
       - "test/self_healing.test.js"
       - "test/ai_doctor_repair.test.js"
@@ -46,6 +48,7 @@ jobs:
           node --check src/lib/ai_doctor.js
           node --check src/lib/github_repair.js
           node --check src/self-healing-entry.js
+          node --check src/lib/manual_scan_limiter.js
           node --check src/index.js
       - name: Run unit tests
         run: npm test
