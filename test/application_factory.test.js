@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkHostingCompatibility, createApplicationPlan, getApplicationFactoryCatalog, listApplicationProjects, getApplicationProject, normalizeBuildFiles, scanGeneratedApplication, buildApplicationProject, getApplicationBuild } from "../src/lib/application_factory.js";
+import { checkHostingCompatibility, createApplicationPlan, getApplicationFactoryCatalog, listApplicationProjects, getApplicationProject, normalizeBuildFiles, scanGeneratedApplication, buildApplicationProject, getApplicationBuild, createZipArchive } from "../src/lib/application_factory.js";
 
 test("catalog exposes RumahWeb and gated deployment phases", () => {
   const c = getApplicationFactoryCatalog();
@@ -98,4 +98,25 @@ test("build lookup reports when no source exists", async () => {
   const env = { DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) } };
   const result = await getApplicationBuild(env, "x");
   assert.equal(result.ok, false);
+});
+
+
+test("ZIP packager writes a valid local header and end-of-central-directory signature", () => {
+  const zip = createZipArchive([
+    { path: "index.php", content: "<?php echo 'ok';" },
+    { path: "README.md", content: "# App" },
+    { path: "database/schema.sql", content: "CREATE TABLE demo (id INT);" }
+  ]);
+  assert.equal(zip[0], 0x50);
+  assert.equal(zip[1], 0x4b);
+  assert.equal(zip[2], 0x03);
+  assert.equal(zip[3], 0x04);
+  const end = zip.length - 22;
+  assert.equal(zip[end], 0x50);
+  assert.equal(zip[end + 1], 0x4b);
+  assert.equal(zip[end + 2], 0x05);
+  assert.equal(zip[end + 3], 0x06);
+});
+test("ZIP packager rejects disallowed paths", () => {
+  assert.throws(() => createZipArchive([{ path: "../oops.php", content: "x" }]), /tidak valid|tidak lolos/);
 });
