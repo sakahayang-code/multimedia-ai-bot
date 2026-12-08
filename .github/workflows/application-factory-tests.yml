@@ -1,0 +1,40 @@
+name: AI Application Factory Tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/lib/application_factory.js"
+      - "src/self-healing-entry.js"
+      - "migrations/0013_application_factory.sql"
+      - "test/application_factory.test.js"
+      - "docs/AI_APPLICATION_FACTORY.md"
+      - ".github/workflows/application-factory-tests.yml"
+      - "package.json"
+  push:
+    branches: ["feature/ai-application-factory"]
+    paths:
+      - "src/lib/application_factory.js"
+      - "src/self-healing-entry.js"
+      - "migrations/0013_application_factory.sql"
+      - "test/application_factory.test.js"
+      - ".github/workflows/application-factory-tests.yml"
+      - "package.json"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Syntax checks
+        run: |
+          node --check src/lib/application_factory.js
+          node --check src/self-healing-entry.js
+      - name: Unit tests
+        run: npm test
