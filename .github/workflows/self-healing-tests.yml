@@ -5,9 +5,12 @@ on:
     branches: [main]
     paths:
       - "src/lib/self_healing.js"
+      - "src/lib/ai_doctor.js"
+      - "src/lib/github_repair.js"
       - "src/self-healing-entry.js"
       - "src/index.js"
       - "test/self_healing.test.js"
+      - "test/ai_doctor_repair.test.js"
       - "package.json"
       - ".github/workflows/self-healing-tests.yml"
   push:
@@ -36,6 +39,8 @@ jobs:
       - name: Check Worker modules
         run: |
           node --check src/lib/self_healing.js
+          node --check src/lib/ai_doctor.js
+          node --check src/lib/github_repair.js
           node --check src/self-healing-entry.js
           node --check src/index.js
       - name: Run unit tests
