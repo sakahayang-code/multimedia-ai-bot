@@ -9,7 +9,6 @@ import {
 } from "./lib/self_healing.js";
 import { runCloudflareDoctor } from "./lib/ai_doctor.js";
 import { analyzeGitHubRepair, createGitHubRepairPullRequest } from "./lib/github_repair.js";
-import { getApplicationFactoryCatalog, createApplicationPlan, listApplicationProjects, getApplicationProject, buildApplicationProject, getApplicationBuild, createApplicationZip, renderApplicationFactoryPage } from "./lib/application_factory.js";
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status,
@@ -46,114 +45,6 @@ async function authorizeAdmin(request, env) {
   } catch { return false; }
   if (!expected) return false;
   return username === "Multimediatama Ai Bot" && safeEqual(password.trim(), expected);
-}
-
-async function handleApplicationFactoryRequest(request, env, url) {
-  if (!env.DB) return json({ ok: false, error: "D1 tidak tersedia." }, 503);
-  if (!(await authorizeAdmin(request, env))) {
-        return new Response(JSON.stringify({ ok: false, error: "Unauthorized" }), {
-          status: 401,
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-            "cache-control": "no-store",
-            "www-authenticate": 'Basic realm="Multimediatama Admin", charset="UTF-8"'
-          }
-        });
-      }
-  const origin = request.headers.get("origin");
-  if (request.method === "POST" && !origin) return json({ ok: false, error: "Origin diperlukan untuk permintaan perubahan." }, 403);
-  if (origin) {
-    try { if (new URL(origin).origin !== url.origin) return json({ ok: false, error: "Origin tidak diizinkan." }, 403); }
-    catch { return json({ ok: false, error: "Origin tidak valid." }, 403); }
-  }
-  if (url.pathname === "/admin/api/application-factory/catalog" && request.method === "GET") {
-    return json({ ok: true, catalog: getApplicationFactoryCatalog() });
-  }
-  if (url.pathname === "/admin/api/application-factory/plan" && request.method === "POST") {
-    const length = Number(request.headers.get("content-length") || 0);
-    if (length > 12000) return json({ ok: false, error: "Permintaan terlalu besar." }, 413);
-    const body = await request.json().catch(() => null);
-    if (!body || typeof body.description !== "string") return json({ ok: false, error: "Body harus berisi description." }, 400);
-    const now = Date.now();
-    const slot = await env.DB.prepare("INSERT INTO settings(key,value) VALUES('application_factory_plan_ms',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(settings.value AS INTEGER) <= ? RETURNING value")
-      .bind(String(now), String(now - 30000)).first();
-    if (!slot) return json({ ok: false, error: "Pembuatan blueprint dibatasi satu kali per 30 detik." }, 429);
-    const result = await createApplicationPlan(env, {
-      description: body.description,
-      targetHosting: body.targetHosting || "auto",
-      hostingCapabilities: body.hostingCapabilities || {},
-      owner: "admin"
-    });
-    return json(result, result.ok ? 200 : 400);
-  }
-  const packageRoute = url.pathname.match(/^\/admin\/api\/application-factory\/projects\/([a-f0-9-]{36})\/package$/i);
-  if (packageRoute && request.method === "GET") {
-    const result = await createApplicationZip(env, packageRoute[1]);
-    if (!result.ok) return json(result, 404);
-    return new Response(result.zip, {
-      headers: {
-        "content-type": "application/zip",
-        "content-disposition": 'attachment; filename="' + result.filename.replace(/[^a-z0-9._-]/gi, "_") + '"',
-        "content-length": String(result.zip.byteLength),
-        "cache-control": "no-store",
-        "x-content-type-options": "nosniff"
-      }
-    });
-  }
-  const buildRoute = url.pathname.match(/^\/admin\/api\/application-factory\/projects\/([a-f0-9-]{36})\/build$/i);
-  if (buildRoute && request.method === "POST") {
-    const now = Date.now();
-    const settingKey = "application_factory_build_ms";
-    const slot = await env.DB.prepare("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(settings.value AS INTEGER) <= ? RETURNING value")
-      .bind(settingKey, String(now), String(now - 120000)).first();
-
-    if (!slot) {
-      const last = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(settingKey).first();
-      const elapsed = Math.max(0, now - Number(last?.value || now));
-      const retryAfterSeconds = Math.max(1, Math.ceil((120000 - elapsed) / 1000));
-      return new Response(JSON.stringify({
-        ok: false,
-        error: `Build berhasil dibatasi maksimal satu kali setiap 120 detik. Coba lagi dalam ${retryAfterSeconds} detik.`,
-        retryAfterSeconds
-      }), {
-        status: 429,
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-          "cache-control": "no-store",
-          "retry-after": String(retryAfterSeconds)
-        }
-      });
-    }
-
-    // Reserve the slot atomically to prevent concurrent builds. Failed builds release
-    // their reservation so users do not have to wait 120 seconds after an internal error.
-    try {
-      const result = await buildApplicationProject(env, buildRoute[1]);
-      if (!result.ok) {
-        await env.DB.prepare("DELETE FROM settings WHERE key = ? AND value = ?")
-          .bind(settingKey, String(now)).run();
-      }
-      return json(result, result.ok ? 200 : 400);
-    } catch (error) {
-      await env.DB.prepare("DELETE FROM settings WHERE key = ? AND value = ?")
-        .bind(settingKey, String(now)).run().catch(() => {});
-      console.error("Application Factory build failed:", error);
-      return json({ ok: false, error: "Build gagal karena kesalahan internal. Silakan coba lagi." }, 500);
-    }
-  }
-  if (buildRoute && request.method === "GET") {
-    const result = await getApplicationBuild(env, buildRoute[1]);
-    return json(result, result.ok ? 200 : 404);
-  }
-  if (url.pathname === "/admin/api/application-factory/projects" && request.method === "GET") {
-    return json(await listApplicationProjects(env, url.searchParams.get("limit")));
-  }
-  const detail = url.pathname.match(/^\/admin\/api\/application-factory\/projects\/([a-f0-9-]{36})$/i);
-  if (detail && request.method === "GET") {
-    const result = await getApplicationProject(env, detail[1]);
-    return json(result, result.ok ? 200 : 404);
-  }
-  return json({ ok: false, error: "Not found" }, 404);
 }
 
 async function handleSelfHealingApi(request, env, url) {
@@ -253,32 +144,6 @@ async function handleSelfHealingApi(request, env, url) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    if (url.pathname === "/admin/application-factory" && request.method === "GET") {
-      if (!(await authorizeAdmin(request, env))) {
-    return new Response(JSON.stringify({ ok: false, error: "Unauthorized" }), {
-      status: 401,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "cache-control": "no-store",
-        "www-authenticate": 'Basic realm="Multimediatama Admin", charset="UTF-8"'
-      }
-    });
-  }
-      return new Response(renderApplicationFactoryPage(), {
-        headers: {
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": "no-store",
-          "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
-        }
-      });
-    }
-    if (url.pathname.startsWith("/admin/api/application-factory")) {
-      try { return await handleApplicationFactoryRequest(request, env, url); }
-      catch (error) {
-        console.error("Application Factory API error:", error?.message || error);
-        return json({ ok: false, error: "Application Factory mengalami kesalahan." }, 500);
-      }
-    }
     if (url.pathname.startsWith("/admin/api/self-healing")) {
       try { return await handleSelfHealingApi(request, env, url); }
       catch (error) {
