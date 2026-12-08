@@ -44,15 +44,18 @@ async function enqueue(env, { chatId, userId, sourceType, sourceValue }) {
   return id;
 }
 
+export function hasValidTelegramWebhookSecret(request, env) {
+  const expected = String(env.TELEGRAM_WEBHOOK_SECRET || "");
+  const supplied = String(request.headers.get("x-telegram-bot-api-secret-token") || "");
+  return Boolean(expected && supplied && supplied === expected);
+}
+
 export async function handleAutoClipperTelegramWebhook(request, env) {
   if (!env.DB || !env.TELEGRAM_BOT_TOKEN) return null;
   const url = new URL(request.url);
   if (url.pathname !== "/webhook" || request.method !== "POST") return null;
-  // Jangan proses update sebelum rahasia webhook Telegram diverifikasi.
   // Jika tidak valid, teruskan ke handler utama agar ia mengembalikan 403.
-  const webhookSecret = String(env.TELEGRAM_WEBHOOK_SECRET || "");
-  const incomingSecret = String(request.headers.get("x-telegram-bot-api-secret-token") || "");
-  if (!webhookSecret || incomingSecret !== webhookSecret) return null;
+  if (!hasValidTelegramWebhookSecret(request, env)) return null;
   // Pastikan antrean D1 siap saat update Telegram pertama kali masuk.
   await ensureClipperTables(env);
   let update;
