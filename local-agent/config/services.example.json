@@ -3,15 +3,8 @@
   "timeoutMs": 5000,
   "services": [
     {
-      "id": "whatsapp-gateway",
-      "label": "WhatsApp Gateway",
-      "type": "http",
-      "url": "http://127.0.0.1:3000/health",
-      "expectedStatus": [200]
-    },
-    {
-      "id": "cloudflare-tunnel",
-      "label": "Cloudflare Tunnel",
+      "id": "whatsapp-gateway-port",
+      "label": "WhatsApp Gateway local port",
       "type": "tcp",
       "host": "127.0.0.1",
       "port": 3000
