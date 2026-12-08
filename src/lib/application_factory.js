@@ -62,7 +62,7 @@ export function checkHostingCompatibility(stack = {}, targetHosting = "auto", ca
     warnings.push("Kebutuhan RAM, storage, port, OS, dan dependensi harus diverifikasi.");
     if (capabilities.ssh === false) warnings.push("SSH tidak tersedia; deployment otomatis via SSH tidak dapat digunakan.");
   } else warnings.push("Spesifikasi paket hosting perlu dikonfirmasi sebelum memilih stack final.");
-  return { compatible, status: compatible ? (warnings.length > 1 ? "compatible_with_checks" : "compatible") : "incompatible", target: targetHosting, runtime: runtime || "belum ditentukan", database: database || "belum ditentukan", reasons, warnings, deploymentMethods: target.methods };
+  return { compatible, status: target.kind === "auto" ? "needs_target_confirmation" : (compatible ? (warnings.length > 1 ? "compatible_with_checks" : "compatible") : "incompatible"), target: targetHosting, runtime: runtime || "belum ditentukan", database: database || "belum ditentukan", reasons, warnings, deploymentMethods: target.methods };
 }
 
 export async function createApplicationPlan(env, { description, targetHosting = "auto", hostingCapabilities = {}, owner = "admin" } = {}) {
