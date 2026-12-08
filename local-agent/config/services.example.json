@@ -1,0 +1,13 @@
+{
+  "intervalSeconds": 60,
+  "timeoutMs": 5000,
+  "services": [
+    {
+      "id": "whatsapp-gateway-port",
+      "label": "WhatsApp Gateway local port",
+      "type": "tcp",
+      "host": "127.0.0.1",
+      "port": 3000
+    }
+  ]
+}

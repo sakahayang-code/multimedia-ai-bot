@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
+    "test": "node --test test/*.test.js",
     "deploy": "wrangler deploy",
     "db:local": "wrangler d1 migrations apply multimedia-ai-db --local",
     "db:remote": "wrangler d1 migrations apply multimedia-ai-db --remote"

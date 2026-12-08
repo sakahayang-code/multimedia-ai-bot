@@ -1,0 +1,15 @@
+{
+  "name": "multimedia-ai-local-recovery-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Read-only local health monitor for Multimedia AI Self-Healing",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/agent.js",
+    "check": "node --check src/agent.js",
+    "once": "node src/agent.js --once"
+  }
+}
