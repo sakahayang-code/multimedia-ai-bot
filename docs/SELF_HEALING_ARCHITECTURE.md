@@ -58,3 +58,27 @@ The implementation currently provides the cloud monitor, Gemini diagnosis, D1 in
 ## Production boundary
 
 No production branch modification, D1 remote migration, secret change, merge, or deployment is part of this PR. Review and owner approval are required before any release.
+
+
+## Phase 2: Cloudflare Doctor and GitHub Repair Advisor
+
+The second implementation phase adds two administrator-only, read-only workflows:
+
+### Cloudflare Doctor
+
+- Route: `POST /admin/api/self-healing/cloudflare-doctor`
+- Rechecks Worker binding/secret presence, D1 connectivity, Gemini configuration presence, and Telegram Bot API connectivity.
+- Gemini summarizes only the collected evidence and returns bounded findings and next steps.
+- The route is protected by the same dashboard Basic authentication, same-origin check, no-store response headers, and a 60-second manual-scan cooldown.
+- It does not modify Worker settings, D1 schema/data, secrets, routes, or deployments.
+
+### GitHub Repair Advisor
+
+- Route: `POST /admin/api/self-healing/github-repair/analyze`
+- Requires a configured GitHub token and an issue description plus 1–3 explicitly named source/test/docs/workflow files.
+- Reads only from the configured repair base branch (default: `feature/ai-self-healing-termux-agent`).
+- Gemini returns a structured proposal containing complete candidate file contents, test suggestions, and risk. Paths must match the supplied allowlist; traversal and secret-like paths are rejected; each file is size-bounded.
+- **Proposal-only:** no branch, commit, Pull Request, merge, or deployment is created by this endpoint. A separate owner-approved executor and CI gate are required before applying any proposal.
+- GitHub token and file contents are not included in the response except for file paths and blob SHAs.
+
+These routes are intentionally diagnostic/proposal-only. The existing open PR remains the only delivery channel for reviewed implementation changes. No production action is enabled by this phase.
