@@ -21,7 +21,7 @@ A missing optional Gateway URL is reported as not_configured. Private CCTV netwo
 - Gemini may propose a known action ID. The deterministic policy engine assigns the risk; Gemini cannot lower it.
 - High/critical proposals create a D1 approval request and send Telegram inline buttons to configured administrators.
 - Approval requests expire after 30 minutes. Only configured Telegram administrators can approve or reject them.
-- Approval changes the proposal to approved_queued and writes an audit record. **Approval does not execute the action.**
+- Approval is checked once, recorded with the administrator ID, and audited. The one executor enabled here is restart_whatsapp_gateway: after approval it checks /ping, calls the existing HTTPS /restart API only if the Gateway is still unreachable, and verifies recovery on a later scheduled scan. Other approved actions remain approved_queued and are not executed.
 - No arbitrary AI-generated shell, SQL, JavaScript, or configuration is executed.
 
 The following action IDs may be proposed for later executor integration:
@@ -45,7 +45,7 @@ The callback handler checks the sender against the existing administrator allowl
 
 ## Admin API
 
-Routes require HTTP Basic authentication using the existing dashboard username and administrator password:
+Routes require HTTP Basic authentication using the existing dashboard username and administrator password. The API fails closed unless the password exists in D1 or the ADMIN_PASSWORD secret:
 - GET /admin/api/self-healing — checks, incidents, actions, and approvals.
 - POST /admin/api/self-healing/scan — manual scan, limited to once per 60 seconds.
 - POST /admin/api/self-healing/config — JSON body {"enabled":true} or {"enabled":false}.
