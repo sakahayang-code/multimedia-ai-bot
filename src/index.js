@@ -91,6 +91,7 @@ import {
   handleExpiryCommand,
   runExpiryRemindersCron
 } from "./lib/expiry_reminders.js";
+import { resolveSelfHealingApproval } from "./lib/self_healing.js";
 import {
   handleNotebookCallback,
   handleNotebookAdminInput,
@@ -8158,6 +8159,25 @@ async function handleCallbackQuery(env, query) {
   const admin = !env.IS_CHILD_BOT && (isAdmin(env, rawUserId) || (await isUserAdmin(env, rawUserId)));
   if (admin && chatId) await recordLastAdminChatId(env, chatId);
   const data = query.data;
+
+  if (typeof data === "string" && data.startsWith("sh:")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Persetujuan ini khusus administrator.", true);
+      return;
+    }
+    const [, decision, approvalId] = data.split(":");
+    const result = await resolveSelfHealingApproval(env, approvalId, decision, rawUserId);
+    await answerCallback(env, query.id, result.ok ? (decision === "approve" ? "Disetujui; masuk antrean, belum dieksekusi." : "Usulan ditolak.") : result.error, !result.ok);
+    if (result.ok && chatId) {
+      await sendText(env, chatId,
+        (decision === "approve" ? "✅ Persetujuan dicatat." : "⛔ Usulan perbaikan ditolak.") +
+        "\\nTindakan: " + result.action +
+        "\\nStatus: " + result.status +
+        "\\n" + result.result
+      );
+    }
+    return;
+  }
 
   // --- SUBMENU: PABRIK BOT AI (MULTI-BOT) ---
   if (data === "menu_bot_factory") {
