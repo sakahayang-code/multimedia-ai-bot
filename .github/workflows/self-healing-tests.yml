@@ -6,6 +6,7 @@ on:
     paths:
       - "src/lib/self_healing.js"
       - "src/self-healing-entry.js"
+      - "src/index.js"
       - "test/self_healing.test.js"
       - "package.json"
       - ".github/workflows/self-healing-tests.yml"
@@ -35,5 +36,6 @@ jobs:
         run: |
           node --check src/lib/self_healing.js
           node --check src/self-healing-entry.js
+          node --check src/index.js
       - name: Run unit tests
         run: npm test
