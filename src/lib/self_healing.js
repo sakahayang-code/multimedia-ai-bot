@@ -95,17 +95,32 @@ async function probeDatabase(env) {
 
 async function probeGateway(env) {
   const started = Date.now();
-  const rows = await env.DB.prepare("SELECT key,value FROM settings WHERE key IN ('wa_gateway_url','wa_gateway_secret')").all();
+  let rows = { results: [] };
+  let settingsAvailable = true;
+  try {
+    rows = await env.DB.prepare("SELECT key,value FROM settings WHERE key IN ('wa_gateway_url','wa_gateway_secret')").all();
+  } catch {
+    settingsAvailable = false;
+  }
   const map = new Map((rows?.results || []).map(row => [row.key, row.value]));
   const baseUrl = String(map.get("wa_gateway_url") || env.WA_GATEWAY_URL || "").trim().replace(/\/+$/, "");
   if (!baseUrl) {
-    return { component: "whatsapp_gateway", status: "not_configured", detail: "URL Gateway belum dikonfigurasi", latencyMs: Date.now() - started };
+    return {
+      component: "whatsapp_gateway",
+      status: settingsAvailable ? "not_configured" : "not_checked",
+      detail: settingsAvailable ? "URL Gateway belum dikonfigurasi" : "D1 tidak dapat dibaca; konfigurasi Gateway belum diketahui",
+      latencyMs: Date.now() - started
+    };
   }
   let parsed;
   try { parsed = new URL(baseUrl); }
   catch { return { component: "whatsapp_gateway", status: "unhealthy", detail: "URL Gateway tidak valid", latencyMs: Date.now() - started }; }
-  if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
-    return { component: "whatsapp_gateway", status: "unhealthy", detail: "Gateway harus menggunakan HTTPS tanpa kredensial tertanam", latencyMs: Date.now() - started };
+  const hostname = parsed.hostname.toLowerCase();
+  const isIpLiteral = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname) || hostname.includes(":") || hostname.startsWith("[");
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.search || parsed.hash ||
+      (parsed.pathname !== "/" && parsed.pathname !== "") || isIpLiteral ||
+      !hostname.includes(".") || hostname === "localhost" || hostname.endsWith(".local") || hostname.endsWith(".internal")) {
+    return { component: "whatsapp_gateway", status: "unhealthy", detail: "URL Gateway harus berupa domain publik HTTPS tanpa kredensial atau path tambahan", latencyMs: Date.now() - started };
   }
   const secret = String(map.get("wa_gateway_secret") || env.WA_GATEWAY_SECRET || "");
   const response = await fetch(baseUrl + "/ping", {
@@ -228,6 +243,7 @@ async function saveCheck(env, result, now) {
 async function processIncident(env, result, now) {
   const key = "component:" + result.component;
   const previous = await env.DB.prepare("SELECT * FROM self_healing_incidents WHERE incident_key=?").bind(key).first();
+  if (result.status === "not_checked") return;
   if (result.status === "healthy" || result.status === "configured" || result.status === "not_configured") {
     if (previous?.status === "open") {
       await env.DB.prepare("UPDATE self_healing_incidents SET status='recovered', recovered_at_ms=?, last_seen_ms=? WHERE incident_key=?")
@@ -288,6 +304,10 @@ export async function runSelfHealingScan(env) {
   const results = await Promise.all(checks.map(([component, check]) => runWithRetry(component, check)));
   const now = Date.now();
   for (const result of results) {
+    if (result.component === "cloudflare_d1" && result.status === "unhealthy") {
+      await notifyAdmins(env, "🔴 SELF-HEALING: Cloudflare D1 tidak merespons setelah retry terbatas. Penyimpanan insiden mungkin tidak tersedia; periksa status D1 di Cloudflare.");
+      continue;
+    }
     await saveCheck(env, result, now).catch(error => console.warn("Self-Healing check log failed:", safeError(error)));
     await processIncident(env, result, now).catch(error => console.warn("Self-Healing incident update failed:", safeError(error)));
   }
@@ -300,7 +320,8 @@ export async function runSelfHealingScan(env) {
       total: results.length,
       healthy: results.filter(x => x.status === "healthy" || x.status === "configured").length,
       unhealthy: results.filter(x => x.status === "unhealthy").length,
-      notConfigured: results.filter(x => x.status === "not_configured").length
+      notConfigured: results.filter(x => x.status === "not_configured").length,
+      notChecked: results.filter(x => x.status === "not_checked").length
     },
     checks: results
   };
