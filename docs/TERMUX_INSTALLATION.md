@@ -107,6 +107,22 @@ npm run once
 
 Simpan salinan konfigurasi lokal sebelum melakukan perubahan manual. Installer tidak menimpa `services.json` yang sudah ada.
 
+
+## Akses perintah dari Telegram
+
+Setelah perubahan panduan Termux di Pull Request disetujui, di-merge, dan bot ter-deploy, administrator dapat mengirim:
+
+```text
+/termux
+/termux install
+/termux run
+/termux update
+/termux config
+/termux status
+```
+
+Bot akan membalas dengan pesan berisi blok perintah yang dapat disalin ke Termux. Akses ini dibatasi untuk administrator bot. Perintah Telegram hanya menampilkan panduan; bot tidak menjalankan perintah shell di HP dari jarak jauh.
+
 ## Pemecahan masalah
 
 - **Node.js terlalu lama:** jalankan `pkg update && pkg upgrade -y`, lalu periksa `node --version`.
