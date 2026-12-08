@@ -113,7 +113,7 @@ const ALLOWED_BUILD_PATH = /^(?:index\.php|README\.md|\.htaccess|config\/databas
 const BLOCKED_PHP_CALLS = /\b(?:eval|exec|shell_exec|system|passthru|proc_open|popen|assert|unserialize)\s*\(/i;
 const SECRET_ASSIGNMENT = /(?:api[_-]?key|secret|password|passwd|token)\s*[:=]\s*["'][^"']{8,}["']/i;
 
-function normalizeBuildFiles(value) {
+export function normalizeBuildFiles(value) {
   if (!Array.isArray(value) || value.length < 3 || value.length > BUILD_LIMITS.files) {
     throw new Error("AI harus menghasilkan 3 sampai 16 file aplikasi.");
   }
