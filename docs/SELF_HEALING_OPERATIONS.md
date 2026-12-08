@@ -74,3 +74,17 @@ Do not run npm run deploy during review. Merge and deployment require the owner'
 ## Termux agent
 
 local-agent/ remains optional and read-only. It is not required by cloud monitoring and does not receive remote commands.
+
+## Admin dashboard refresh and manual scan cooldown
+
+- The Self-Healing panel refreshes its status from the protected GET endpoint every 30 seconds while the admin dashboard is open.
+- Refresh is skipped while a manual scan or configuration change is in progress; the dashboard does not start additional health scans during polling.
+- A successful manual scan displays a 60-second client-side cooldown. An HTTP 429 response uses the server-provided `retryAfterSeconds` value and disables the scan button until the displayed wait expires.
+- The server remains authoritative: client countdowns are only a usability aid and do not replace the atomic D1 cooldown claim.
+
+## Termux agent connectivity boundary
+
+- The current Termux agent remains local and read-only. It prints its health report to stdout and does not send data to the Worker.
+- No remote heartbeat, remote command channel, or restart executor is enabled by this change.
+- Cloudflare cannot directly inspect Android-local processes or private LAN services. Any future connection must add per-agent authentication, replay protection, bounded payload validation, expiry/idempotency, and D1 audit before exposing agent state in the dashboard.
+- No arbitrary shell command may be accepted from Gemini, Telegram, or the Worker. Local restarts remain approval-gated and require a separately reviewed allowlisted executor.
