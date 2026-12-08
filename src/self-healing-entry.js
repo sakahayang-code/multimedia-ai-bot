@@ -50,7 +50,16 @@ async function authorizeAdmin(request, env) {
 
 async function handleApplicationFactoryRequest(request, env, url) {
   if (!env.DB) return json({ ok: false, error: "D1 tidak tersedia." }, 503);
-  if (!(await authorizeAdmin(request, env))) return json({ ok: false, error: "Unauthorized" }, 401);
+  if (!(await authorizeAdmin(request, env))) {
+        return new Response(JSON.stringify({ ok: false, error: "Unauthorized" }), {
+          status: 401,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            "www-authenticate": 'Basic realm="Multimediatama Admin", charset="UTF-8"'
+          }
+        });
+      }
   const origin = request.headers.get("origin");
   if (request.method === "POST" && !origin) return json({ ok: false, error: "Origin diperlukan untuk permintaan perubahan." }, 403);
   if (origin) {
@@ -213,7 +222,16 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === "/admin/application-factory" && request.method === "GET") {
-      if (!(await authorizeAdmin(request, env))) return json({ ok: false, error: "Unauthorized" }, 401);
+      if (!(await authorizeAdmin(request, env))) {
+    return new Response(JSON.stringify({ ok: false, error: "Unauthorized" }), {
+      status: 401,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "www-authenticate": 'Basic realm="Multimediatama Admin", charset="UTF-8"'
+      }
+    });
+  }
       return new Response(renderApplicationFactoryPage(), {
         headers: {
           "content-type": "text/html; charset=utf-8",
