@@ -1,12 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkHostingCompatibility, createApplicationPlan, getApplicationFactoryCatalog, listApplicationProjects, getApplicationProject, normalizeBuildFiles, scanGeneratedApplication, buildApplicationProject, getApplicationBuild, createZipArchive } from "../src/lib/application_factory.js";
+import { checkHostingCompatibility, createApplicationPlan, getApplicationFactoryCatalog, listApplicationProjects, getApplicationProject, normalizeBuildFiles, scanGeneratedApplication, buildApplicationProject, getApplicationBuild, createZipArchive, isBuildTargetSupported } from "../src/lib/application_factory.js";
 
 test("catalog exposes RumahWeb and gated deployment phases", () => {
   const c = getApplicationFactoryCatalog();
   assert.ok(c.targets.some(x => x.id === "rumahweb-cpanel"));
   assert.equal(c.safety.executesDeployment, false);
   assert.equal(c.safety.requiresHumanApprovalForProduction, true);
+  assert.equal(c.phases.find(x => x.id === "build").status, "available");
+  assert.equal(c.phases.find(x => x.id === "package").status, "available");
+});
+test("default auto target is supported by the PHP/MySQL build engine", () => {
+  assert.equal(isBuildTargetSupported("auto"), true);
+  assert.equal(isBuildTargetSupported("rumahweb-cpanel"), true);
+  assert.equal(isBuildTargetSupported("vps"), false);
+  assert.equal(isBuildTargetSupported("cloudflare"), false);
 });
 test("cPanel rejects unconfirmed Node runtime", () => {
   const r = checkHostingCompatibility({ runtime: "node", database: "mysql" }, "rumahweb-cpanel", {});
