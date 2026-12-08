@@ -16249,6 +16249,8 @@ html{scroll-behavior:smooth}
       </div>
     </div>
     <p id="shMessage" class="muted" role="status" style="min-height:20px"></p>
+    <p id="shCooldown" class="muted" role="status" style="min-height:18px;font-size:12px"></p>
+    <p id="shLastRefresh" class="muted" style="font-size:11px;margin:0 0 8px">Pembaruan otomatis setiap 30 detik saat dashboard terbuka.</p>
     <h4 style="margin:16px 0 8px;color:#c4b5fd">Kesehatan Komponen</h4>
     <div id="shChecks" class="muted">Belum ada data.</div>
     <h4 style="margin:18px 0 8px;color:#c4b5fd">Insiden Terbaru</h4>
@@ -17050,6 +17052,7 @@ function showDashboard(stats) {
   loadCctvData();
   loadBots();
   loadSelfHealingStatus();
+  startSelfHealingDashboardRefresh();
   if (window.location.hash && window.location.hash.length > 1) {
     setTimeout(function() {
       const target = document.getElementById(window.location.hash.slice(1));
@@ -18954,7 +18957,12 @@ async function selfHealingRequest(path, options = {}) {
     headers: { Authorization: token, "Content-Type": "application/json", ...(options.headers || {}) }
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok || data.ok === false) throw new Error(data.error || ("HTTP " + response.status));
+  if (!response.ok || data.ok === false) {
+    const error = new Error(data.error || ("HTTP " + response.status));
+    error.status = response.status;
+    error.retryAfterSeconds = Number(data.retryAfterSeconds || response.headers.get("Retry-After") || 0);
+    throw error;
+  }
   return data;
 }
 
@@ -18980,7 +18988,37 @@ function shList(containerId, rows, emptyText, formatter) {
   });
 }
 
+let shRefreshTimer = null;
+let shNextRefreshAt = 0;
+let shCooldownUntil = 0;
+let shStatusLoading = false;
+
+function startSelfHealingDashboardRefresh() {
+  if (shRefreshTimer) return;
+  shNextRefreshAt = Date.now() + 30000;
+  shRefreshTimer = window.setInterval(() => {
+    const dashboard = document.getElementById("dashboardView");
+    if (!dashboard || dashboard.style.display === "none") return;
+    const cooldown = document.getElementById("shCooldown");
+    const remaining = Math.max(0, Math.ceil((shCooldownUntil - Date.now()) / 1000));
+    if (cooldown && remaining > 0) {
+      cooldown.textContent = "Pemindaian manual tersedia dalam " + remaining + " detik.";
+    } else if (cooldown && shCooldownUntil) {
+      cooldown.textContent = "Pemindaian manual sudah dapat dijalankan.";
+      shCooldownUntil = 0;
+    }
+    if (Date.now() >= shNextRefreshAt && !shStatusLoading &&
+        !document.getElementById("shScanBtn")?.disabled &&
+        !document.getElementById("shToggleBtn")?.disabled) {
+      shNextRefreshAt = Date.now() + 30000;
+      loadSelfHealingStatus();
+    }
+  }, 1000);
+}
+
 async function loadSelfHealingStatus() {
+  if (shStatusLoading) return;
+  shStatusLoading = true;
   const badge = document.getElementById("shRuntimeBadge");
   if (badge) badge.textContent = "Memuat status…";
   try {
@@ -19015,6 +19053,8 @@ async function loadSelfHealingStatus() {
       (x.created_at_ms || x.requested_at_ms ? " • " + shDate(x.created_at_ms || x.requested_at_ms) : ""));
     const message = document.getElementById("shMessage");
     if (message) message.textContent = "Status berhasil diperbarui • " + new Date().toLocaleTimeString("id-ID");
+    const refreshed = document.getElementById("shLastRefresh");
+    if (refreshed) refreshed.textContent = "Pembaruan terakhir: " + new Date().toLocaleTimeString("id-ID") + " • otomatis setiap 30 detik.";
   } catch (error) {
     if (badge) {
       badge.textContent = "Status tidak tersedia";
@@ -19023,6 +19063,8 @@ async function loadSelfHealingStatus() {
     }
     const message = document.getElementById("shMessage");
     if (message) message.textContent = "Gagal memuat Self-Healing: " + error.message;
+  } finally {
+    shStatusLoading = false;
   }
 }
 
@@ -19064,8 +19106,16 @@ async function runSelfHealingScan() {
   try {
     await selfHealingRequest("/admin/api/self-healing/scan", { method: "POST", body: "{}" });
     await loadSelfHealingStatus();
+    shCooldownUntil = Date.now() + 60000;
+    const cooldown = document.getElementById("shCooldown");
+    if (cooldown) cooldown.textContent = "Pemindaian manual tersedia dalam 60 detik.";
     if (message) message.textContent = "Pemindaian selesai. Data status telah diperbarui.";
   } catch (error) {
+    if (error.retryAfterSeconds > 0) {
+      shCooldownUntil = Date.now() + error.retryAfterSeconds * 1000;
+      const cooldown = document.getElementById("shCooldown");
+      if (cooldown) cooldown.textContent = "Pemindaian manual tersedia dalam " + error.retryAfterSeconds + " detik.";
+    }
     if (message) message.textContent = "Pemindaian gagal: " + error.message;
   } finally {
     button.disabled = false;
