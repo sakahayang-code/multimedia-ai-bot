@@ -41,11 +41,9 @@ case "${1:-}" in
   *) die "Argumen tidak dikenal: $1. Gunakan --help." ;;
 esac
 
-[[ -n "${PREFIX:-}" && "${PREFIX}" == *com.termux* ]] || {
-  if ! command -v pkg >/dev/null 2>&1; then
-    die "Skrip ini harus dijalankan di aplikasi Termux resmi Android."
-  fi
-}
+if [[ "${PREFIX:-}" != *com.termux* && -z "${TERMUX_VERSION:-}" ]]; then
+  die "Skrip ini harus dijalankan di aplikasi Termux resmi Android."
+fi
 
 command -v pkg >/dev/null 2>&1 || die "Perintah pkg tidak ditemukan. Jalankan dari Termux."
 
