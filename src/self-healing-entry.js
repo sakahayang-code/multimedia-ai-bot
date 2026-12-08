@@ -9,7 +9,7 @@ import {
 } from "./lib/self_healing.js";
 import { runCloudflareDoctor } from "./lib/ai_doctor.js";
 import { analyzeGitHubRepair, createGitHubRepairPullRequest } from "./lib/github_repair.js";
-import { getApplicationFactoryCatalog, createApplicationPlan, listApplicationProjects, getApplicationProject, buildApplicationProject, getApplicationBuild, renderApplicationFactoryPage } from "./lib/application_factory.js";
+import { getApplicationFactoryCatalog, createApplicationPlan, listApplicationProjects, getApplicationProject, buildApplicationProject, getApplicationBuild, createApplicationZip, renderApplicationFactoryPage } from "./lib/application_factory.js";
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status,
@@ -76,6 +76,20 @@ async function handleApplicationFactoryRequest(request, env, url) {
       owner: "admin"
     });
     return json(result, result.ok ? 200 : 400);
+  }
+  const packageRoute = url.pathname.match(/^\/admin\/api\/application-factory\/projects\/([a-f0-9-]{36})\/package$/i);
+  if (packageRoute && request.method === "GET") {
+    const result = await createApplicationZip(env, packageRoute[1]);
+    if (!result.ok) return json(result, 404);
+    return new Response(result.zip, {
+      headers: {
+        "content-type": "application/zip",
+        "content-disposition": 'attachment; filename="' + result.filename.replace(/[^a-z0-9._-]/gi, "_") + '"',
+        "content-length": String(result.zip.byteLength),
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff"
+      }
+    });
   }
   const buildRoute = url.pathname.match(/^\/admin\/api\/application-factory\/projects\/([a-f0-9-]{36})\/build$/i);
   if (buildRoute && request.method === "POST") {
