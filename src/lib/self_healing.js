@@ -123,7 +123,7 @@ async function probeGateway(env) {
       !hostname.includes(".") || hostname === "localhost" || hostname.endsWith(".local") || hostname.endsWith(".internal")) {
     return { component: "whatsapp_gateway", status: "unhealthy", detail: "URL Gateway harus berupa domain publik HTTPS tanpa kredensial atau path tambahan", latencyMs: Date.now() - started };
   }
-  const secret = String(map.get("wa_gateway_secret") || env.WA_GATEWAY_SECRET || "");
+  const secret = String(map.get("wa_gateway_secret") || env.WA_GATEWAY_SECRET || "multimedia-wa-secret-2026");
   const response = await fetch(baseUrl + "/ping", {
     method: "GET",
     headers: secret ? { "x-gateway-secret": secret } : {},
