@@ -267,6 +267,7 @@ export async function createSelfHealingApproval(env, {
 }) {
   if (!(await ensureTables(env))) return { ok: false, error: "D1 tidak tersedia." };
   if (!Object.hasOwn(ACTION_LABELS, actionId)) return { ok: false, error: "Action ID tidak diizinkan." };
+  if (actionId === "restart_whatsapp_gateway" && component !== "whatsapp_gateway") return { ok: false, error: "Restart Gateway hanya dapat diusulkan untuk insiden WhatsApp Gateway." };
   const expectedRisk = classifySelfHealingRisk(actionId);
   if (expectedRisk === "low") return { ok: false, error: "Aksi ini tidak memerlukan persetujuan." };
   const existing = await env.DB.prepare(
@@ -336,8 +337,23 @@ async function executeApprovedSelfHealingAction(env, approval) {
     return { status: "execution_failed", result: "Gateway harus menggunakan domain publik HTTPS yang valid." };
   }
 
+  if (approval.component !== "whatsapp_gateway") {
+    return { status: "execution_failed", result: "Restart Gateway hanya dapat digunakan untuk insiden WhatsApp Gateway." };
+  }
+
   const secret = String(settings.get("wa_gateway_secret") || env.WA_GATEWAY_SECRET || "multimedia-wa-secret-2026");
   try {
+    const ping = await fetch(baseUrl + "/ping", {
+      method: "GET",
+      headers: { "x-gateway-secret": secret },
+      signal: AbortSignal.timeout(8000),
+      redirect: "manual"
+    });
+    await ping.body?.cancel();
+    if (ping.ok) {
+      return { status: "already_healthy", result: "Gateway sudah merespons sehat; restart dibatalkan." };
+    }
+
     const response = await fetch(baseUrl + "/restart", {
       method: "POST",
       headers: { "x-gateway-secret": secret },
@@ -399,9 +415,9 @@ export async function resolveSelfHealingApproval(env, id, decision, adminId) {
     (execution.status === "execution_requested" ? "🔁 SELF-HEALING: EKSEKUSI DIMINTA" :
       execution.status === "execution_failed" ? "⚠️ SELF-HEALING: EKSEKUSI GAGAL" :
       decision === "approve" ? "🟡 SELF-HEALING: TINDAKAN MASUK ANTREAN" : "⛔ SELF-HEALING: TINDAKAN DITOLAK") +
-    "\\nTindakan: " + (ACTION_LABELS[row.action_id] || row.action_id) +
-    "\\nStatus: " + execution.status +
-    "\\n" + execution.result
+    "\nTindakan: " + (ACTION_LABELS[row.action_id] || row.action_id) +
+    "\nStatus: " + execution.status +
+    "\n" + execution.result
   );
   return { ok: true, status: execution.status, action: ACTION_LABELS[row.action_id] || row.action_id, result: execution.result };
 }
