@@ -95,5 +95,11 @@ Jangan bagikan URL yang berisi token Telegram kepada orang lain. Lebih aman jala
 - Coba kirim foto, PDF kecil, dan voice note
 - Buka `https://<WORKER>.<SUBDOMAIN>.workers.dev/admin` untuk dashboard admin (Username: `Multimediatama Ai Bot` otomatis terisi, Sandi dapat dicek via `/getpass` atau diubah via `/setpass <sandi>`)
 
+## J. Instalasi Termux Local Recovery Agent
+
+Untuk memasang agent pemantau lokal opsional pada HP Android, clone repository lalu jalankan `bash install-termux.sh` dari folder root. Panduan lengkap tersedia di [docs/TERMUX_INSTALLATION.md](docs/TERMUX_INSTALLATION.md).
+
+Agent Termux saat ini hanya melakukan pemeriksaan read-only. Bot Telegram utama tetap berjalan di Cloudflare Workers; installer ini tidak mengubah atau men-deploy layanan produksi.
+
 ## I. Catatan Android-only
 Pembuatan repository, pengaturan secrets, D1, dan deployment dapat dilakukan melalui browser HP. Untuk perubahan source code besar, editor Android seperti Acode membantu. GitHub Actions menjalankan deployment di cloud sehingga tidak perlu laptop atau server pribadi.

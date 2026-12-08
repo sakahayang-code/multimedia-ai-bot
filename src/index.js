@@ -105,6 +105,7 @@ import {
   handleCsSaasApiRoute,
   runCsSaasCron
 } from "./lib/cs_ai_saas.js";
+import { handleTermuxCommand } from "./lib/termux_guide.js";
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -6724,6 +6725,9 @@ async function sendStartMenu(env, chatId, user, admin) {
 
   if (admin) {
     inlineKeyboard.push([
+      { text: "📱 Kelola Termux", callback_data: "termux_menu" }
+    ]);
+    inlineKeyboard.push([
       { text: "👑 Panel Administrator", callback_data: "menu_admin" }
     ]);
   }
@@ -8418,6 +8422,18 @@ async function handleCallbackQuery(env, query) {
     await sendText(env, chatId, "🗑️ *Pilih Dokumen yang Ingin Dihapus:*", {
       reply_markup: { inline_keyboard: keyboard }
     });
+    return;
+  }
+
+  // Menu tombol pengelolaan Termux (khusus administrator)
+  if (data.startsWith("termux_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Fitur ini khusus administrator.", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const termuxAction = data.slice("termux_".length);
+    await handleTermuxCommand(env, chatId, `/termux ${termuxAction}`, admin);
     return;
   }
 
@@ -14296,6 +14312,7 @@ async function handleMessage(env, message) {
     if (admin) {
       msg += "\n👑 *Perintah Khusus Administrator:*\n" +
         "• /admin : Buka Panel Administrator\n" +
+        "• /termux : Pusat perintah instalasi dan panduan Termux\n" +
         "• /arsip : Buka Manajemen Arsip Dokumen Admin\n" +
         "• /uploadarsip : Unggah dokumen baru ke arsip\n" +
         "• /unduharsip <ID> : Unduh berkas dari arsip dokumen\n" +
@@ -15314,6 +15331,12 @@ async function handleMessage(env, message) {
   // Perintah Sewa CS AI Pintar / SaaS Klien (Admin)
   if (/^\/(cs|csai)(\s|$)/i.test(text)) {
     await handleCsSaasCommand(env, chatId, userId, text, admin, "https://multimedia-ai-bot.info-sakahayang.workers.dev");
+    return;
+  }
+
+  // Pusat perintah instalasi dan pengelolaan Termux (Admin)
+  if (/^\/termux(\s|$)/i.test(text)) {
+    await handleTermuxCommand(env, chatId, text, admin);
     return;
   }
 
