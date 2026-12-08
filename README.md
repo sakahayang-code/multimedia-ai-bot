@@ -63,8 +63,9 @@ Jika upload folder banyak sulit lewat browser HP, gunakan aplikasi GitHub atau e
 ## E. Hubungkan repository ke Cloudflare
 1. Cloudflare Dashboard > Workers & Pages > Create > Connect to Git.
 2. Hubungkan GitHub dan pilih repository `multimedia-ai-bot`.
-3. Atur build/deploy sesuai konfigurasi Wrangler atau gunakan GitHub Actions yang tersedia.
-4. Alternatif: tambahkan GitHub repository secrets `CLOUDFLARE_API_TOKEN` dan `CLOUDFLARE_ACCOUNT_ID`, lalu workflow akan deploy setiap push ke `main`.
+3. Atur build sesuai konfigurasi Wrangler.
+4. Deployment produksi repository ini **tidak berjalan otomatis saat PR di-merge atau saat push ke `main`**. Jalankan workflow manual `.github/workflows/deploy.yml` hanya setelah mendapat persetujuan pemilik repository, dengan input `confirm_production_deploy=YES`.
+5. Workflow menerapkan migrasi D1 remote terlebih dahulu, lalu men-deploy Worker. Pastikan GitHub repository secrets `CLOUDFLARE_API_TOKEN` dan `CLOUDFLARE_ACCOUNT_ID` sudah tersedia, serta environment GitHub `production` dikonfigurasi sesuai kebijakan persetujuan.
 
 ## F. Atur secrets Worker
 Di Worker > Settings > Variables and Secrets, tambahkan sebagai **Secret**:
