@@ -5,6 +5,8 @@ import {
   runSelfHealingCron,
   setSelfHealingEnabled
 } from "./lib/self_healing.js";
+import { runCloudflareDoctor } from "./lib/ai_doctor.js";
+import { analyzeGitHubRepair } from "./lib/github_repair.js";
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status,
@@ -25,9 +27,9 @@ function safeEqual(left, right) {
 
 async function authorizeAdmin(request, env) {
   const header = String(request.headers.get("authorization") || "");
-  if (!/^Basic\s+/i.test(header)) return false;
+  if (!/^Basic\\s+/i.test(header)) return false;
   let decoded = "";
-  try { decoded = atob(header.replace(/^Basic\s+/i, "").trim()); }
+  try { decoded = atob(header.replace(/^Basic\\s+/i, "").trim()); }
   catch { return false; }
   const separator = decoded.indexOf(":");
   if (separator < 0) return false;
@@ -78,6 +80,32 @@ async function handleSelfHealingApi(request, env, url) {
     }
     const config = await setSelfHealingEnabled(env, body.enabled);
     return json({ ok: true, config });
+  }
+
+  if (url.pathname === "/admin/api/self-healing/cloudflare-doctor" && request.method === "POST") {
+    const now = Date.now();
+    const last = await env.DB.prepare("SELECT value FROM settings WHERE key='cloudflare_doctor_scan_ms'").first();
+    if (now - Number(last?.value || 0) < 60000) {
+      return json({ ok: false, error: "Cloudflare Doctor dibatasi satu kali per 60 detik." }, 429);
+    }
+    await env.DB.prepare("INSERT INTO settings(key,value) VALUES('cloudflare_doctor_scan_ms',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .bind(String(now)).run();
+    return json(await runCloudflareDoctor(env));
+  }
+
+  if (url.pathname === "/admin/api/self-healing/github-repair/analyze" && request.method === "POST") {
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body.problem !== "string" || !Array.isArray(body.paths)) {
+      return json({ ok: false, error: "Body harus berisi problem dan daftar paths." }, 400);
+    }
+    const now = Date.now();
+    const last = await env.DB.prepare("SELECT value FROM settings WHERE key='github_repair_analysis_ms'").first();
+    if (now - Number(last?.value || 0) < 60000) {
+      return json({ ok: false, error: "Analisis GitHub Repair dibatasi satu kali per 60 detik." }, 429);
+    }
+    await env.DB.prepare("INSERT INTO settings(key,value) VALUES('github_repair_analysis_ms',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .bind(String(now)).run();
+    return json(await analyzeGitHubRepair(env, { problem: body.problem, paths: body.paths }));
   }
 
   return json({ ok: false, error: "Not found" }, 404);
