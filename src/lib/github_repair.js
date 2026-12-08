@@ -80,3 +80,119 @@ export async function analyzeGitHubRepair(env, { problem, paths = [] } = {}) {
     note: "Belum ada file, branch, commit, atau Pull Request yang diubah. Proposal ini harus ditinjau dan disetujui sebelum dibuat menjadi PR."
   };
 }
+
+
+async function githubRequest(token, endpoint, method = "GET", body = null) {
+  const response = await fetch("https://api.github.com/repos/" + REPO + endpoint, {
+    method,
+    headers: {
+      Accept: "application/vnd.github+json",
+      Authorization: "Bearer " + token,
+      "User-Agent": "Multimediatama-AI-Bot",
+      ...(body ? { "Content-Type": "application/json" } : {})
+    },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(20000)
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(clean(data.message || ("GitHub API HTTP " + response.status), 300));
+  return data;
+}
+
+export async function createGitHubRepairPullRequest(env, { approved, proposal } = {}) {
+  if (approved !== true) return { ok: false, error: "Persetujuan admin eksplisit diperlukan." };
+  if (!proposal || !Array.isArray(proposal.patches) || proposal.patches.length < 1 || proposal.patches.length > 3) {
+    return { ok: false, error: "Proposal tidak valid atau tidak memiliki patch." };
+  }
+  const token = await getActiveGitHubToken(env);
+  if (!token) return { ok: false, error: "Token GitHub belum dikonfigurasi." };
+  const baseRef = String(env.SELF_HEALING_GITHUB_BASE_BRANCH || DEFAULT_REF);
+  const patches = proposal.patches;
+  for (const patch of patches) {
+    if (!patch || !allowedPath(patch.path) || typeof patch.content !== "string" ||
+        patch.content.length > MAX_FILE_BYTES || !/^[a-f0-9]{40}$/i.test(String(patch.previousSha || ""))) {
+      return { ok: false, error: "Patch ditolak: path, ukuran, atau SHA file tidak valid." };
+    }
+  }
+  const uniquePaths = new Set(patches.map(patch => patch.path));
+  if (uniquePaths.size !== patches.length) return { ok: false, error: "Proposal berisi path duplikat." };
+
+  const refPath = baseRef.split("/").map(encodeURIComponent).join("/");
+  let branch = "";
+  try {
+    const refData = await githubRequest(token, "/git/ref/heads/" + refPath);
+    const baseSha = refData?.object?.sha;
+    if (!/^[a-f0-9]{40}$/i.test(String(baseSha || ""))) throw new Error("SHA branch dasar tidak valid.");
+    const baseCommit = await githubRequest(token, "/git/commits/" + baseSha);
+    const baseTree = baseCommit?.tree?.sha;
+    if (!/^[a-f0-9]{40}$/i.test(String(baseTree || ""))) throw new Error("Tree branch dasar tidak valid.");
+
+    for (const patch of patches) {
+      const current = await githubRequest(token,
+        "/contents/" + patch.path.split("/").map(encodeURIComponent).join("/") + "?ref=" + encodeURIComponent(baseRef));
+      if (current.sha !== patch.previousSha) {
+        return { ok: false, error: "File " + patch.path + " telah berubah sejak analisis. Jalankan analisis ulang." };
+      }
+    }
+
+    branch = "ai-repair/" + Date.now() + "-" + crypto.randomUUID().slice(0, 8);
+    await githubRequest(token, "/git/refs", "POST", { ref: "refs/heads/" + branch, sha: baseSha });
+
+    const treeEntries = [];
+    for (const patch of patches) {
+      const blob = await githubRequest(token, "/git/blobs", "POST", {
+        content: patch.content,
+        encoding: "utf-8"
+      });
+      treeEntries.push({ path: patch.path, mode: "100644", type: "blob", sha: blob.sha });
+    }
+    const tree = await githubRequest(token, "/git/trees", "POST", {
+      base_tree: baseTree,
+      tree: treeEntries
+    });
+    const commit = await githubRequest(token, "/git/commits", "POST", {
+      message: "fix(ai-repair): " + clean(proposal.summary || "AI-assisted repair", 100),
+      tree: tree.sha,
+      parents: [baseSha]
+    });
+    await githubRequest(token, "/git/refs/heads/" + branch, "PATCH", {
+      sha: commit.sha,
+      force: false
+    });
+    const pr = await githubRequest(token, "/pulls", "POST", {
+      title: "[AI Repair] " + clean(proposal.summary || "Usulan perbaikan", 180),
+      head: branch,
+      base: baseRef,
+      body: [
+        "## AI-assisted repair proposal",
+        "",
+        clean(proposal.summary || "Perbaikan yang diusulkan oleh Gemini.", 1000),
+        "",
+        "### Files changed",
+        ...patches.map(patch => "- " + patch.path + " — " + clean(patch.reason, 300)),
+        "",
+        "### Validation required",
+        ...(Array.isArray(proposal.tests) ? proposal.tests.slice(0, 10).map(item => "- " + clean(item, 240)) : ["- Run the repository test suite"]),
+        "",
+        "**This PR was created only after an authenticated administrator explicitly approved the proposal. Review the diff and CI before merging. No merge or deployment was performed.**"
+      ].join("\n")
+    });
+
+    try {
+      await env.DB?.prepare("CREATE TABLE IF NOT EXISTS self_healing_github_repairs (id TEXT PRIMARY KEY, branch TEXT NOT NULL, base_ref TEXT NOT NULL, pr_url TEXT NOT NULL, created_at_ms INTEGER NOT NULL, created_by TEXT NOT NULL DEFAULT 'admin')").run();
+      await env.DB?.prepare("INSERT INTO self_healing_github_repairs(id,branch,base_ref,pr_url,created_at_ms) VALUES(?,?,?,?,?)")
+        .bind(crypto.randomUUID(), branch, baseRef, pr.html_url || "", Date.now()).run();
+    } catch (error) {
+      console.warn("GitHub repair audit persistence failed:", clean(error?.message || error));
+    }
+    return { ok: true, branch, baseRef, pullRequestUrl: pr.html_url, pullRequestNumber: pr.number, merged: false, deployed: false };
+  } catch (error) {
+    return {
+      ok: false,
+      error: clean(error?.message || error, 300),
+      branchCreated: Boolean(branch),
+      branch: branch || undefined,
+      note: branch ? "Branch mungkin sudah dibuat; periksa GitHub sebelum mencoba ulang." : undefined
+    };
+  }
+}
