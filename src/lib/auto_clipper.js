@@ -27,6 +27,14 @@ function json(data, status = 200) {
   });
 }
 
+export function getTelegramVideoMedia(message) {
+  return message?.video || (
+    message?.document && /^video\//i.test(String(message.document.mime_type || ""))
+      ? message.document
+      : null
+  );
+}
+
 function isYouTubeUrl(value) {
   try {
     const url = new URL(value);
@@ -77,7 +85,7 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
       await sendText(env, chatId, `🎬 Permintaan clipping diterima. ID: ${id.slice(0, 8)}\nAI akan memilih momen terbaik secara otomatis dan mengirim klip ke chat ini.`);
       return json({ ok: true, autoClipper: true });
     }
-    const attachedMedia = message.video || (message.document && /^video\\//i.test(String(message.document.mime_type || "")) ? message.document : null);
+    const attachedMedia = getTelegramVideoMedia(message);
     if (attachedMedia) {
       if (Number(attachedMedia.file_size || 0) > MAX_TELEGRAM_UPLOAD) {
         await sendText(env, chatId, "Video melebihi batas 20 MB untuk pengambilan file melalui Bot API. Gunakan link YouTube melalui /clip.");
@@ -93,7 +101,7 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
     return json({ ok: true, autoClipper: true });
   }
 
-  const media = message.video || (message.document && /^video\//i.test(String(message.document.mime_type || "")) ? message.document : null);
+  const media = getTelegramVideoMedia(message);
   if (media) {
     const waiting = await env.DB.prepare("SELECT value FROM settings WHERE key=?").bind(`auto_clipper_waiting_${userId}`).first();
     if (waiting?.value === String(chatId)) {
