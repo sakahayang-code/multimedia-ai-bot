@@ -9,6 +9,7 @@ import {
 } from "./lib/self_healing.js";
 import { runCloudflareDoctor } from "./lib/ai_doctor.js";
 import { analyzeGitHubRepair, createGitHubRepairPullRequest } from "./lib/github_repair.js";
+import { handleAutoClipperTelegramWebhook, handleAutoClipperAgentRoute } from "./lib/auto_clipper.js";
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status,
@@ -144,6 +145,15 @@ async function handleSelfHealingApi(request, env, url) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    try {
+      const clipperAgent = await handleAutoClipperAgentRoute(request, env, url);
+      if (clipperAgent) return clipperAgent;
+      const clipperTelegram = await handleAutoClipperTelegramWebhook(request, env);
+      if (clipperTelegram) return clipperTelegram;
+    } catch (error) {
+      console.error("Auto Clipper route error:", error?.message || error);
+      return json({ ok: false, error: "Auto Clipper mengalami kesalahan." }, 500);
+    }
     if (url.pathname.startsWith("/admin/api/self-healing")) {
       try { return await handleSelfHealingApi(request, env, url); }
       catch (error) {
