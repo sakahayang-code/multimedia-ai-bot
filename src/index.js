@@ -8173,7 +8173,7 @@ async function handleCallbackQuery(env, query) {
         (decision === "approve" ? "✅ Persetujuan dicatat." : "⛔ Usulan perbaikan ditolak.") +
         "\nTindakan: " + result.action +
         "\nStatus: " + result.status +
-        "\\n" + result.result
+        "\n" + result.result
       );
     }
     return;
