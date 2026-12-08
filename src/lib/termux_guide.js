@@ -51,7 +51,7 @@ export async function handleTermuxCommand(env, chatId, text, admin) {
     return;
   }
 
-  const args = String(text || "").trim().split(/\\s+/);
+  const args = String(text || "").trim().split(/\s+/);
   const sub = (args[1] || "menu").toLowerCase();
   const aliases = {
     install: "install", instalasi: "install", pasang: "install", baru: "install",
