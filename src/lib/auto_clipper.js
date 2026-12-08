@@ -29,7 +29,7 @@ function json(data, status = 200) {
 
 export function getTelegramVideoMedia(message) {
   return message?.video || (
-    message?.document && /^video\\//i.test(String(message.document.mime_type || ""))
+    message?.document && /^video\//i.test(String(message.document.mime_type || ""))
       ? message.document
       : null
   );
