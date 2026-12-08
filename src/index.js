@@ -16225,7 +16225,38 @@ html{scroll-behavior:smooth}
     <a href="#factoryPanel">🤖 Pabrik Bot</a>
     <a href="#securityPanel">🔑 API &amp; Sandi</a>
     <a href="#usersPanel">👥 Pengguna</a>
+    <a href="#selfHealingPanel" style="background:#4c1d95;border-color:#8b5cf6;color:#ede9fe">🛠️ AI Self-Healing</a>
   </nav>
+
+  <section class="panel" id="selfHealingPanel" style="border:1px solid #7c3aed;background:#17152d">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
+      <div>
+        <h3 style="margin-bottom:5px">🛠️ AI Self-Healing Core</h3>
+        <p class="muted" style="margin:0">Pantau kesehatan bot, kendalikan pemindaian otomatis, dan tinjau insiden dari dashboard admin.</p>
+      </div>
+      <span id="shRuntimeBadge" style="padding:6px 10px;border-radius:20px;background:#334155;color:#cbd5e1;font-size:12px">Memuat status…</span>
+    </div>
+    <div class="grid-2" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:16px 0">
+      <div style="background:#0f172a;border:1px solid #334155;border-radius:10px;padding:14px">
+        <div class="muted" style="font-size:12px">Pemantauan otomatis</div>
+        <div id="shEnabledText" style="font-size:19px;font-weight:700;margin:5px 0">—</div>
+        <button id="shToggleBtn" onclick="toggleSelfHealing()" style="width:auto;margin:5px 0 0;background:#6d28d9">Memuat…</button>
+      </div>
+      <div style="background:#0f172a;border:1px solid #334155;border-radius:10px;padding:14px">
+        <div class="muted" style="font-size:12px">Pemeriksaan manual</div>
+        <div style="font-size:14px;margin:7px 0;color:#cbd5e1">Jalankan health scan sekarang.</div>
+        <button id="shScanBtn" onclick="runSelfHealingScan()" style="width:auto;background:#0369a1">🔍 Jalankan Pemindaian</button>
+      </div>
+    </div>
+    <p id="shMessage" class="muted" role="status" style="min-height:20px"></p>
+    <h4 style="margin:16px 0 8px;color:#c4b5fd">Kesehatan Komponen</h4>
+    <div id="shChecks" class="muted">Belum ada data.</div>
+    <h4 style="margin:18px 0 8px;color:#c4b5fd">Insiden Terbaru</h4>
+    <div id="shIncidents" class="muted">Belum ada data.</div>
+    <h4 style="margin:18px 0 8px;color:#c4b5fd">Tindakan &amp; Persetujuan</h4>
+    <div id="shActions" class="muted">Belum ada data.</div>
+    <p class="muted" style="font-size:12px;margin:14px 0 0">Catatan: persetujuan tindakan berisiko tetap melalui Telegram sesuai kebijakan hybrid. Dashboard ini tidak melakukan merge atau deployment.</p>
+  </section>
 
   <div class="grid">
     <div class="card"><small>Total pengguna</small><div class="num" id="users">—</div></div>
@@ -17018,6 +17049,7 @@ function showDashboard(stats) {
   loadModemConfig();
   loadCctvData();
   loadBots();
+  loadSelfHealingStatus();
   if (window.location.hash && window.location.hash.length > 1) {
     setTimeout(function() {
       const target = document.getElementById(window.location.hash.slice(1));
@@ -18913,6 +18945,134 @@ if (document.readyState === "loading") {
 } else {
   startApp();
 }
+
+async function selfHealingRequest(path, options = {}) {
+  const token = getAuth();
+  if (!token) throw new Error("Sesi login berakhir. Silakan login kembali.");
+  const response = await fetch(path, {
+    ...options,
+    headers: { Authorization: token, "Content-Type": "application/json", ...(options.headers || {}) }
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.ok === false) throw new Error(data.error || ("HTTP " + response.status));
+  return data;
+}
+
+function shDate(value) {
+  if (!value) return "—";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("id-ID");
+}
+
+function shList(containerId, rows, emptyText, formatter) {
+  const root = document.getElementById(containerId);
+  if (!root) return;
+  root.replaceChildren();
+  if (!Array.isArray(rows) || rows.length === 0) {
+    root.textContent = emptyText;
+    return;
+  }
+  rows.slice(0, 12).forEach(item => {
+    const row = document.createElement("div");
+    row.style.cssText = "padding:9px 10px;margin:6px 0;background:#0f172a;border:1px solid #263451;border-radius:8px;font-size:13px;overflow-wrap:anywhere";
+    row.textContent = formatter(item);
+    root.appendChild(row);
+  });
+}
+
+async function loadSelfHealingStatus() {
+  const badge = document.getElementById("shRuntimeBadge");
+  if (badge) badge.textContent = "Memuat status…";
+  try {
+    const data = await selfHealingRequest("/admin/api/self-healing");
+    const config = data.config || data.settings || {};
+    const enabled = Boolean(config.enabled ?? data.enabled);
+    const enabledText = document.getElementById("shEnabledText");
+    const toggle = document.getElementById("shToggleBtn");
+    if (enabledText) enabledText.textContent = enabled ? "AKTIF" : "NONAKTIF";
+    if (toggle) {
+      toggle.textContent = enabled ? "Matikan Self-Healing" : "Aktifkan Self-Healing";
+      toggle.dataset.enabled = String(enabled);
+      toggle.style.background = enabled ? "#b45309" : "#6d28d9";
+    }
+    if (badge) {
+      badge.textContent = enabled ? "● Pemantauan aktif" : "● Pemantauan nonaktif";
+      badge.style.background = enabled ? "#064e3b" : "#334155";
+      badge.style.color = enabled ? "#a7f3d0" : "#cbd5e1";
+    }
+    const checks = data.checks || data.health_checks || [];
+    shList("shChecks", checks, "Belum ada hasil pemeriksaan.", x =>
+      (x.component || x.name || "Komponen") + " — " + (x.status || x.state || "unknown") +
+      (x.detail ? ": " + x.detail : ""));
+    shList("shIncidents", data.incidents || [], "Belum ada insiden tercatat.", x =>
+      (x.component || "Insiden") + " — " + (x.status || x.state || "unknown") +
+      (x.ai_summary || x.ai_cause ? ": " + (x.ai_summary || x.ai_cause) : "") +
+      (x.last_seen_ms ? " • " + shDate(x.last_seen_ms) : ""));
+    const actionRows = [...(data.actions || []), ...(data.approvals || [])];
+    shList("shActions", actionRows, "Belum ada tindakan atau persetujuan.", x =>
+      (x.action_id || x.action || x.component || "Tindakan") + " — " +
+      (x.status || x.state || "pending") + (x.risk ? " • Risiko: " + x.risk : "") +
+      (x.created_at_ms || x.requested_at_ms ? " • " + shDate(x.created_at_ms || x.requested_at_ms) : ""));
+    const message = document.getElementById("shMessage");
+    if (message) message.textContent = "Status berhasil diperbarui • " + new Date().toLocaleTimeString("id-ID");
+  } catch (error) {
+    if (badge) {
+      badge.textContent = "Status tidak tersedia";
+      badge.style.background = "#7f1d1d";
+      badge.style.color = "#fecaca";
+    }
+    const message = document.getElementById("shMessage");
+    if (message) message.textContent = "Gagal memuat Self-Healing: " + error.message;
+  }
+}
+
+async function toggleSelfHealing() {
+  const button = document.getElementById("shToggleBtn");
+  const current = button?.dataset.enabled === "true";
+  if (!button) return;
+  const next = !current;
+  const confirmed = window.confirm(next
+    ? "Aktifkan pemantauan AI Self-Healing otomatis? Pemeriksaan terjadwal akan mulai berjalan."
+    : "Matikan pemantauan AI Self-Healing otomatis?");
+  if (!confirmed) return;
+  button.disabled = true;
+  const message = document.getElementById("shMessage");
+  if (message) message.textContent = "Menyimpan pengaturan…";
+  try {
+    await selfHealingRequest("/admin/api/self-healing/config", {
+      method: "POST", body: JSON.stringify({ enabled: next })
+    });
+    await loadSelfHealingStatus();
+    if (message) message.textContent = next
+      ? "AI Self-Healing berhasil diaktifkan."
+      : "AI Self-Healing berhasil dinonaktifkan.";
+  } catch (error) {
+    if (message) message.textContent = "Gagal mengubah pengaturan: " + error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function runSelfHealingScan() {
+  const button = document.getElementById("shScanBtn");
+  if (!button) return;
+  button.disabled = true;
+  const oldLabel = button.textContent;
+  button.textContent = "Memindai…";
+  const message = document.getElementById("shMessage");
+  if (message) message.textContent = "Health scan sedang berjalan…";
+  try {
+    await selfHealingRequest("/admin/api/self-healing/scan", { method: "POST", body: "{}" });
+    await loadSelfHealingStatus();
+    if (message) message.textContent = "Pemindaian selesai. Data status telah diperbarui.";
+  } catch (error) {
+    if (message) message.textContent = "Pemindaian gagal: " + error.message;
+  } finally {
+    button.disabled = false;
+    button.textContent = oldLabel;
+  }
+}
+
 </script>
 </body>
 </html>`;
