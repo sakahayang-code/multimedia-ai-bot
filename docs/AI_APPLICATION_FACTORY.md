@@ -1,7 +1,7 @@
 # AI Application Factory
 
 ## Status
-Tahap pertama menyediakan blueprint planner, pemeriksaan kompatibilitas hosting, penyimpanan proyek, dan halaman admin. Ini belum generator source code penuh dan belum melakukan upload/deployment, pembelian hosting, perubahan DNS, atau migrasi database pelanggan.
+Tahap pertama menyediakan blueprint planner, pemeriksaan kompatibilitas hosting, penyimpanan proyek, dan halaman admin. Tahap kedua menambahkan generator source code PHP/MySQL untuk target cPanel dengan allowlist path, batas ukuran, pemeriksaan fungsi berisiko, dan penyimpanan source di D1. Ini belum generator universal dan belum melakukan upload/deployment, pembelian hosting, perubahan DNS, atau migrasi database pelanggan.
 
 ## Admin
 Buka /admin/application-factory dengan autentikasi admin yang sama.
@@ -9,6 +9,8 @@ Buka /admin/application-factory dengan autentikasi admin yang sama.
 - POST /admin/api/application-factory/plan
 - GET /admin/api/application-factory/projects
 - GET /admin/api/application-factory/projects/:id
+- POST /admin/api/application-factory/projects/:id/build: generate source code (cPanel PHP/MySQL only)
+- GET /admin/api/application-factory/projects/:id/build: retrieve generated source
 
 Contoh body:
 {
