@@ -1,0 +1,39 @@
+name: Self-Healing Core Tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/lib/self_healing.js"
+      - "src/self-healing-entry.js"
+      - "test/self_healing.test.js"
+      - "package.json"
+      - ".github/workflows/self-healing-tests.yml"
+  push:
+    branches: ["feature/ai-self-healing-termux-agent"]
+    paths:
+      - "src/lib/self_healing.js"
+      - "src/self-healing-entry.js"
+      - "test/self_healing.test.js"
+      - "package.json"
+      - ".github/workflows/self-healing-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check Worker modules
+        run: |
+          node --check src/lib/self_healing.js
+          node --check src/self-healing-entry.js
+      - name: Run unit tests
+        run: npm test
