@@ -33,11 +33,12 @@ async function authorizeAdmin(request, env) {
   if (separator < 0) return false;
   const username = decoded.slice(0, separator);
   const password = decoded.slice(separator + 1);
-  let expected = String(env.ADMIN_PASSWORD || "Muhdir@1200723476").trim();
+  let expected = String(env.ADMIN_PASSWORD || "").trim();
   try {
     const row = await env.DB?.prepare("SELECT value FROM settings WHERE key='admin_password'").first();
     if (row?.value) expected = String(row.value).trim();
-  } catch {}
+  } catch { return false; }
+  if (!expected) return false;
   return username === "Multimediatama Ai Bot" && safeEqual(password.trim(), expected);
 }
 
