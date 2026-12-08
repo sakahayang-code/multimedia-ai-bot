@@ -40,7 +40,7 @@ Each cycle writes one JSON report to stdout. Redirect stdout/stderr to a protect
 
 ## Safety boundary
 
-This version is read-only. It does not:
+This optional utility is read-only. It does not:
 - execute shell commands
 - restart services
 - modify application files or databases
