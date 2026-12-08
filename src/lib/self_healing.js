@@ -17,6 +17,10 @@ const CHECK_TIMEOUT_MS = 8000;
 const NOTIFY_COOLDOWN_MS = 30 * 60 * 1000;
 const RETRY_DELAYS_MS = [350, 900];
 
+export function resolveGatewaySecret(settings, env = {}) {
+  return String(settings?.get?.("wa_gateway_secret") || env.WA_GATEWAY_SECRET || "").trim();
+}
+
 function cleanText(value, max = 240) {
   return String(value ?? "").replace(/[\r\n\t]+/g, " ").trim().slice(0, max);
 }
@@ -77,13 +81,13 @@ async function ensureTables(env) {
 }
 
 async function getConfig(env) {
-  const defaults = { enabled: true, mode: "full", policy: "hybrid", notifyCooldownMinutes: 30 };
+  const defaults = { enabled: false, mode: "full", policy: "hybrid", notifyCooldownMinutes: 30 };
   try {
     const row = await env.DB.prepare("SELECT value FROM settings WHERE key='self_healing_config'").first();
     if (!row?.value) return defaults;
     const saved = JSON.parse(row.value);
     return {
-      enabled: saved.enabled !== false,
+      enabled: saved.enabled === true,
       mode: "full",
       policy: "hybrid",
       notifyCooldownMinutes: Math.max(10, Math.min(180, Number(saved.notifyCooldownMinutes || 30)))
@@ -128,7 +132,10 @@ async function probeGateway(env) {
       !hostname.includes(".") || hostname === "localhost" || hostname.endsWith(".local") || hostname.endsWith(".internal")) {
     return { component: "whatsapp_gateway", status: "unhealthy", detail: "URL Gateway harus berupa domain publik HTTPS tanpa kredensial atau path tambahan", latencyMs: Date.now() - started };
   }
-  const secret = String(map.get("wa_gateway_secret") || env.WA_GATEWAY_SECRET || "multimedia-wa-secret-2026");
+  const secret = resolveGatewaySecret(map, env);
+  if (!secret) {
+    return { component: "whatsapp_gateway", status: "not_configured", detail: "Secret autentikasi Gateway belum dikonfigurasi; pemeriksaan dilewati", latencyMs: Date.now() - started };
+  }
   const response = await fetch(baseUrl + "/ping", {
     method: "GET",
     headers: secret ? { "x-gateway-secret": secret } : {},
@@ -341,7 +348,10 @@ async function executeApprovedSelfHealingAction(env, approval) {
     return { status: "execution_failed", result: "Restart Gateway hanya dapat digunakan untuk insiden WhatsApp Gateway." };
   }
 
-  const secret = String(settings.get("wa_gateway_secret") || env.WA_GATEWAY_SECRET || "multimedia-wa-secret-2026");
+  const secret = resolveGatewaySecret(settings, env);
+  if (!secret) {
+    return { status: "execution_failed", result: "Secret autentikasi Gateway belum dikonfigurasi; tindakan dibatalkan." };
+  }
   let pingHealthy = false;
   try {
     const ping = await fetch(baseUrl + "/ping", {
