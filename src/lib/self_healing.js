@@ -49,7 +49,7 @@ export function parseSelfHealingAssessment(raw) {
       summary: cleanText(data.summary, 500) || "AI belum dapat menyusun ringkasan.",
       cause: cleanText(data.cause, 500) || "Penyebab belum dapat dipastikan.",
       action,
-      risk: action === "retry_probe" || action === "verify_recovery" ? classifySelfHealingRisk(action) : risk,
+      risk: action === "retry_probe" || action === "verify_recovery" ? classifySelfHealingRisk(action) : (action === "request_admin" && risk === "low" ? "high" : risk),
       verification: cleanText(data.verification, 240) || "Ulangi pemeriksaan kesehatan komponen."
     };
   } catch {
