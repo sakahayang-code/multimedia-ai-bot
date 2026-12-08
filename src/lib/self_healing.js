@@ -256,6 +256,7 @@ async function processIncident(env, result, now, notifyCooldownMs = NOTIFY_COOLD
   const previous = await env.DB.prepare(
     "SELECT * FROM self_healing_incidents WHERE component=? AND status='open' ORDER BY last_seen_ms DESC LIMIT 1"
   ).bind(result.component).first();
+  const key = previous?.incident_key || null;
   if (result.status === "healthy" || result.status === "configured" || result.status === "not_configured") {
     if (previous?.status === "open") {
       await env.DB.prepare("UPDATE self_healing_incidents SET status='recovered', recovered_at_ms=?, last_seen_ms=? WHERE incident_key=?")
@@ -266,7 +267,7 @@ async function processIncident(env, result, now, notifyCooldownMs = NOTIFY_COOLD
   }
 
   const isNew = !previous;
-  const key = previous?.incident_key || (result.component + ":" + crypto.randomUUID());
+  const incidentKey = key || (result.component + ":" + crypto.randomUUID());
   const assessment = isNew || !previous.ai_summary ? await analyzeIncident(env, result) : null;
   const summary = assessment?.summary || previous?.ai_summary || "Insiden masih berlangsung.";
   const cause = assessment?.cause || previous?.ai_cause || "Perlu pemeriksaan administrator.";
@@ -282,7 +283,7 @@ async function processIncident(env, result, now, notifyCooldownMs = NOTIFY_COOLD
     "risk=excluded.risk,evidence_json=excluded.evidence_json," +
     "last_notified_ms=CASE WHEN excluded.last_notified_ms>0 THEN excluded.last_notified_ms ELSE self_healing_incidents.last_notified_ms END"
   ).bind(
-    key, result.component, previous?.first_seen_ms || now, now,
+    incidentKey, result.component, previous?.first_seen_ms || now, now,
     notifyDue ? now : Number(previous?.last_notified_ms || 0),
     assessment?.summary || "", cause, risk,
     JSON.stringify({ detail: cleanText(result.detail, 300), attempts: result.attempts || 1 })
@@ -292,7 +293,7 @@ async function processIncident(env, result, now, notifyCooldownMs = NOTIFY_COOLD
     const actionId = crypto.randomUUID();
     await env.DB.prepare(
       "INSERT INTO self_healing_actions(id,incident_key,action_id,risk,status,result,created_at_ms,completed_at_ms) VALUES(?,?,?,?,?,?,?,?)"
-    ).bind(actionId, key, assessment.action, "low", "completed",
+    ).bind(actionId, incidentKey, assessment.action, "low", "completed",
       "Retry probe terbatas telah dilakukan; tidak ada perintah sistem lokal yang dieksekusi.", now, now).run();
   }
 
