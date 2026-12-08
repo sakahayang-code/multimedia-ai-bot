@@ -4,12 +4,13 @@ import { sendText } from "./telegram.js";
 const TABLES = [
   "CREATE TABLE IF NOT EXISTS self_healing_checks (id INTEGER PRIMARY KEY AUTOINCREMENT, component TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', latency_ms INTEGER NOT NULL DEFAULT 0, checked_at_ms INTEGER NOT NULL)",
   "CREATE INDEX IF NOT EXISTS idx_self_healing_checks_time ON self_healing_checks(checked_at_ms DESC)",
-  "CREATE TABLE IF NOT EXISTS self_healing_incidents (incident_key TEXT PRIMARY KEY, component TEXT NOT NULL, status TEXT NOT NULL, first_seen_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, recovered_at_ms INTEGER, last_notified_ms INTEGER NOT NULL DEFAULT 0, ai_summary TEXT NOT NULL DEFAULT '', recommended_action TEXT NOT NULL DEFAULT '', risk TEXT NOT NULL DEFAULT 'low', evidence_json TEXT NOT NULL DEFAULT '{}')",
+  "CREATE TABLE IF NOT EXISTS self_healing_incidents (incident_key TEXT PRIMARY KEY, component TEXT NOT NULL, status TEXT NOT NULL, first_seen_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, recovered_at_ms INTEGER, last_notified_ms INTEGER NOT NULL DEFAULT 0, ai_summary TEXT NOT NULL DEFAULT '', ai_cause TEXT NOT NULL DEFAULT '', risk TEXT NOT NULL DEFAULT 'low', evidence_json TEXT NOT NULL DEFAULT '{}')",
   "CREATE INDEX IF NOT EXISTS idx_self_healing_incidents_status ON self_healing_incidents(status, last_seen_ms DESC)",
   "CREATE TABLE IF NOT EXISTS self_healing_actions (id TEXT PRIMARY KEY, incident_key TEXT NOT NULL, action_id TEXT NOT NULL, risk TEXT NOT NULL, status TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL, completed_at_ms INTEGER)"
 ];
 
 let tablesReady = false;
+let lastD1AlertAt = 0;
 const CHECK_TIMEOUT_MS = 8000;
 const NOTIFY_COOLDOWN_MS = 30 * 60 * 1000;
 const RETRY_DELAYS_MS = [350, 900];
@@ -240,7 +241,7 @@ async function saveCheck(env, result, now) {
     .bind(result.component, result.status, cleanText(result.detail, 300), Number(result.latencyMs || 0), now).run();
 }
 
-async function processIncident(env, result, now) {
+async function processIncident(env, result, now, notifyCooldownMs = NOTIFY_COOLDOWN_MS) {
   const key = "component:" + result.component;
   const previous = await env.DB.prepare("SELECT * FROM self_healing_incidents WHERE incident_key=?").bind(key).first();
   if (result.status === "not_checked") return;
@@ -256,16 +257,16 @@ async function processIncident(env, result, now) {
   const isNew = !previous || previous.status !== "open";
   const assessment = isNew || !previous.ai_summary ? await analyzeIncident(env, result) : null;
   const summary = assessment?.summary || previous?.ai_summary || "Insiden masih berlangsung.";
-  const cause = assessment?.cause || previous?.recommended_action || "Perlu pemeriksaan administrator.";
+  const cause = assessment?.cause || previous?.ai_cause || "Perlu pemeriksaan administrator.";
   const risk = assessment?.risk || previous?.risk || "high";
-  const notifyDue = isNew || now - Number(previous?.last_notified_ms || 0) >= NOTIFY_COOLDOWN_MS;
+  const notifyDue = isNew || now - Number(previous?.last_notified_ms || 0) >= notifyCooldownMs;
 
   await env.DB.prepare(
-    "INSERT INTO self_healing_incidents(incident_key,component,status,first_seen_ms,last_seen_ms,last_notified_ms,ai_summary,recommended_action,risk,evidence_json) " +
+    "INSERT INTO self_healing_incidents(incident_key,component,status,first_seen_ms,last_seen_ms,last_notified_ms,ai_summary,ai_cause,risk,evidence_json) " +
     "VALUES(?,?, 'open', ?, ?, ?, ?, ?, ?, ?) " +
     "ON CONFLICT(incident_key) DO UPDATE SET status='open',last_seen_ms=excluded.last_seen_ms," +
     "ai_summary=CASE WHEN excluded.ai_summary!='' THEN excluded.ai_summary ELSE self_healing_incidents.ai_summary END," +
-    "recommended_action=CASE WHEN excluded.recommended_action!='' THEN excluded.recommended_action ELSE self_healing_incidents.recommended_action END," +
+    "ai_cause=CASE WHEN excluded.ai_cause!='' THEN excluded.ai_cause ELSE self_healing_incidents.ai_cause END," +
     "risk=excluded.risk,evidence_json=excluded.evidence_json," +
     "last_notified_ms=CASE WHEN excluded.last_notified_ms>0 THEN excluded.last_notified_ms ELSE self_healing_incidents.last_notified_ms END"
   ).bind(
@@ -293,7 +294,7 @@ async function processIncident(env, result, now) {
   }
 }
 
-export async function runSelfHealingScan(env) {
+export async function runSelfHealingScan(env, options = {}) {
   if (!(await ensureTables(env))) return { ok: false, error: "D1 tidak tersedia atau tabel Self-Healing gagal disiapkan." };
   const checks = [
     ["cloudflare_d1", () => probeDatabase(env)],
@@ -303,13 +304,17 @@ export async function runSelfHealingScan(env) {
   ];
   const results = await Promise.all(checks.map(([component, check]) => runWithRetry(component, check)));
   const now = Date.now();
+  const notifyCooldownMs = Math.max(10, Math.min(180, Number(options.notifyCooldownMinutes || 30))) * 60 * 1000;
   for (const result of results) {
     if (result.component === "cloudflare_d1" && result.status === "unhealthy") {
-      await notifyAdmins(env, "🔴 SELF-HEALING: Cloudflare D1 tidak merespons setelah retry terbatas. Penyimpanan insiden mungkin tidak tersedia; periksa status D1 di Cloudflare.");
+      if (now - lastD1AlertAt >= NOTIFY_COOLDOWN_MS) {
+        lastD1AlertAt = now;
+        await notifyAdmins(env, "🔴 SELF-HEALING: Cloudflare D1 tidak merespons setelah retry terbatas. Penyimpanan insiden mungkin tidak tersedia; periksa status D1 di Cloudflare.");
+      }
       continue;
     }
     await saveCheck(env, result, now).catch(error => console.warn("Self-Healing check log failed:", safeError(error)));
-    await processIncident(env, result, now).catch(error => console.warn("Self-Healing incident update failed:", safeError(error)));
+    await processIncident(env, result, now, notifyCooldownMs).catch(error => console.warn("Self-Healing incident update failed:", safeError(error)));
   }
   await env.DB.prepare("DELETE FROM self_healing_checks WHERE id NOT IN (SELECT id FROM self_healing_checks ORDER BY id DESC LIMIT 500)")
     .run().catch(() => {});
@@ -332,7 +337,7 @@ export async function runSelfHealingCron(env) {
   if (!(await ensureTables(env))) return { skipped: true, error: "D1 unavailable" };
   const config = await getConfig(env);
   if (!config.enabled) return { skipped: true, disabled: true };
-  try { return await runSelfHealingScan(env); }
+  try { return await runSelfHealingScan(env, { notifyCooldownMinutes: config.notifyCooldownMinutes }); }
   catch (error) {
     console.error("Self-Healing cron failed:", safeError(error));
     return { ok: false, error: safeError(error) };
@@ -344,7 +349,7 @@ export async function getSelfHealingStatus(env) {
   const config = await getConfig(env);
   const [checks, incidents, actions] = await Promise.all([
     env.DB.prepare("SELECT component,status,detail,latency_ms,checked_at_ms FROM self_healing_checks ORDER BY id DESC LIMIT 20").all(),
-    env.DB.prepare("SELECT incident_key,component,status,first_seen_ms,last_seen_ms,recovered_at_ms,ai_summary,recommended_action,risk FROM self_healing_incidents ORDER BY last_seen_ms DESC LIMIT 20").all(),
+    env.DB.prepare("SELECT incident_key,component,status,first_seen_ms,last_seen_ms,recovered_at_ms,ai_summary,ai_cause,risk FROM self_healing_incidents ORDER BY last_seen_ms DESC LIMIT 20").all(),
     env.DB.prepare("SELECT id,incident_key,action_id,risk,status,result,created_at_ms,completed_at_ms FROM self_healing_actions ORDER BY created_at_ms DESC LIMIT 20").all()
   ]);
   return {
