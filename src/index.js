@@ -19000,12 +19000,17 @@ function startSelfHealingDashboardRefresh() {
     const dashboard = document.getElementById("dashboardView");
     if (!dashboard || dashboard.style.display === "none") return;
     const cooldown = document.getElementById("shCooldown");
+    const scanButton = document.getElementById("shScanBtn");
     const remaining = Math.max(0, Math.ceil((shCooldownUntil - Date.now()) / 1000));
     if (cooldown && remaining > 0) {
       cooldown.textContent = "Pemindaian manual tersedia dalam " + remaining + " detik.";
     } else if (cooldown && shCooldownUntil) {
       cooldown.textContent = "Pemindaian manual sudah dapat dijalankan.";
       shCooldownUntil = 0;
+    }
+    if (scanButton && scanButton.dataset.scanning !== "true") {
+      scanButton.disabled = remaining > 0;
+      scanButton.textContent = remaining > 0 ? "Tunggu " + remaining + " detik" : "🔍 Jalankan Pemindaian";
     }
     if (Date.now() >= shNextRefreshAt && !shStatusLoading &&
         !document.getElementById("shScanBtn")?.disabled &&
@@ -19099,7 +19104,8 @@ async function runSelfHealingScan() {
   const button = document.getElementById("shScanBtn");
   if (!button) return;
   button.disabled = true;
-  const oldLabel = button.textContent;
+  button.dataset.scanning = "true";
+  const oldLabel = "🔍 Jalankan Pemindaian";
   button.textContent = "Memindai…";
   const message = document.getElementById("shMessage");
   if (message) message.textContent = "Health scan sedang berjalan…";
@@ -19118,8 +19124,10 @@ async function runSelfHealingScan() {
     }
     if (message) message.textContent = "Pemindaian gagal: " + error.message;
   } finally {
-    button.disabled = false;
-    button.textContent = oldLabel;
+    button.dataset.scanning = "false";
+    const remaining = Math.max(0, Math.ceil((shCooldownUntil - Date.now()) / 1000));
+    button.disabled = remaining > 0;
+    button.textContent = remaining > 0 ? "Tunggu " + remaining + " detik" : oldLabel;
   }
 }
 
