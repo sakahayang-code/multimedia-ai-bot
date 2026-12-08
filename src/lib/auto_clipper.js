@@ -1,0 +1,150 @@
+import { telegram, sendText, sendVideo } from "./telegram.js";
+
+const MAX_TELEGRAM_UPLOAD = 20 * 1024 * 1024;
+const JOB_TTL_MS = 6 * 60 * 60 * 1000;
+
+async function ensureClipperTables(env) {
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS auto_clipper_jobs (
+      id TEXT PRIMARY KEY,
+      chat_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      source_type TEXT NOT NULL,
+      source_value TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'queued',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      error TEXT
+    )
+  `).run();
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_auto_clipper_jobs_status ON auto_clipper_jobs(status, created_at)").run();
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
+  });
+}
+
+function isYouTubeUrl(value) {
+  try {
+    const url = new URL(value);
+    return ["youtube.com", "www.youtube.com", "youtu.be", "m.youtube.com"].includes(url.hostname.toLowerCase());
+  } catch { return false; }
+}
+
+async function enqueue(env, { chatId, userId, sourceType, sourceValue }) {
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  await env.DB.prepare(`
+    INSERT INTO auto_clipper_jobs(id,chat_id,user_id,source_type,source_value,status,created_at,updated_at)
+    VALUES(?,?,?,?,?,'queued',?,?)
+  `).bind(id, String(chatId), String(userId), sourceType, sourceValue, now, now).run();
+  return id;
+}
+
+export async function handleAutoClipperTelegramWebhook(request, env) {
+  if (!env.DB || !env.TELEGRAM_BOT_TOKEN) return null;
+  const url = new URL(request.url);
+  if (url.pathname !== "/webhook" || request.method !== "POST") return null;
+  let update;
+  try { update = await request.clone().json(); } catch { return null; }
+  const message = update?.message;
+  if (!message?.chat?.id || !message?.from?.id) return null;
+  const chatId = message.chat.id;
+  const userId = message.from.id;
+  const text = String(message.text || message.caption || "").trim();
+
+  if (/^\/clip(?:@\w+)?(?:\s|$)/i.test(text)) {
+    const arg = text.replace(/^\/clip(?:@\w+)?\s*/i, "").trim();
+    if (arg) {
+      if (!isYouTubeUrl(arg)) {
+        await sendText(env, chatId, "Link harus berasal dari YouTube yang valid. Kirim /clip diikuti link YouTube.");
+        return json({ ok: true, autoClipper: true });
+      }
+      const id = await enqueue(env, { chatId, userId, sourceType: "youtube", sourceValue: arg });
+      await sendText(env, chatId, `🎬 Permintaan clipping diterima. ID: ${id.slice(0, 8)}\nAI akan memilih momen terbaik secara otomatis dan mengirim klip ke chat ini.`);
+      return json({ ok: true, autoClipper: true });
+    }
+    await env.DB.prepare("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .bind(`auto_clipper_waiting_${userId}`, String(chatId)).run();
+    await sendText(env, chatId, "🎬 Silakan kirim video sebagai file atau video Telegram. Batas ukuran mengikuti batas unduhan Bot API Telegram (20 MB).");
+    return json({ ok: true, autoClipper: true });
+  }
+
+  const media = message.video || (message.document && /^video\//i.test(String(message.document.mime_type || "")) ? message.document : null);
+  if (media) {
+    const waiting = await env.DB.prepare("SELECT value FROM settings WHERE key=?").bind(`auto_clipper_waiting_${userId}`).first();
+    if (waiting?.value === String(chatId)) {
+      const size = Number(media.file_size || 0);
+      if (size > MAX_TELEGRAM_UPLOAD) {
+        await sendText(env, chatId, "Video melebihi batas 20 MB untuk pengambilan file melalui Bot API. Gunakan link YouTube melalui /clip.");
+        return json({ ok: true, autoClipper: true });
+      }
+      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`auto_clipper_waiting_${userId}`).run();
+      const id = await enqueue(env, { chatId, userId, sourceType: "telegram_file", sourceValue: media.file_id });
+      await sendText(env, chatId, `🎬 Video diterima. AI mulai menganalisis dan memilih momen terbaik. ID: ${id.slice(0, 8)}`);
+      return json({ ok: true, autoClipper: true });
+    }
+  }
+  return null;
+}
+
+function authorizedAgent(request, env) {
+  const expected = String(env.CLIPPER_AGENT_TOKEN || "");
+  const supplied = String(request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+  if (!expected || !supplied || supplied.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ supplied.charCodeAt(i);
+  return diff === 0;
+}
+
+export async function handleAutoClipperAgentRoute(request, env, url) {
+  if (!url.pathname.startsWith("/api/clipper/agent/")) return null;
+  if (!env.DB) return json({ ok: false, error: "D1 tidak tersedia." }, 503);
+  if (!authorizedAgent(request, env)) return json({ ok: false, error: "Unauthorized" }, 401);
+  await ensureClipperTables(env);
+
+  if (url.pathname === "/api/clipper/agent/jobs" && request.method === "GET") {
+    const now = Date.now();
+    await env.DB.prepare("UPDATE auto_clipper_jobs SET status='queued',updated_at=? WHERE status='processing' AND updated_at<?")
+      .bind(now, now - JOB_TTL_MS).run();
+    const row = await env.DB.prepare("SELECT * FROM auto_clipper_jobs WHERE status='queued' ORDER BY created_at LIMIT 1").first();
+    if (!row) return json({ ok: true, job: null });
+    const claim = await env.DB.prepare("UPDATE auto_clipper_jobs SET status='processing',updated_at=? WHERE id=? AND status='queued'")
+      .bind(now, row.id).run();
+    if (!claim.meta?.changes) return json({ ok: true, job: null });
+    return json({ ok: true, job: { id: row.id, chatId: row.chat_id, userId: row.user_id, sourceType: row.source_type, sourceValue: row.source_value } });
+  }
+
+  if (url.pathname === "/api/clipper/agent/complete" && request.method === "POST") {
+    const form = await request.formData();
+    const jobId = String(form.get("jobId") || "");
+    const caption = String(form.get("caption") || "🎬 Klip pilihan AI Auto Clipper");
+    const file = form.get("video");
+    if (!/^[0-9a-f-]{36}$/i.test(jobId) || !(file instanceof File)) return json({ ok: false, error: "jobId atau file video tidak valid." }, 400);
+    if (file.size < 1 || file.size > 48 * 1024 * 1024) return json({ ok: false, error: "Ukuran klip harus 1–48 MB." }, 413);
+    const row = await env.DB.prepare("SELECT chat_id,status FROM auto_clipper_jobs WHERE id=?").bind(jobId).first();
+    if (!row || row.status !== "processing") return json({ ok: false, error: "Pekerjaan tidak ditemukan atau tidak sedang diproses." }, 404);
+    try {
+      await sendVideo(env, row.chat_id, { bytes: await file.arrayBuffer(), filename: String(file.name || "auto-clip.mp4"), mimeType: "video/mp4" }, caption);
+      await env.DB.prepare("UPDATE auto_clipper_jobs SET status='completed',updated_at=? WHERE id=?").bind(Date.now(), jobId).run();
+      return json({ ok: true, sent: true });
+    } catch (error) {
+      return json({ ok: false, error: "Gagal mengirim video ke Telegram: " + String(error?.message || error).slice(0, 180) }, 502);
+    }
+  }
+
+  if (url.pathname === "/api/clipper/agent/fail" && request.method === "POST") {
+    const body = await request.json().catch(() => null);
+    const id = String(body?.jobId || "");
+    if (!/^[0-9a-f-]{36}$/i.test(id)) return json({ ok: false, error: "jobId tidak valid." }, 400);
+    await env.DB.prepare("UPDATE auto_clipper_jobs SET status='failed',error=?,updated_at=? WHERE id=?")
+      .bind(String(body?.error || "Pemrosesan gagal").slice(0, 500), Date.now(), id).run();
+    const row = await env.DB.prepare("SELECT chat_id FROM auto_clipper_jobs WHERE id=?").bind(id).first();
+    if (row?.chat_id) await sendText(env, row.chat_id, "⚠️ AI Auto Clipper gagal memproses video. Silakan coba lagi atau periksa koneksi mesin Termux.");
+    return json({ ok: true });
+  }
+  return json({ ok: false, error: "Not found" }, 404);
+}
