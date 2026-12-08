@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { handleAutoClipperTelegramWebhook, hasValidTelegramWebhookSecret } from "../src/lib/auto_clipper.js";
+import { getTelegramVideoMedia, handleAutoClipperTelegramWebhook, hasValidTelegramWebhookSecret } from "../src/lib/auto_clipper.js";
 
 const SECRET = "test-webhook-secret-32-characters";
 
@@ -59,4 +59,23 @@ test("valid webhook secret initializes the D1 queue before parsing the update", 
   assert.equal(calls.length, 2);
   assert.match(calls[0], /CREATE TABLE IF NOT EXISTS auto_clipper_jobs/);
   assert.match(calls[1], /CREATE INDEX IF NOT EXISTS idx_auto_clipper_jobs_status/);
+});
+
+test("video document with MIME video/mp4 is accepted when sent with /clip", () => {
+  const document = { file_id: "video-file-id", mime_type: "video/mp4" };
+  assert.equal(getTelegramVideoMedia({ text: "/clip", document }), document);
+});
+
+test("video document MIME matching is case-insensitive", () => {
+  const document = { file_id: "video-file-id", mime_type: "Video/QuickTime" };
+  assert.equal(getTelegramVideoMedia({ caption: "/clip", document }), document);
+});
+
+test("non-video documents are not treated as clip sources", () => {
+  assert.equal(getTelegramVideoMedia({ text: "/clip", document: { mime_type: "application/pdf" } }), null);
+});
+
+test("native Telegram video takes precedence over document metadata", () => {
+  const video = { file_id: "native-video-id" };
+  assert.equal(getTelegramVideoMedia({ video, document: { mime_type: "video/mp4" } }), video);
 });
