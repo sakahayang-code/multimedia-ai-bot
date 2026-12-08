@@ -393,7 +393,8 @@ export async function resolveSelfHealingApproval(env, id, decision, adminId) {
     .bind(execution.status, execution.result, id).run();
   await env.DB.prepare(
     "INSERT INTO self_healing_actions(id,incident_key,action_id,risk,status,result,created_at_ms,completed_at_ms) VALUES(?,?,?,?,?,?,?,?)"
-  ).bind(crypto.randomUUID(), row.incident_key, row.action_id, row.risk, execution.status, execution.result, now, now).run();
+  ).bind(crypto.randomUUID(), row.incident_key, row.action_id, row.risk, execution.status, execution.result, now,
+      execution.status === "approved_queued" || execution.status === "execution_requested" ? null : now).run();
   await notifyAdmins(env,
     (execution.status === "execution_requested" ? "🔁 SELF-HEALING: EKSEKUSI DIMINTA" :
       execution.status === "execution_failed" ? "⚠️ SELF-HEALING: EKSEKUSI GAGAL" :
