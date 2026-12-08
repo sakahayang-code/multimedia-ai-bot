@@ -6,7 +6,7 @@ import {
   setSelfHealingEnabled
 } from "./lib/self_healing.js";
 import { runCloudflareDoctor } from "./lib/ai_doctor.js";
-import { analyzeGitHubRepair } from "./lib/github_repair.js";
+import { analyzeGitHubRepair, createGitHubRepairPullRequest } from "./lib/github_repair.js";
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status,
@@ -106,6 +106,21 @@ async function handleSelfHealingApi(request, env, url) {
     await env.DB.prepare("INSERT INTO settings(key,value) VALUES('github_repair_analysis_ms',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
       .bind(String(now)).run();
     return json(await analyzeGitHubRepair(env, { problem: body.problem, paths: body.paths }));
+  }
+
+  if (url.pathname === "/admin/api/self-healing/github-repair/create-pr" && request.method === "POST") {
+    const body = await request.json().catch(() => null);
+    if (!body || body.approved !== true || !body.proposal) {
+      return json({ ok: false, error: "Body harus menyertakan approved: true dan proposal yang telah ditinjau admin." }, 400);
+    }
+    const now = Date.now();
+    const last = await env.DB.prepare("SELECT value FROM settings WHERE key='github_repair_apply_ms'").first();
+    if (now - Number(last?.value || 0) < 120000) {
+      return json({ ok: false, error: "Pembuatan PR perbaikan dibatasi satu kali per 120 detik." }, 429);
+    }
+    await env.DB.prepare("INSERT INTO settings(key,value) VALUES('github_repair_apply_ms',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .bind(String(now)).run();
+    return json(await createGitHubRepairPullRequest(env, { approved: true, proposal: body.proposal }));
   }
 
   return json({ ok: false, error: "Not found" }, 404);
