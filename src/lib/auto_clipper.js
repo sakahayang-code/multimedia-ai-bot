@@ -129,11 +129,20 @@ export async function handleAutoClipperAgentRoute(request, env, url) {
     if (!row || row.status !== "processing") return json({ ok: false, error: "Pekerjaan tidak ditemukan atau tidak sedang diproses." }, 404);
     try {
       await sendVideo(env, row.chat_id, { bytes: await file.arrayBuffer(), filename: String(file.name || "auto-clip.mp4"), mimeType: "video/mp4" }, caption);
-      await env.DB.prepare("UPDATE auto_clipper_jobs SET status='completed',updated_at=? WHERE id=?").bind(Date.now(), jobId).run();
+      await env.DB.prepare("UPDATE auto_clipper_jobs SET updated_at=? WHERE id=?").bind(Date.now(), jobId).run();
       return json({ ok: true, sent: true });
     } catch (error) {
       return json({ ok: false, error: "Gagal mengirim video ke Telegram: " + String(error?.message || error).slice(0, 180) }, 502);
     }
+  }
+
+  if (url.pathname === "/api/clipper/agent/finish" && request.method === "POST") {
+    const body = await request.json().catch(() => null);
+    const id = String(body?.jobId || "");
+    if (!/^[0-9a-f-]{36}$/i.test(id)) return json({ ok: false, error: "jobId tidak valid." }, 400);
+    const result = await env.DB.prepare("UPDATE auto_clipper_jobs SET status='completed',updated_at=? WHERE id=? AND status='processing'")
+      .bind(Date.now(), id).run();
+    return json({ ok: true, completed: Boolean(result.meta?.changes) });
   }
 
   if (url.pathname === "/api/clipper/agent/fail" && request.method === "POST") {
