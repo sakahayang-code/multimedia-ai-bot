@@ -181,12 +181,22 @@ async function runWithRetry(component, check) {
 }
 
 async function analyzeIncident(env, result) {
+  const historyRows = await env.DB.prepare(
+    "SELECT status,ai_summary,ai_cause,risk,first_seen_ms,last_seen_ms FROM self_healing_incidents WHERE component=? ORDER BY last_seen_ms DESC LIMIT 5"
+  ).bind(result.component).all().catch(() => ({ results: [] }));
+  const recentHistory = (historyRows?.results || []).map(row => ({
+    status: row.status,
+    summary: cleanText(row.ai_summary, 180),
+    cause: cleanText(row.ai_cause, 180),
+    risk: row.risk
+  }));
   const evidence = {
     component: result.component,
     status: result.status,
     detail: result.detail,
     attempts: result.attempts || 1,
-    checkedAt: new Date().toISOString()
+    checkedAt: new Date().toISOString(),
+    recentHistory
   };
   try {
     const raw = await askGemini(env, {
@@ -242,9 +252,10 @@ async function saveCheck(env, result, now) {
 }
 
 async function processIncident(env, result, now, notifyCooldownMs = NOTIFY_COOLDOWN_MS) {
-  const key = "component:" + result.component;
-  const previous = await env.DB.prepare("SELECT * FROM self_healing_incidents WHERE incident_key=?").bind(key).first();
   if (result.status === "not_checked") return;
+  const previous = await env.DB.prepare(
+    "SELECT * FROM self_healing_incidents WHERE component=? AND status='open' ORDER BY last_seen_ms DESC LIMIT 1"
+  ).bind(result.component).first();
   if (result.status === "healthy" || result.status === "configured" || result.status === "not_configured") {
     if (previous?.status === "open") {
       await env.DB.prepare("UPDATE self_healing_incidents SET status='recovered', recovered_at_ms=?, last_seen_ms=? WHERE incident_key=?")
@@ -254,7 +265,8 @@ async function processIncident(env, result, now, notifyCooldownMs = NOTIFY_COOLD
     return;
   }
 
-  const isNew = !previous || previous.status !== "open";
+  const isNew = !previous;
+  const key = previous?.incident_key || (result.component + ":" + crypto.randomUUID());
   const assessment = isNew || !previous.ai_summary ? await analyzeIncident(env, result) : null;
   const summary = assessment?.summary || previous?.ai_summary || "Insiden masih berlangsung.";
   const cause = assessment?.cause || previous?.ai_cause || "Perlu pemeriksaan administrator.";
@@ -317,6 +329,10 @@ export async function runSelfHealingScan(env, options = {}) {
     await processIncident(env, result, now, notifyCooldownMs).catch(error => console.warn("Self-Healing incident update failed:", safeError(error)));
   }
   await env.DB.prepare("DELETE FROM self_healing_checks WHERE id NOT IN (SELECT id FROM self_healing_checks ORDER BY id DESC LIMIT 500)")
+    .run().catch(() => {});
+  await env.DB.prepare("DELETE FROM self_healing_incidents WHERE incident_key NOT IN (SELECT incident_key FROM self_healing_incidents ORDER BY last_seen_ms DESC LIMIT 500)")
+    .run().catch(() => {});
+  await env.DB.prepare("DELETE FROM self_healing_actions WHERE id NOT IN (SELECT id FROM self_healing_actions ORDER BY created_at_ms DESC LIMIT 500)")
     .run().catch(() => {});
   return {
     ok: true,
