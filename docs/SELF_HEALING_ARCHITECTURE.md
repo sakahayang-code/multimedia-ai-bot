@@ -12,9 +12,10 @@ Use the Gemini integration already installed in Multimedia AI Bot as the reasoni
 2. Health monitor: checks D1, Gemini credential/binding configuration, Telegram Bot API, and the configured WhatsApp Gateway HTTPS ping.
 3. Incident manager: deduplicates failures, stores state and evidence, recognizes recovery, and applies notification cooldowns.
 4. Gemini incident analyst: analyzes bounded diagnostic evidence and returns a constrained JSON assessment.
-5. Deterministic policy engine: validates AI-suggested action IDs and risk classes. AI text is never executable.
-6. Safe recovery runner: performs bounded retries and subsequent verification only.
-7. Audit and notification: persists checks, incidents, and safe actions in D1; sends incident/recovery reports to configured Telegram administrators.
+5. Deterministic policy engine: validates AI-suggested action IDs and assigns risk independently of AI output. AI text is never executable.
+6. Approval manager: creates expiring D1 approval requests for high/critical proposals and exposes administrator-only Telegram approve/reject callbacks. Approval queues work; it does not execute it.
+7. Safe recovery runner: performs bounded retries and subsequent verification only. Higher-risk actions remain queued until a separately authenticated, allowlisted executor is implemented.
+8. Audit and notification: persists checks, incidents, approvals, decisions, and safe actions in D1; sends incident/recovery reports to configured Telegram administrators.
 8. Optional local adapters: Termux or Windows agents may later expose authenticated, allowlisted capabilities. They are not required for the cloud core and must never accept arbitrary shell commands.
 
 ## Full mode / Hybrid policy
@@ -23,9 +24,9 @@ Full mode means the core continuously monitors supported components, diagnoses i
 
 Hybrid policy:
 - Automatic: bounded retries, health rechecks, incident deduplication, cooldown, and verification.
-- Approval required: local service restarts, source changes, dependency changes, database migrations, credential/security/network changes, destructive operations, rollback, and production deployment.
+- Approval required: local service restarts, source changes, dependency changes, database migrations, credential/security/network changes, destructive operations, rollback, and production deployment. The current approval flow records approval and queues the action; it does not yet execute these operations.
 
-The implementation currently provides the cloud monitor, Gemini diagnosis, D1 incident/action audit, protected status/scan/config API, and bounded retry behavior. It does not pretend to restart processes on devices it cannot reach.
+The implementation currently provides the cloud monitor, Gemini diagnosis, D1 incident/action/approval audit, Telegram administrator approval buttons, protected status/scan/config API, and bounded retry behavior. It does not pretend to restart processes on devices it cannot reach.
 
 ## Monitored scope and limitations
 
