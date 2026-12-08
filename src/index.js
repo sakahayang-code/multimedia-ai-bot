@@ -6725,6 +6725,9 @@ async function sendStartMenu(env, chatId, user, admin) {
 
   if (admin) {
     inlineKeyboard.push([
+      { text: "📱 Kelola Termux", callback_data: "termux_menu" }
+    ]);
+    inlineKeyboard.push([
       { text: "👑 Panel Administrator", callback_data: "menu_admin" }
     ]);
   }
@@ -8419,6 +8422,18 @@ async function handleCallbackQuery(env, query) {
     await sendText(env, chatId, "🗑️ *Pilih Dokumen yang Ingin Dihapus:*", {
       reply_markup: { inline_keyboard: keyboard }
     });
+    return;
+  }
+
+  // Menu tombol pengelolaan Termux (khusus administrator)
+  if (data.startsWith("termux_")) {
+    if (!admin) {
+      await answerCallback(env, query.id, "Fitur ini khusus administrator.", true);
+      return;
+    }
+    await answerCallback(env, query.id);
+    const termuxAction = data.slice("termux_".length);
+    await handleTermuxCommand(env, chatId, `/termux ${termuxAction}`, admin);
     return;
   }
 
