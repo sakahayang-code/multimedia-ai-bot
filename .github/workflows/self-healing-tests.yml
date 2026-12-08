@@ -10,8 +10,6 @@ on:
       - "src/self-healing-entry.js"
       - "src/lib/manual_scan_limiter.js"
       - "test/manual_scan_limiter.test.js"
-      - "src/lib/manual_scan_limiter.js"
-      - "test/manual_scan_limiter.test.js"
       - "src/index.js"
       - "test/self_healing.test.js"
       - "test/ai_doctor_repair.test.js"
