@@ -342,6 +342,7 @@ async function executeApprovedSelfHealingAction(env, approval) {
   }
 
   const secret = String(settings.get("wa_gateway_secret") || env.WA_GATEWAY_SECRET || "multimedia-wa-secret-2026");
+  let pingHealthy = false;
   try {
     const ping = await fetch(baseUrl + "/ping", {
       method: "GET",
@@ -349,11 +350,16 @@ async function executeApprovedSelfHealingAction(env, approval) {
       signal: AbortSignal.timeout(8000),
       redirect: "manual"
     });
+    pingHealthy = ping.ok;
     await ping.body?.cancel();
-    if (ping.ok) {
-      return { status: "already_healthy", result: "Gateway sudah merespons sehat; restart dibatalkan." };
-    }
+  } catch {
+    // An unreachable ping is the condition for attempting the approved restart.
+  }
+  if (pingHealthy) {
+    return { status: "already_healthy", result: "Gateway sudah merespons sehat; restart dibatalkan." };
+  }
 
+  try {
     const response = await fetch(baseUrl + "/restart", {
       method: "POST",
       headers: { "x-gateway-secret": secret },
@@ -413,6 +419,7 @@ export async function resolveSelfHealingApproval(env, id, decision, adminId) {
       execution.status === "approved_queued" || execution.status === "execution_requested" ? null : now).run();
   await notifyAdmins(env,
     (execution.status === "execution_requested" ? "🔁 SELF-HEALING: EKSEKUSI DIMINTA" :
+      execution.status === "already_healthy" ? "🟢 SELF-HEALING: RESTART TIDAK DIPERLUKAN" :
       execution.status === "execution_failed" ? "⚠️ SELF-HEALING: EKSEKUSI GAGAL" :
       decision === "approve" ? "🟡 SELF-HEALING: TINDAKAN MASUK ANTREAN" : "⛔ SELF-HEALING: TINDAKAN DITOLAK") +
     "\nTindakan: " + (ACTION_LABELS[row.action_id] || row.action_id) +
