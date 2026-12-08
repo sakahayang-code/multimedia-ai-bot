@@ -52,6 +52,7 @@ async function handleApplicationFactoryRequest(request, env, url) {
   if (!env.DB) return json({ ok: false, error: "D1 tidak tersedia." }, 503);
   if (!(await authorizeAdmin(request, env))) return json({ ok: false, error: "Unauthorized" }, 401);
   const origin = request.headers.get("origin");
+  if (request.method === "POST" && !origin) return json({ ok: false, error: "Origin diperlukan untuk permintaan perubahan." }, 403);
   if (origin) {
     try { if (new URL(origin).origin !== url.origin) return json({ ok: false, error: "Origin tidak diizinkan." }, 403); }
     catch { return json({ ok: false, error: "Origin tidak valid." }, 403); }
