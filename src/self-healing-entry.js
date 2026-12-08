@@ -1,5 +1,6 @@
 import worker from "./index.js";
 import { extractBasicToken } from "./lib/admin_auth.js";
+import { claimManualScanSlot, releaseManualScanSlot } from "./lib/manual_scan_limiter.js";
 import {
   getSelfHealingStatus,
   runSelfHealingScan,
@@ -66,13 +67,25 @@ async function handleSelfHealingApi(request, env, url) {
 
   if (url.pathname === "/admin/api/self-healing/scan" && request.method === "POST") {
     const now = Date.now();
-    const last = await env.DB.prepare("SELECT value FROM settings WHERE key='self_healing_manual_scan_ms'").first();
-    if (now - Number(last?.value || 0) < 60000) {
-      return json({ ok: false, error: "Pemindaian manual dibatasi satu kali per 60 detik." }, 429);
+    const slot = await claimManualScanSlot(env.DB, now);
+    if (!slot.ok) {
+      return json({
+        ok: false,
+        error: "Pemindaian manual dibatasi satu kali per 60 detik. Coba lagi dalam " + slot.retryAfterSeconds + " detik.",
+        retryAfterSeconds: slot.retryAfterSeconds
+      }, 429);
     }
-    await env.DB.prepare("INSERT INTO settings(key,value) VALUES('self_healing_manual_scan_ms',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-      .bind(String(now)).run();
-    return json(await runSelfHealingScan(env));
+    try {
+      const result = await runSelfHealingScan(env);
+      if (!result?.ok) {
+        await releaseManualScanSlot(env.DB, slot.claimedAt).catch(() => {});
+        return json(result, 503);
+      }
+      return json(result);
+    } catch (error) {
+      await releaseManualScanSlot(env.DB, slot.claimedAt).catch(() => {});
+      throw error;
+    }
   }
 
   if (url.pathname === "/admin/api/self-healing/config" && request.method === "POST") {
