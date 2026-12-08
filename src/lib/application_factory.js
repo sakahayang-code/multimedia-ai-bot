@@ -39,6 +39,16 @@ export function getApplicationFactoryCatalog() {
   };
 }
 
+export function normalizeBuildStack(stack = {}, targetHosting = "auto") {
+  if (!isBuildTargetSupported(targetHosting)) return { ...stack };
+  return {
+    ...stack,
+    runtime: "php",
+    database: "mysql",
+    notes: clean([stack.notes, "Disesuaikan otomatis dengan generator PHP 8+ dan MySQL/MariaDB untuk paket cPanel."].filter(Boolean).join(" "), 500)
+  };
+}
+
 export function checkHostingCompatibility(stack = {}, targetHosting = "auto", capabilities = {}) {
   const target = TARGETS[targetHosting] || TARGETS.auto;
   const runtime = clean(stack.runtime, 40).toLowerCase();
@@ -87,7 +97,8 @@ export async function createApplicationPlan(env, { description, targetHosting = 
   let model;
   try { model = parseJson(raw); } catch (e) { return { ok: false, error: clean(e?.message || e, 300) }; }
   const s = model.recommendedStack || {};
-  const stack = { frontend: clean(s.frontend || "Belum ditentukan", 100), backend: clean(s.backend || "Belum ditentukan", 100), runtime: clean(s.runtime, 40).toLowerCase(), database: clean(s.database, 40).toLowerCase(), notes: clean(s.notes, 500) };
+  const rawStack = { frontend: clean(s.frontend || "Belum ditentukan", 100), backend: clean(s.backend || "Belum ditentukan", 100), runtime: clean(s.runtime, 40).toLowerCase(), database: clean(s.database, 40).toLowerCase(), notes: clean(s.notes, 500) };
+  const stack = normalizeBuildStack(rawStack, targetHosting);
   const plan = {
     projectName: clean(model.projectName || "Proyek aplikasi baru", 100), summary: clean(model.summary, 1200),
     applicationType: clean(model.applicationType || "web", 60), recommendedStack: stack,
@@ -178,7 +189,14 @@ export async function buildApplicationProject(env, projectId) {
   if (!isBuildTargetSupported(row.target_hosting)) {
     return { ok: false, error: "Build engine tahap ini hanya mendukung target PHP/MySQL pada cPanel. VPS dan Cloudflare memerlukan generator/runtime khusus." };
   }
-  const stack = project?.plan?.recommendedStack || {};
+  const previousStack = project?.plan?.recommendedStack || {};
+  const stack = normalizeBuildStack(previousStack, row.target_hosting);
+  project.plan = project.plan || {};
+  project.plan.recommendedStack = stack;
+  project.plan.compatibility = checkHostingCompatibility(stack, row.target_hosting, {});
+  if (JSON.stringify(previousStack) !== JSON.stringify(stack)) {
+    await env.DB.prepare("UPDATE application_factory_projects SET plan_json = ? WHERE id = ?").bind(JSON.stringify(project), id).run();
+  }
   const runtime = clean(stack.runtime, 40).toLowerCase();
   const database = clean(stack.database, 40).toLowerCase();
   if (runtime !== "php" || !["mysql", "mariadb"].includes(database)) {
