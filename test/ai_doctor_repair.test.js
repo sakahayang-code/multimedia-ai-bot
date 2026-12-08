@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runCloudflareDoctor } from "../src/lib/ai_doctor.js";
-import { analyzeGitHubRepair } from "../src/lib/github_repair.js";
+import { analyzeGitHubRepair, createGitHubRepairPullRequest } from "../src/lib/github_repair.js";
 
 test("Cloudflare Doctor returns a structured read-only report", async () => {
   const report = await runCloudflareDoctor({
@@ -33,4 +33,16 @@ test("GitHub repair rejects deployment workflow paths", async () => {
   });
   assert.equal(result.ok, false);
   assert.match(result.error, /diizinkan/);
+});
+
+test("GitHub repair PR creation requires explicit administrator approval", async () => {
+  const result = await createGitHubRepairPullRequest({}, { approved: false, proposal: { patches: [] } });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Persetujuan admin/);
+});
+
+test("GitHub repair PR creation rejects empty or invalid proposals", async () => {
+  const result = await createGitHubRepairPullRequest({}, { approved: true, proposal: { patches: [] } });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Proposal tidak valid/);
 });
