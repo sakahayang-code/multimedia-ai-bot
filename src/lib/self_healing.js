@@ -411,6 +411,8 @@ export async function runSelfHealingScan(env, options = {}) {
   ];
   const results = await Promise.all(checks.map(([component, check]) => runWithRetry(component, check)));
   const now = Date.now();
+  await env.DB.prepare("UPDATE self_healing_approvals SET status='expired',decided_at_ms=?,result='Approval expired' WHERE status='pending' AND expires_at_ms<=?")
+    .bind(now, now).run().catch(() => {});
   const notifyCooldownMs = Math.max(10, Math.min(180, Number(options.notifyCooldownMinutes || 30))) * 60 * 1000;
   for (const result of results) {
     if (result.component === "cloudflare_d1" && result.status === "unhealthy") {
