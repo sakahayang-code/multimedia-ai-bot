@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkHostingCompatibility, createApplicationPlan, getApplicationFactoryCatalog, listApplicationProjects, getApplicationProject } from "../src/lib/application_factory.js";
+import { checkHostingCompatibility, createApplicationPlan, getApplicationFactoryCatalog, listApplicationProjects, getApplicationProject, normalizeBuildFiles, scanGeneratedApplication, buildApplicationProject, getApplicationBuild } from "../src/lib/application_factory.js";
 
 test("catalog exposes RumahWeb and gated deployment phases", () => {
   const c = getApplicationFactoryCatalog();
@@ -42,4 +42,60 @@ test("project listing clamps limit", async () => {
 test("project lookup returns not found", async () => {
   const env = { DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) } };
   assert.equal((await getApplicationProject(env, "missing")).ok, false);
+});
+
+
+test("build manifest accepts only safe allowlisted paths and required files", () => {
+  const files = [
+    { path: "index.php", content: "<?php echo 'ok';" },
+    { path: "README.md", content: "# App" },
+    { path: "database/schema.sql", content: "CREATE TABLE demo (id INT);" }
+  ];
+  assert.equal(normalizeBuildFiles(files).files.length, 3);
+});
+test("build manifest rejects path traversal", () => {
+  assert.throws(() => normalizeBuildFiles([
+    { path: "index.php", content: "x" },
+    { path: "README.md", content: "x" },
+    { path: "../secret.php", content: "x" },
+    { path: "database/schema.sql", content: "x" }
+  ]), /Path file tidak diizinkan/);
+});
+test("build manifest rejects dangerous PHP execution calls", () => {
+  assert.throws(() => normalizeBuildFiles([
+    { path: "index.php", content: "<?php system('whoami');" },
+    { path: "README.md", content: "# App" },
+    { path: "database/schema.sql", content: "CREATE TABLE demo (id INT);" }
+  ]), /fungsi berisiko/);
+});
+test("build manifest rejects possible embedded secrets", () => {
+  assert.throws(() => normalizeBuildFiles([
+    { path: "index.php", content: "<?php $api_key = 'abcdefghijklmno';" },
+    { path: "README.md", content: "# App" },
+    { path: "database/schema.sql", content: "CREATE TABLE demo (id INT);" }
+  ]), /kredensial tertanam/);
+});
+test("build manifest rejects duplicate paths and oversized bundles", () => {
+  assert.throws(() => normalizeBuildFiles([
+    { path: "index.php", content: "a" },
+    { path: "index.php", content: "b" },
+    { path: "README.md", content: "# App" },
+    { path: "database/schema.sql", content: "x" }
+  ]), /duplikat/);
+});
+test("generated app scanner returns explicit checks", () => {
+  const result = scanGeneratedApplication([{ path: "index.php", content: "<?php echo htmlspecialchars('x');" }]);
+  assert.equal(result.passed, true);
+  assert.ok(result.checks.includes("path_allowlist"));
+});
+test("build engine refuses projects outside supported cPanel target", async () => {
+  const env = { DB: { prepare: () => ({ bind: () => ({ first: async () => ({ id: "x", target_hosting: "vps", plan_json: JSON.stringify({ plan: {} }) }) }) }) } };
+  const result = await buildApplicationProject(env, "x");
+  assert.equal(result.ok, false);
+  assert.match(result.error, /hanya mendukung target PHP\/MySQL/);
+});
+test("build lookup reports when no source exists", async () => {
+  const env = { DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) } };
+  const result = await getApplicationBuild(env, "x");
+  assert.equal(result.ok, false);
 });
