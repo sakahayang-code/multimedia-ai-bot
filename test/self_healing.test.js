@@ -35,7 +35,7 @@ test("unknown AI action is downgraded to administrator review", () => {
     verification: "Cek ulang."
   }));
   assert.equal(result.action, "request_admin");
-  assert.equal(result.risk, "low");
+  assert.equal(result.risk, "high");
 });
 
 test("invalid AI output is rejected", () => {
