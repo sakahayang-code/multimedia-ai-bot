@@ -13,6 +13,9 @@ on:
       - "test/ai_doctor_repair.test.js"
       - "package.json"
       - ".github/workflows/self-healing-tests.yml"
+      - ".github/workflows/deploy.yml"
+      - "src/lib/admin_auth.js"
+      - "test/self_healing_security.test.js"
   push:
     branches: ["feature/ai-self-healing-termux-agent"]
     paths:
@@ -38,6 +41,7 @@ jobs:
           node-version: 22
       - name: Check Worker modules
         run: |
+          node --check src/lib/admin_auth.js
           node --check src/lib/self_healing.js
           node --check src/lib/ai_doctor.js
           node --check src/lib/github_repair.js
