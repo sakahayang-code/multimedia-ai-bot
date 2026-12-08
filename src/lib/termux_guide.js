@@ -1,8 +1,5 @@
 import { sendText } from "./telegram.js";
 
-const REPO_DIR = "$HOME/Multimediatama/multimedia-ai-bot";
-const AGENT_DIR = "${REPO_DIR}/local-agent";
-
 const SECTIONS = {
   install: {
     title: "📦 INSTALASI HP BARU",
