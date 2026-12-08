@@ -8167,7 +8167,7 @@ async function handleCallbackQuery(env, query) {
     }
     const [, decision, approvalId] = data.split(":");
     const result = await resolveSelfHealingApproval(env, approvalId, decision, rawUserId);
-    await answerCallback(env, query.id, result.ok ? (decision === "approve" ? "Disetujui; masuk antrean, belum dieksekusi." : "Usulan ditolak.") : result.error, !result.ok);
+    await answerCallback(env, query.id, result.ok ? (decision === "approve" ? "Disetujui; status eksekusi tercatat." : "Usulan ditolak.") : result.error, !result.ok);
     if (result.ok && chatId) {
       await sendText(env, chatId,
         (decision === "approve" ? "✅ Persetujuan dicatat." : "⛔ Usulan perbaikan ditolak.") +
