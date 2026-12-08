@@ -9,7 +9,7 @@ import {
 } from "./lib/self_healing.js";
 import { runCloudflareDoctor } from "./lib/ai_doctor.js";
 import { analyzeGitHubRepair, createGitHubRepairPullRequest } from "./lib/github_repair.js";
-import { getApplicationFactoryCatalog, createApplicationPlan, listApplicationProjects, getApplicationProject, renderApplicationFactoryPage } from "./lib/application_factory.js";
+import { getApplicationFactoryCatalog, createApplicationPlan, listApplicationProjects, getApplicationProject, buildApplicationProject, getApplicationBuild, renderApplicationFactoryPage } from "./lib/application_factory.js";
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status,
@@ -76,6 +76,19 @@ async function handleApplicationFactoryRequest(request, env, url) {
       owner: "admin"
     });
     return json(result, result.ok ? 200 : 400);
+  }
+  const buildRoute = url.pathname.match(/^\/admin\/api\/application-factory\/projects\/([a-f0-9-]{36})\/build$/i);
+  if (buildRoute && request.method === "POST") {
+    const now = Date.now();
+    const slot = await env.DB.prepare("INSERT INTO settings(key,value) VALUES('application_factory_build_ms',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(settings.value AS INTEGER) <= ? RETURNING value")
+      .bind(String(now), String(now - 120000)).first();
+    if (!slot) return json({ ok: false, error: "Build dibatasi satu kali per 120 detik." }, 429);
+    const result = await buildApplicationProject(env, buildRoute[1]);
+    return json(result, result.ok ? 200 : 400);
+  }
+  if (buildRoute && request.method === "GET") {
+    const result = await getApplicationBuild(env, buildRoute[1]);
+    return json(result, result.ok ? 200 : 404);
   }
   if (url.pathname === "/admin/api/application-factory/projects" && request.method === "GET") {
     return json(await listApplicationProjects(env, url.searchParams.get("limit")));
