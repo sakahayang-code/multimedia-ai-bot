@@ -1,7 +1,7 @@
 # AI Application Factory
 
 ## Status
-Tahap pertama menyediakan blueprint planner, pemeriksaan kompatibilitas hosting, penyimpanan proyek, dan halaman admin. Tahap kedua menambahkan generator source code PHP/MySQL untuk target cPanel dengan allowlist path, batas ukuran, pemeriksaan fungsi berisiko, dan penyimpanan source di D1. Ini belum generator universal dan belum melakukan upload/deployment, pembelian hosting, perubahan DNS, atau migrasi database pelanggan.
+Tahap pertama menyediakan blueprint planner, pemeriksaan kompatibilitas hosting, penyimpanan proyek, dan halaman admin. Tahap kedua menambahkan generator source code PHP/MySQL untuk target cPanel dengan allowlist path, batas ukuran, pemeriksaan fungsi berisiko, dan penyimpanan source di D1. Source code yang sudah lolos validasi dapat dikemas menjadi ZIP dan diunduh melalui halaman admin. Ini belum generator universal dan belum melakukan upload/deployment, pembelian hosting, perubahan DNS, atau migrasi database pelanggan.
 
 ## Admin
 Buka /admin/application-factory dengan autentikasi admin yang sama.
@@ -11,6 +11,7 @@ Buka /admin/application-factory dengan autentikasi admin yang sama.
 - GET /admin/api/application-factory/projects/:id
 - POST /admin/api/application-factory/projects/:id/build: generate source code (cPanel PHP/MySQL only)
 - GET /admin/api/application-factory/projects/:id/build: retrieve generated source
+- GET /admin/api/application-factory/projects/:id/package: download source as ZIP
 
 Contoh body:
 {
@@ -38,6 +39,6 @@ Jangan kirim kredensial hosting, token, atau API key. Hanya kapabilitas non-raha
 ## Milestone berikutnya
 1. Build engine dengan template terverifikasi dan AI code generation di workspace terisolasi.
 2. Test engine: unit/integration, static analysis, dependency audit, secret scanning.
-3. Package engine: ZIP, .env.example, migrations, README, installation wizard, checksum.
+3. Improve package engine with release manifest, checksums, installation wizard, and ZIP integrity verification.
 4. Deployment adapters: cPanel package, provider APIs bila tersedia, VPS SSH, Cloudflare.
 5. Health checks, backup/rollback, dan update manager.
