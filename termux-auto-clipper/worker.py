@@ -119,6 +119,12 @@ def upload_clip(job_id, path, title, reason):
     if not result.get("ok"):
         raise RuntimeError(result.get("error","Pengiriman klip gagal."))
 
+def finish_job(job_id):
+    payload = json.dumps({"jobId":job_id}).encode()
+    result = request_json(WORKER_URL + "/api/clipper/agent/finish","POST",payload,{"Authorization":"Bearer "+AGENT_TOKEN,"Content-Type":"application/json"},timeout=30)
+    if not result.get("completed"):
+        raise RuntimeError("Worker tidak dapat menandai pekerjaan selesai.")
+
 def report_failure(job_id, error):
     payload = json.dumps({"jobId":job_id,"error":str(error)[:450]}).encode()
     request_json(WORKER_URL + "/api/clipper/agent/fail","POST",payload,{"Authorization":"Bearer "+AGENT_TOKEN,"Content-Type":"application/json"},timeout=30)
@@ -131,6 +137,7 @@ def process(job):
         for index, clip in enumerate(clips, 1):
             output = render_clip(source, clip, index, folder)
             upload_clip(job["id"], output, clip["title"], clip["reason"])
+        finish_job(job["id"])
         print(f"Job {job['id']} selesai: {len(clips)} klip.")
 
 def main():
