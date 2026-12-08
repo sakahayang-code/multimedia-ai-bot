@@ -78,7 +78,9 @@ The second implementation phase adds two administrator-only, read-only workflows
 - Requires a configured GitHub token and an issue description plus 1–3 explicitly named source/test/docs/workflow files.
 - Reads only from the configured repair base branch (default: `feature/ai-self-healing-termux-agent`).
 - Gemini returns a structured proposal containing complete candidate file contents, test suggestions, and risk. Paths must match the supplied allowlist; traversal and secret-like paths are rejected; each file is size-bounded.
-- **Proposal-only:** no branch, commit, Pull Request, merge, or deployment is created by this endpoint. A separate owner-approved executor and CI gate are required before applying any proposal.
+- Analysis is proposal-only. A separate admin-only route, `POST /admin/api/self-healing/github-repair/create-pr`, accepts a reviewed proposal only when the authenticated administrator sends `approved: true`.
+- The PR executor revalidates every target path, patch size, file SHA (to reject stale proposals), creates a dedicated `ai-repair/*` branch from the configured repair base branch, writes Git blobs/tree/commit, and opens a Pull Request targeting that repair base branch.
+- The executor never writes to `main`, never merges, and never deploys. The owner reviews the resulting PR and CI before any merge. A best-effort D1 audit record stores the branch and PR URL.
 - GitHub token and file contents are not included in the response except for file paths and blob SHAs.
 
-These routes are intentionally diagnostic/proposal-only. The existing open PR remains the only delivery channel for reviewed implementation changes. No production action is enabled by this phase.
+Cloudflare Doctor remains diagnostic-only. GitHub Repair can create an isolated branch and Pull Request only after a separate authenticated administrator action with explicit `approved: true`. No merge or production deployment is enabled by this phase.
