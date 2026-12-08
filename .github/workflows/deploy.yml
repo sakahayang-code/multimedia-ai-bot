@@ -1,11 +1,14 @@
 name: Deploy Multimediatama Ai Bot
 on:
-  push:
-    branches: [main]
+  # Production deployment is deliberately manual. Merging a PR into main
+  # must never deploy or apply remote D1 migrations automatically.
   workflow_dispatch:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    # Configure the "production" GitHub Environment with required reviewers.
+    # The job will pause for approval when that protection rule is enabled.
+    environment: production
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
