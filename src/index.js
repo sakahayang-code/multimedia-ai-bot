@@ -19003,16 +19003,16 @@ async function loadSelfHealingStatus() {
     const checks = data.checks || data.health_checks || [];
     shList("shChecks", checks, "Belum ada hasil pemeriksaan.", x =>
       (x.component || x.name || "Komponen") + " — " + (x.status || x.state || "unknown") +
-      (x.message ? ": " + x.message : ""));
+      (x.detail ? ": " + x.detail : ""));
     shList("shIncidents", data.incidents || [], "Belum ada insiden tercatat.", x =>
       (x.component || "Insiden") + " — " + (x.status || x.state || "unknown") +
-      (x.summary || x.message ? ": " + (x.summary || x.message) : "") +
-      (x.created_at ? " • " + shDate(x.created_at) : ""));
+      (x.ai_summary || x.ai_cause ? ": " + (x.ai_summary || x.ai_cause) : "") +
+      (x.last_seen_ms ? " • " + shDate(x.last_seen_ms) : ""));
     const actionRows = [...(data.actions || []), ...(data.approvals || [])];
     shList("shActions", actionRows, "Belum ada tindakan atau persetujuan.", x =>
       (x.action_id || x.action || x.component || "Tindakan") + " — " +
       (x.status || x.state || "pending") + (x.risk ? " • Risiko: " + x.risk : "") +
-      (x.created_at ? " • " + shDate(x.created_at) : ""));
+      (x.created_at_ms || x.requested_at_ms ? " • " + shDate(x.created_at_ms || x.requested_at_ms) : ""));
     const message = document.getElementById("shMessage");
     if (message) message.textContent = "Status berhasil diperbarui • " + new Date().toLocaleTimeString("id-ID");
   } catch (error) {
