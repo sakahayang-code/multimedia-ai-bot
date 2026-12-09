@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getTelegramVideoMedia, handleAutoClipperTelegramWebhook, hasValidTelegramWebhookSecret } from "../src/lib/auto_clipper.js";
+import { getTelegramVideoMedia, handleAutoClipperTelegramWebhook, hasValidTelegramWebhookSecret, mergeAutoClipperCommands } from "../src/lib/auto_clipper.js";
 
 const SECRET = "test-webhook-secret-32-characters";
 
@@ -211,6 +211,96 @@ test("clipcancel rejects malformed or missing job IDs", async () => {
   }
 });
 
+
+
+test("Auto Clipper command merge preserves existing commands and adds its commands", () => {
+  const commands = mergeAutoClipperCommands([
+    { command: "start", description: "Mulai bot" },
+    { command: "help", description: "Bantuan utama" },
+    { command: "clip", description: "Deskripsi lama" }
+  ]);
+  assert.deepEqual(commands.slice(0, 2), [
+    { command: "start", description: "Mulai bot" },
+    { command: "help", description: "Bantuan utama" }
+  ]);
+  assert.equal(commands.find(item => item.command === "clip").description, "Buat klip otomatis dari video atau YouTube");
+  assert.ok(commands.some(item => item.command === "clipstatus"));
+  assert.ok(commands.some(item => item.command === "clipcancel"));
+  assert.ok(commands.some(item => item.command === "clipretry"));
+  assert.ok(commands.some(item => item.command === "cliphelp"));
+});
+
+test("Auto Clipper command merge rejects a command list exceeding Telegram's limit", () => {
+  const existing = Array.from({ length: 100 }, (_, index) => ({
+    command: `cmd${index}`,
+    description: "Perintah"
+  }));
+  assert.throws(() => mergeAutoClipperCommands(existing), /batas 100 perintah/);
+});
+
+test("clipmenu is restricted to configured administrators", async () => {
+  const { env } = mockEnv([]);
+  env.ADMIN_TELEGRAM_IDS = "999";
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async url => {
+    calls.push(String(url));
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 105 } }), {
+      status: 200, headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    const update = { message: { chat: { id: 123 }, from: { id: 456 }, text: "/clipmenu" } };
+    const response = await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
+    assert.equal(response.status, 200);
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].endsWith("/sendMessage"));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("clipmenu merges existing Telegram commands before registering Auto Clipper commands", async () => {
+  const { env } = mockEnv([]);
+  env.ADMIN_TELEGRAM_IDS = "456,789";
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  let sentText = "";
+  globalThis.fetch = async (url, options) => {
+    const method = String(url).split("/").pop();
+    const payload = JSON.parse(options.body);
+    calls.push({ method, payload });
+    let result = true;
+    if (method === "getMyCommands") {
+      result = [
+        { command: "start", description: "Mulai bot" },
+        { command: "help", description: "Bantuan utama" }
+      ];
+    } else if (method === "sendMessage") {
+      sentText = payload.text;
+      result = { message_id: 106 };
+    }
+    return new Response(JSON.stringify({ ok: true, result }), {
+      status: 200, headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    const update = { message: { chat: { id: 123 }, from: { id: 456 }, text: "/clipmenu" } };
+    const response = await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
+    assert.equal(response.status, 200);
+    const registration = calls.find(item => item.method === "setMyCommands");
+    assert.ok(registration);
+    assert.deepEqual(registration.payload.scope, { type: "all_private_chats" });
+    assert.ok(registration.payload.commands.some(item => item.command === "start"));
+    assert.ok(registration.payload.commands.some(item => item.command === "help"));
+    for (const command of ["clip", "clipstatus", "clipcancel", "clipretry", "cliphelp"]) {
+      assert.ok(registration.payload.commands.some(item => item.command === command));
+    }
+    assert.match(sentText, /berhasil diperbarui/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test("cliphelp returns the supported Auto Clipper commands", async () => {
   const { env } = mockEnv([]);
