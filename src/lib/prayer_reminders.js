@@ -50,7 +50,7 @@ async function ensureTable(env) {
     latitude REAL NOT NULL, longitude REAL NOT NULL, timezone TEXT NOT NULL DEFAULT 'Asia/Jakarta',
     method INTEGER NOT NULL DEFAULT 20, school INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1,
     prayer_date TEXT, prayer_times_json TEXT, sent_json TEXT NOT NULL DEFAULT '{}',
-    last_attempt_key TEXT, last_attempt_at TEXT, last_status TEXT, last_error TEXT,
+    last_attempt_key TEXT, last_attempt_at TEXT, last_status TEXT, last_error TEXT, last_processed_at TEXT,
     created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   )`).run();
@@ -124,12 +124,14 @@ export async function handlePrayerReminderInput(env, chatId, userId, rawText) {
   const phone = normalizePhone(rawPhone), lat = Number(rawLat), lon = Number(rawLon), method = Number(rawMethod), school = Number(rawSchool);
   if (!name || name.length > 80) { await sendText(env, chatId, "Nama wajib diisi (maksimal 80 karakter)."); return false; }
   if (!/^\d{10,15}$/.test(phone)) { await sendText(env, chatId, "Nomor WhatsApp tidak valid."); return false; }
-  if (!/^\d{5,15}$/.test(telegramId)) { await sendText(env, chatId, "Telegram Chat ID harus berupa ID akun pribadi 5–15 digit. Grup tidak didukung."); return false; }
+  if (!/^\d{1,20}$/.test(telegramId) || /^0+$/.test(telegramId)) { await sendText(env, chatId, "Telegram Chat ID harus berupa ID akun pribadi berupa angka positif. Grup tidak didukung."); return false; }
   if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) { await sendText(env, chatId, "Koordinat latitude/longitude tidak valid."); return false; }
   if (!TIMEZONES.has(timezone)) { await sendText(env, chatId, "Zona waktu harus Asia/Jakarta, Asia/Makassar, atau Asia/Jayapura."); return false; }
+  if (!isCoordinateTimezoneCompatible(lat, lon, timezone)) { await sendText(env, chatId, "Koordinat harus berada di wilayah Indonesia dan sesuai dengan zona waktu yang dipilih."); return false; }
   if (!Number.isInteger(method) || method < 0 || method > 23 || ![0, 1].includes(school)) { await sendText(env, chatId, "Metode harus angka 0–23 dan mazhab 0 (Syafi'i) atau 1 (Hanafi)."); return false; }
   await ensureTable(env);
-  const id = "pr_" + Date.now().toString(36);
+  const randomSuffix = Math.floor(Math.random() * 0x100000).toString(36).padStart(4, "0");
+  const id = "pr_" + Date.now().toString(36) + randomSuffix;
   await env.DB.prepare("INSERT INTO prayer_reminders(id,name,phone,telegram_chat_id,latitude,longitude,timezone,method,school,created_by) VALUES(?,?,?,?,?,?,?,?,?,?)")
     .bind(id, name, phone, telegramId, lat, lon, timezone, method, school, String(userId)).run();
   await sendText(env, chatId, "✅ Penerima tersimpan.\nID: " + id + "\nNama: " + name + "\nWA: +" + phone + "\nTelegram: " + telegramId + "\nLokasi: " + lat + ", " + lon + "\nZona waktu: " + timezone + "\nMetode: " + method + " • Mazhab: " + (school === 1 ? "Hanafi" : "Syafi'i") + "\n\nJadwal lima waktu dihitung otomatis setiap hari.", { reply_markup: keyboard() });
@@ -186,7 +188,7 @@ async function getPrayerTimes(env, row, dateInfo) {
 export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs = Date.now() } = {}) {
   if (!env?.DB || typeof sendWaFn !== "function" || typeof sendTelegramFn !== "function") return { checked: 0, attempted: 0, sent: 0, failed: 0 };
   await ensureTable(env);
-  const q = await env.DB.prepare("SELECT * FROM prayer_reminders WHERE is_active=1 ORDER BY id ASC").all();
+  const q = await env.DB.prepare("SELECT * FROM prayer_reminders WHERE is_active=1 ORDER BY COALESCE(last_processed_at, '') ASC, id ASC LIMIT " + MAX_RECIPIENTS_PER_CRON).all();
   let attempted = 0, sent = 0, failed = 0;
   for (const row of q.results || []) {
     try {
