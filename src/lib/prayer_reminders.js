@@ -180,6 +180,7 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
       const timings = await getPrayerTimes(env, row, dateInfo);
       let delivery;
       try { delivery = JSON.parse(row.sent_json || "{}"); } catch { delivery = {}; }
+      for (const oldDate of Object.keys(delivery)) if (oldDate !== dateInfo.date) delete delivery[oldDate];
       const todayState = delivery[dateInfo.date] || {};
       for (const prayer of PRAYERS) {
         if (dateInfo.minute < timings[prayer.key]) continue;
@@ -194,12 +195,24 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
         const message = prayer.icon + " Waktu Sholat " + prayer.label + "\n\nAssalamu'alaikum " + row.name + ". Waktu " + prayer.label + " telah tiba.\n\n📍 Lokasi: " + row.latitude + ", " + row.longitude + "\n🕒 Jadwal: " + hour + ":" + minute + " (" + row.timezone.replace("Asia/", "") + ")\n\nMari tunaikan sholat tepat waktu. Semoga Allah menerima ibadah kita.";
         const errors = [];
         if (!current.wa) {
-          try { const result = await sendWaFn(row.phone, message); if (result === false) throw new Error("Gateway menolak pengiriman"); current.wa = true; }
-          catch (error) { errors.push("WhatsApp: " + String(error?.message || error).slice(0, 180)); }
+          try {
+            const result = await sendWaFn(row.phone, message);
+            if (result === false) throw new Error("Gateway menolak pengiriman");
+            current.wa = true;
+            todayState[prayer.key] = current;
+            delivery[dateInfo.date] = todayState;
+            await env.DB.prepare("UPDATE prayer_reminders SET sent_json=? WHERE id=?").bind(JSON.stringify(delivery), row.id).run();
+          } catch (error) { errors.push("WhatsApp: " + String(error?.message || error).slice(0, 180)); }
         }
         if (!current.telegram) {
-          try { const result = await sendTelegramFn(row.telegram_chat_id, message); if (result === false) throw new Error("Telegram menolak pengiriman"); current.telegram = true; }
-          catch (error) { errors.push("Telegram: " + String(error?.message || error).slice(0, 180)); }
+          try {
+            const result = await sendTelegramFn(row.telegram_chat_id, message);
+            if (result === false) throw new Error("Telegram menolak pengiriman");
+            current.telegram = true;
+            todayState[prayer.key] = current;
+            delivery[dateInfo.date] = todayState;
+            await env.DB.prepare("UPDATE prayer_reminders SET sent_json=? WHERE id=?").bind(JSON.stringify(delivery), row.id).run();
+          } catch (error) { errors.push("Telegram: " + String(error?.message || error).slice(0, 180)); }
         }
         todayState[prayer.key] = current;
         delivery[dateInfo.date] = todayState;
