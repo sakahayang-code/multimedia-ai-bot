@@ -276,3 +276,57 @@ test("clip enqueue uses a single conditional insert to enforce the active limit"
     globalThis.fetch = originalFetch;
   }
 });
+
+
+test("clipretry re-enqueues a failed job owned by the requesting user and chat", async () => {
+  const rows = [{
+    id: "12345678-aaaa-bbbb-cccc-123456789abc",
+    status: "failed",
+    source_type: "youtube",
+    source_value: "https://youtu.be/original-video"
+  }];
+  const { env, calls } = mockEnv(rows);
+  const originalFetch = globalThis.fetch;
+  let sentText = "";
+  globalThis.fetch = async (_url, options) => {
+    sentText = JSON.parse(options.body).text;
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 107 } }), {
+      status: 200, headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    const update = { message: { chat: { id: 123 }, from: { id: 456 }, text: "/clipretry 12345678" } };
+    const response = await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
+    assert.equal(response.status, 200);
+    assert.match(sentText, /berhasil diantrekan ulang/);
+    assert.match(sentText, /ID baru:/);
+    assert.ok(calls.some(sql => /SELECT id,status,source_type,source_value FROM auto_clipper_jobs WHERE id LIKE/.test(sql)));
+    assert.ok(calls.some(sql => sql.includes("INSERT INTO auto_clipper_jobs") && sql.includes("COUNT(*)")));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("clipretry refuses a job that is not failed", async () => {
+  const { env } = mockEnv([{
+    id: "12345678-aaaa-bbbb-cccc-123456789abc",
+    status: "completed",
+    source_type: "youtube",
+    source_value: "https://youtu.be/original-video"
+  }]);
+  const originalFetch = globalThis.fetch;
+  let sentText = "";
+  globalThis.fetch = async (_url, options) => {
+    sentText = JSON.parse(options.body).text;
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 108 } }), {
+      status: 200, headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    const update = { message: { chat: { id: 123 }, from: { id: 456 }, text: "/clipretry 12345678" } };
+    await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
+    assert.match(sentText, /Hanya pekerjaan berstatus gagal/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
