@@ -4,9 +4,11 @@ on:
   pull_request:
     branches:
       - main
+      - feat/automatic-prayer-reminders
   push:
     branches:
       - main
+      - feat/automatic-prayer-reminders
 
 permissions:
   contents: read
