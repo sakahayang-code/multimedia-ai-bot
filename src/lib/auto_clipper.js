@@ -74,6 +74,26 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
   const userId = message.from.id;
   const text = String(message.text || message.caption || "").trim();
 
+  if (/^\/clipstatus(?:@\\w+)?(?:\\s|$)/i.test(text)) {
+    const result = await env.DB.prepare(
+      "SELECT id,status FROM auto_clipper_jobs WHERE user_id=? AND chat_id=? ORDER BY created_at DESC LIMIT 5"
+    ).bind(String(userId), String(chatId)).all();
+    const jobs = Array.isArray(result?.results) ? result.results : [];
+    if (!jobs.length) {
+      await sendText(env, chatId, "Belum ada pekerjaan Auto Clipper. Kirim /clip diikuti link YouTube atau kirim /clip lalu unggah video.");
+    } else {
+      const labels = {
+        queued: "Menunggu antrean",
+        processing: "Sedang diproses",
+        completed: "Selesai",
+        failed: "Gagal"
+      };
+      const lines = jobs.map(job => `• ${String(job.id).slice(0, 8)} — ${labels[job.status] || "Status tidak dikenal"}`);
+      await sendText(env, chatId, "📋 Status 5 pekerjaan Auto Clipper terakhir:\\n" + lines.join("\\n"));
+    }
+    return json({ ok: true, autoClipper: true, command: "clipstatus" });
+  }
+
   if (/^\/clip(?:@\w+)?(?:\s|$)/i.test(text)) {
     const arg = text.replace(/^\/clip(?:@\w+)?\s*/i, "").trim();
     if (arg) {
