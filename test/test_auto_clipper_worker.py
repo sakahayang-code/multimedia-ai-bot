@@ -38,10 +38,25 @@ class NetworkRetryTests(unittest.TestCase):
 
         with patch.object(WORKER.urllib.request, "urlopen", side_effect=fake_urlopen), \
              patch.object(WORKER.time, "sleep") as sleep:
-            with self.assertRaises(WORKER.urllib.error.HTTPError):
+            with self.assertRaises(RuntimeError) as raised:
                 WORKER.request_json("https://example.test/api")
+        self.assertIn("HTTP 400 pada https://example.test/api", str(raised.exception))
         self.assertEqual(len(calls), 1)
         sleep.assert_not_called()
+
+    def test_http_error_redacts_query_and_telegram_token(self):
+        error = WORKER.urllib.error.HTTPError(
+            "https://example.test/api?key=secret", 404, "Not Found", {},
+            __import__("io").BytesIO(b'{"error":"bad key=secret"}')
+        )
+        with patch.object(WORKER, "GEMINI_KEY", "secret"):
+            message = str(WORKER._format_http_error(
+                error, "https://api.telegram.org/file/bot12345:SECRET/file.mp4"
+            ))
+        self.assertIn("HTTP 404", message)
+        self.assertIn("https://api.telegram.org/file/bot[REDACTED]/file.mp4", message)
+        self.assertNotIn("SECRET", message)
+        self.assertNotIn("key=secret", message)
 
     def test_request_json_retries_temporary_network_error(self):
         calls = []
