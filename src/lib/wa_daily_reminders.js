@@ -99,7 +99,7 @@ export async function handleWaDailyReminderCallback(env, query, chatId, admin) {
   await ensureTable(env);
   if (d === "wa_daily_menu") {
     await answerCallback(env, query.id);
-    await sendText(env, chatId, "🔔 *Pengingat WhatsApp Harian*\\n\\nAtur pesan otomatis yang dikirim setiap hari ke masing-masing kontak sesuai tujuan dan jadwal.\\n\\nPilih tindakan berikut:", { parse_mode: "Markdown", reply_markup: kb() });
+    await sendText(env, chatId, "🔔 *Pengingat WhatsApp Harian*\n\nAtur pesan otomatis yang dikirim setiap hari ke masing-masing kontak sesuai tujuan dan jadwal.\n\nPilih tindakan berikut:", { parse_mode: "Markdown", reply_markup: kb() });
     return true;
   }
   if (d === "wa_daily_add") {
