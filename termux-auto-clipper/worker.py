@@ -10,7 +10,7 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 POLL_SECONDS = max(3, int(os.environ.get("CLIPPER_POLL_SECONDS", "8")))
 MAX_CLIPS = 8
 MAX_CLIP_SECONDS = 60
-MAX_AUDIO_BYTES = 18 * 1024 * 1024
+MAX_AUDIO_BYTES = 14 * 1024 * 1024
 
 def run(args, timeout=3600):
     return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout)
@@ -53,7 +53,7 @@ def analyze_with_gemini(video, duration, folder):
     run(["ffmpeg", "-y", "-i", video, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", audio], timeout=900)
     size = os.path.getsize(audio)
     if size > MAX_AUDIO_BYTES:
-        raise RuntimeError("Audio analisis melebihi 18 MB. Gunakan video yang lebih pendek.")
+        raise RuntimeError("Audio analisis melebihi 14 MiB agar payload Base64 tetap berada di bawah batas inline request Gemini. Gunakan video yang lebih pendek.")
     encoded = base64.b64encode(open(audio, "rb").read()).decode("ascii")
     prompt = (
         "Dengarkan audio berbahasa Indonesia atau bahasa lain berikut dan pilih momen terbaik untuk video pendek. "
