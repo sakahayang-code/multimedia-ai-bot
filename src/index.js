@@ -5996,6 +5996,7 @@ async function sendAdminWhatsAppMenu(env, chatId) {
 
   const commonRows = [
     [{ text: "🎯 AI Radar & Filter WA", callback_data: "menu_wa_radar" }],
+    [{ text: "🔔 Pengingat WhatsApp Harian", callback_data: "wa_daily_menu" }],
     [
       { text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" },
       { text: "🔐 Izin Dokumen", callback_data: "wa_doc_access_menu" }

@@ -10,7 +10,10 @@ function phoneNumber(raw) {
   return n;
 }
 function kb() {
-  return { inline_keyboard: [[{ text: "➕ Tambah Pengingat", callback_data: "wa_daily_add" }, { text: "📋 Daftar", callback_data: "wa_daily_list" }]] };
+  return { inline_keyboard: [
+    [{ text: "➕ Tambah Pengingat", callback_data: "wa_daily_add" }, { text: "📋 Daftar", callback_data: "wa_daily_list" }],
+    [{ text: "📱 Kembali ke Kelola WhatsApp", callback_data: "menu_whatsapp" }]
+  ] };
 }
 async function list(env, chatId) {
   await ensureTable(env);
@@ -94,6 +97,11 @@ export async function handleWaDailyReminderCallback(env, query, chatId, admin) {
   if (!d.startsWith("wa_daily_")) return false;
   if (!admin) { await answerCallback(env, query.id, "Khusus administrator.", true); return true; }
   await ensureTable(env);
+  if (d === "wa_daily_menu") {
+    await answerCallback(env, query.id);
+    await sendText(env, chatId, "🔔 *Pengingat WhatsApp Harian*\n\nAtur pesan otomatis yang dikirim setiap hari ke masing-masing kontak sesuai tujuan dan jadwal.\n\nPilih tindakan berikut:", { parse_mode: "Markdown", reply_markup: kb() });
+    return true;
+  }
   if (d === "wa_daily_add") {
     const uid = String(query?.from?.id || chatId);
     await env.DB.prepare("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind("admin_state_" + uid, "awaiting_wa_daily_add").run();
