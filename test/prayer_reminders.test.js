@@ -94,30 +94,32 @@ class FakePrayerD1 {
   constructor(row) { this.row = { ...row }; this.claimedKey = null; }
   prepare(sql) {
     let values = [];
-    return {
-      bind: (...args) => { values = args; return this; },
+    const db = this;
+    const statement = {
+      bind(...args) { values = args; return statement; },
       run: async () => {
         if (sql.includes("last_attempt_key=?") && sql.includes("last_status='sending'")) {
           const [key] = values;
-          if (this.claimedKey === key) return { meta: { changes: 0 } };
-          this.claimedKey = key;
-          this.row.last_attempt_key = key;
+          if (db.claimedKey === key) return { meta: { changes: 0 } };
+          db.claimedKey = key;
+          db.row.last_attempt_key = key;
           return { meta: { changes: 1 } };
         }
         if (sql.includes("SET sent_json=?")) {
-          this.row.sent_json = values[0];
-          this.row.last_status = values[1];
+          db.row.sent_json = values[0];
+          db.row.last_status = values[1];
           return { meta: { changes: 1 } };
         }
         if (sql.includes("last_processed_seq=")) {
-          this.row.last_processed_seq = (this.row.last_processed_seq || 0) + 1;
+          db.row.last_processed_seq = (db.row.last_processed_seq || 0) + 1;
           return { meta: { changes: 1 } };
         }
         return { meta: { changes: 0 } };
       },
-      all: async () => ({ results: [this.row] }),
-      first: async () => this.row
+      all: async () => ({ results: [db.row] }),
+      first: async () => db.row
     };
+    return statement;
   }
 }
 
