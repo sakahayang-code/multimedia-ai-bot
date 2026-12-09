@@ -145,7 +145,7 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
       "• /clip — mulai lalu kirim video Telegram (maks. 20 MB).\n" +
       "• /clip LINK_YOUTUBE — antrekan video YouTube.\n" +
       "• /clipstatus — lihat 5 pekerjaan terakhir.\n" +
-      "• /clipmenu — perbarui menu perintah Telegram (khusus admin).\\n" +
+      "• /clipmenu — perbarui menu perintah Telegram (khusus admin).\n" +
       "• /clipretry ID — antrekan ulang pekerjaan yang gagal.\n" +
       "• /clipcancel ID — batalkan pekerjaan yang masih menunggu.\n\n" +
       "Gunakan ID minimal 8 karakter dari /clipstatus. Pekerjaan yang sudah diproses tidak dapat dibatalkan. Worker Termux harus aktif agar antrean diproses."
