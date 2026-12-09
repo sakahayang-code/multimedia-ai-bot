@@ -74,7 +74,7 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
   const userId = message.from.id;
   const text = String(message.text || message.caption || "").trim();
 
-  if (/^\/clipstatus(?:@\\w+)?(?:\\s|$)/i.test(text)) {
+  if (/^\/clipstatus(?:@\w+)?(?:\s|$)/i.test(text)) {
     const result = await env.DB.prepare(
       "SELECT id,status FROM auto_clipper_jobs WHERE user_id=? AND chat_id=? ORDER BY created_at DESC LIMIT 5"
     ).bind(String(userId), String(chatId)).all();
@@ -89,7 +89,7 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
         failed: "Gagal"
       };
       const lines = jobs.map(job => `• ${String(job.id).slice(0, 8)} — ${labels[job.status] || "Status tidak dikenal"}`);
-      await sendText(env, chatId, "📋 Status 5 pekerjaan Auto Clipper terakhir:\\n" + lines.join("\\n"));
+      await sendText(env, chatId, "📋 Status 5 pekerjaan Auto Clipper terakhir:\n" + lines.join("\n"));
     }
     return json({ ok: true, autoClipper: true, command: "clipstatus" });
   }
