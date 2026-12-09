@@ -46,7 +46,7 @@ export function getLocalDateParts(nowMs = Date.now(), timeZone = "Asia/Jakarta")
 export function parsePrayerTimings(raw) {
   const result = {};
   for (const prayer of PRAYERS) {
-    const match = String(raw?.[prayer.key] || "").match(/^(\d{1,2}):(\d{2})/);
+    const match = String(raw?.[prayer.key] || "").match(/^(\d{1,2}):(\d{2})(?=\s|$)/);
     if (!match) throw new Error("Jadwal " + prayer.label + " tidak valid.");
     const hour = Number(match[1]), minute = Number(match[2]);
     if (hour > 23 || minute > 59) throw new Error("Jam " + prayer.label + " di luar rentang.");
