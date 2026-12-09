@@ -232,8 +232,8 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
         // "unknown" means the gateway call may have succeeded but its response
         // was lost. Never resend automatically: that would create duplicates.
         const current = {
-          wa: previous.wa === true ? true : (previous.wa === "unknown" || previous.wa === "pending" ? previous.wa : false),
-          telegram: previous.telegram === true ? true : (previous.telegram === "unknown" || previous.telegram === "pending" ? previous.telegram : false)
+          wa: previous.wa === true ? true : (previous.wa === "unknown" || previous.wa === "pending" || previous.wa === "skipped" ? previous.wa : false),
+          telegram: previous.telegram === true ? true : (previous.telegram === "unknown" || previous.telegram === "pending" || previous.telegram === "skipped" ? previous.telegram : false)
         };
         if ([true, "skipped"].includes(current.wa) && [true, "skipped"].includes(current.telegram)) continue;
         if (!isPrayerReminderDue(dateInfo.minute, timings[prayer.key])) {
