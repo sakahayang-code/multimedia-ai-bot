@@ -3,6 +3,26 @@ import { telegram, sendText, sendVideo } from "./telegram.js";
 const MAX_TELEGRAM_UPLOAD = 20 * 1024 * 1024;
 const JOB_TTL_MS = 6 * 60 * 60 * 1000;
 
+const AUTO_CLIPPER_COMMANDS = [
+  { command: "clip", description: "Buat klip otomatis dari video atau YouTube" },
+  { command: "clipstatus", description: "Lihat status pekerjaan Auto Clipper" },
+  { command: "clipcancel", description: "Batalkan pekerjaan yang masih menunggu" },
+  { command: "clipretry", description: "Ulangi pekerjaan Auto Clipper yang gagal" },
+  { command: "cliphelp", description: "Panduan penggunaan AI Auto Clipper" }
+];
+
+export function mergeAutoClipperCommands(existing = []) {
+  const commands = new Map();
+  for (const item of Array.isArray(existing) ? existing : []) {
+    if (item && /^[a-z0-9_]{1,32}$/.test(String(item.command || "")) && typeof item.description === "string") {
+      commands.set(item.command, { command: item.command, description: item.description });
+    }
+  }
+  for (const item of AUTO_CLIPPER_COMMANDS) commands.set(item.command, item);
+  if (commands.size > 100) throw new Error("Menu perintah Telegram sudah mencapai batas 100 perintah.");
+  return [...commands.values()];
+}
+
 async function ensureClipperTables(env) {
   await env.DB.prepare(`
     CREATE TABLE IF NOT EXISTS auto_clipper_jobs (
@@ -99,12 +119,33 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
   const userId = message.from.id;
   const text = String(message.text || message.caption || "").trim();
 
+  if (/^\/clipmenu(?:@\w+)?(?:\s|$)/i.test(text)) {
+    const adminIds = String(env.ADMIN_TELEGRAM_IDS || "").split(",").map(value => value.trim()).filter(Boolean);
+    if (!adminIds.includes(String(userId))) {
+      await sendText(env, chatId, "Perintah /clipmenu hanya dapat dijalankan oleh administrator bot.");
+      return json({ ok: true, autoClipper: true, command: "clipmenu", denied: true });
+    }
+    try {
+      const scope = { type: "all_private_chats" };
+      const existing = await telegram(env, "getMyCommands", { scope });
+      const commands = mergeAutoClipperCommands(existing);
+      await telegram(env, "setMyCommands", { scope, commands });
+      await sendText(env, chatId, "✅ Menu perintah Telegram berhasil diperbarui. Buka daftar perintah (ikon /) untuk melihat menu Auto Clipper.");
+      return json({ ok: true, autoClipper: true, command: "clipmenu", count: commands.length });
+    } catch (error) {
+      console.error("Gagal memperbarui menu perintah Auto Clipper:", error?.message || error);
+      await sendText(env, chatId, "⚠️ Menu perintah belum berhasil diperbarui. Silakan coba lagi beberapa saat nanti.");
+      return json({ ok: false, autoClipper: true, command: "clipmenu" }, 502);
+    }
+  }
+
   if (/^\/cliphelp(?:@\w+)?(?:\s|$)/i.test(text)) {
     await sendText(env, chatId,
       "🎬 Panduan AI Auto Clipper\n\n" +
       "• /clip — mulai lalu kirim video Telegram (maks. 20 MB).\n" +
       "• /clip LINK_YOUTUBE — antrekan video YouTube.\n" +
       "• /clipstatus — lihat 5 pekerjaan terakhir.\n" +
+      "• /clipmenu — perbarui menu perintah Telegram (khusus admin).\n" +
       "• /clipretry ID — antrekan ulang pekerjaan yang gagal.\n" +
       "• /clipcancel ID — batalkan pekerjaan yang masih menunggu.\n\n" +
       "Gunakan ID minimal 8 karakter dari /clipstatus. Pekerjaan yang sudah diproses tidak dapat dibatalkan. Worker Termux harus aktif agar antrean diproses."

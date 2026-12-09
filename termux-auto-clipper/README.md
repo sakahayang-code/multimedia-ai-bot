@@ -69,6 +69,14 @@ Lalu jalankan python worker.py.
 6. FFmpeg membuat video vertikal 9:16 dan membakar teks subtitle yang dihasilkan AI.
 7. Setiap klip dikirim kembali ke chat Telegram.
 
+Untuk menampilkan perintah Auto Clipper di menu Telegram:
+1. Pastikan ID Telegram administrator sudah tercantum pada Worker variable `ADMIN_TELEGRAM_IDS` (pisahkan beberapa ID dengan koma).
+2. Setelah Worker versi terbaru di-deploy, kirim `/clipmenu` sekali dari akun administrator.
+3. Bot membaca daftar perintah Telegram yang sudah ada, mempertahankannya, lalu menambahkan atau memperbarui `/clip`, `/clipstatus`, `/clipcancel`, `/clipretry`, dan `/cliphelp` pada menu semua chat pribadi.
+4. Buka ikon `/` di Telegram untuk memilih perintah. Jika menu belum terlihat, tutup lalu buka kembali chat atau ketik `/clipmenu` lagi.
+
+Perintah `/clipmenu` hanya untuk administrator. Pendaftaran menu tidak berjalan otomatis saat setiap pesan masuk dan tidak mengubah webhook.
+
 Gunakan /cliphelp di Telegram untuk melihat daftar perintah Auto Clipper.
 
 ## Persyaratan dan konfigurasi Cloudflare
