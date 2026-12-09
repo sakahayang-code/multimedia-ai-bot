@@ -22,6 +22,30 @@ MAX_HTTP_RETRIES = 3
 RETRYABLE_HTTP_STATUS = {408, 429, 500, 502, 503, 504}
 
 
+def _safe_endpoint(url):
+    """Return an endpoint label without query strings or Telegram bot tokens."""
+    parts = urllib.parse.urlsplit(url)
+    path = re.sub(r"(?i)/bot[^/]+", "/bot[REDACTED]", parts.path)
+    return f"{parts.scheme}://{parts.netloc}{path}"
+
+
+def _format_http_error(error, url):
+    """Build a useful HTTP diagnostic while redacting credentials and long bodies."""
+    try:
+        body = error.read().decode("utf-8", "replace").strip()
+    except Exception:
+        body = ""
+    for secret in (GEMINI_KEY, AGENT_TOKEN, TELEGRAM_TOKEN):
+        if secret:
+            body = body.replace(secret, "[REDACTED]")
+    body = re.sub(r"(?i)(key=)[^&\\s]+", r"\\1[REDACTED]", body)
+    body = re.sub(r"(?i)(bot)[0-9]{5,}:[A-Za-z0-9_-]+", r"\\1[REDACTED]", body)
+    if len(body) > 600:
+        body = body[:600] + "..."
+    detail = body or str(getattr(error, "reason", "tanpa detail respons"))
+    return RuntimeError(f"HTTP {error.code} pada {_safe_endpoint(url)}: {detail}")
+
+
 def _retry_delay(attempt, retry_after=None):
     """Return a bounded delay, honoring numeric Retry-After when provided."""
     try:
@@ -44,9 +68,9 @@ def request_json(url, method="GET", data=None, headers=None, timeout=60):
                 return json.loads(raw.decode("utf-8")) if raw else {}
         except urllib.error.HTTPError as error:
             if error.code not in RETRYABLE_HTTP_STATUS or attempt >= MAX_HTTP_RETRIES:
-                raise
+                raise _format_http_error(error, url) from None
             delay = _retry_delay(attempt, error.headers.get("Retry-After") if error.headers else None)
-            print(f"HTTP {error.code}; mencoba ulang {attempt + 1}/{MAX_HTTP_RETRIES} dalam {delay:g} detik.")
+            print(f"HTTP {error.code} pada {_safe_endpoint(url)}; mencoba ulang {attempt + 1}/{MAX_HTTP_RETRIES} dalam {delay:g} detik.")
         except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
             if attempt >= MAX_HTTP_RETRIES:
                 raise
@@ -66,9 +90,13 @@ def download_source(job, folder):
         path = meta.get("result", {}).get("file_path")
         if not path:
             raise RuntimeError("Telegram tidak mengembalikan file_path.")
-        req = urllib.request.Request(f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{path}")
-        with urllib.request.urlopen(req, timeout=180) as response, open(target, "wb") as output:
-            shutil.copyfileobj(response, output)
+        file_url = f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{path}"
+        req = urllib.request.Request(file_url)
+        try:
+            with urllib.request.urlopen(req, timeout=180) as response, open(target, "wb") as output:
+                shutil.copyfileobj(response, output)
+        except urllib.error.HTTPError as error:
+            raise _format_http_error(error, file_url) from None
     else:
         raise RuntimeError("Jenis sumber video tidak didukung.")
     if not os.path.isfile(target) or os.path.getsize(target) < 1024:
@@ -240,8 +268,11 @@ def upload_clip(job_id, path, title, reason):
     parts.append(f"\r\n--{boundary}--\r\n".encode())
     data = b"".join(parts)
     req = urllib.request.Request(WORKER_URL + "/api/clipper/agent/complete", data=data, method="POST", headers={"Authorization":"Bearer "+AGENT_TOKEN,"Content-Type":f"multipart/form-data; boundary={boundary}","User-Agent":"curl/8.0.0"})
-    with urllib.request.urlopen(req, timeout=180) as response:
-        result = json.loads(response.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=180) as response:
+            result = json.loads(response.read().decode())
+    except urllib.error.HTTPError as error:
+        raise _format_http_error(error, req.full_url) from None
     if not result.get("ok"):
         raise RuntimeError(result.get("error","Pengiriman klip gagal."))
 
@@ -257,12 +288,18 @@ def report_failure(job_id, error):
 
 def process(job):
     with tempfile.TemporaryDirectory(prefix="ai-clipper-") as folder:
+        print("[TAHAP 1/5] Mengunduh video sumber...")
         source = download_source(job, folder)
+        print("[TAHAP 2/5] Memeriksa durasi video...")
         duration = probe_duration(source)
+        print("[TAHAP 3/5] Menganalisis audio dengan Gemini...")
         clips = analyze_with_gemini(source, duration, folder)
         for index, clip in enumerate(clips, 1):
+            print(f"[TAHAP 4/5] Merender klip {index}/{len(clips)}...")
             output = render_clip(source, clip, index, folder)
+            print(f"[TAHAP 4/5] Mengunggah klip {index}/{len(clips)} ke Cloudflare...")
             upload_clip(job["id"], output, clip["title"], clip["reason"])
+        print("[TAHAP 5/5] Menandai job selesai di Cloudflare...")
         finish_job(job["id"])
         print(f"Job {job['id']} selesai: {len(clips)} klip.")
 
