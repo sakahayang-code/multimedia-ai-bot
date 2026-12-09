@@ -45,18 +45,21 @@ function isYouTubeUrl(value) {
 const MAX_ACTIVE_JOBS_PER_CHAT = 3;
 
 async function enqueue(env, { chatId, userId, sourceType, sourceValue }) {
-  const active = await env.DB.prepare(
-    "SELECT COUNT(*) AS active_count FROM auto_clipper_jobs WHERE user_id=? AND chat_id=? AND status IN ('queued','processing')"
-  ).bind(String(userId), String(chatId)).first();
-  if (Number(active?.active_count || 0) >= MAX_ACTIVE_JOBS_PER_CHAT) return null;
-
   const id = crypto.randomUUID();
   const now = Date.now();
-  await env.DB.prepare(`
+  // A single conditional INSERT avoids a COUNT-then-INSERT race between webhook updates.
+  const result = await env.DB.prepare(`
     INSERT INTO auto_clipper_jobs(id,chat_id,user_id,source_type,source_value,status,created_at,updated_at)
-    VALUES(?,?,?,?,?,'queued',?,?)
-  `).bind(id, String(chatId), String(userId), sourceType, sourceValue, now, now).run();
-  return id;
+    SELECT ?,?,?,?,?, 'queued',?,?
+    WHERE (
+      SELECT COUNT(*) FROM auto_clipper_jobs
+      WHERE user_id=? AND chat_id=? AND status IN ('queued','processing')
+    ) < ?
+  `).bind(
+    id, String(chatId), String(userId), sourceType, sourceValue, now, now,
+    String(userId), String(chatId), MAX_ACTIVE_JOBS_PER_CHAT
+  ).run();
+  return result.meta?.changes ? id : null;
 }
 
 async function sendQueueLimitMessage(env, chatId) {
