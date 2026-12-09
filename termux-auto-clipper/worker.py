@@ -34,7 +34,9 @@ def _retry_delay(attempt, retry_after=None):
 
 def request_json(url, method="GET", data=None, headers=None, timeout=60):
     """Retry transient HTTP/network failures; never retry permanent 4xx responses."""
-    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    request_headers = {"User-Agent": "curl/8.0.0"}
+    request_headers.update(headers or {})
+    req = urllib.request.Request(url, data=data, method=method, headers=request_headers)
     for attempt in range(MAX_HTTP_RETRIES + 1):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as response:
@@ -237,7 +239,7 @@ def upload_clip(job_id, path, title, reason):
     parts.append(open(path,"rb").read())
     parts.append(f"\r\n--{boundary}--\r\n".encode())
     data = b"".join(parts)
-    req = urllib.request.Request(WORKER_URL + "/api/clipper/agent/complete", data=data, method="POST", headers={"Authorization":"Bearer "+AGENT_TOKEN,"Content-Type":f"multipart/form-data; boundary={boundary}"})
+    req = urllib.request.Request(WORKER_URL + "/api/clipper/agent/complete", data=data, method="POST", headers={"Authorization":"Bearer "+AGENT_TOKEN,"Content-Type":f"multipart/form-data; boundary={boundary}","User-Agent":"curl/8.0.0"})
     with urllib.request.urlopen(req, timeout=180) as response:
         result = json.loads(response.read().decode())
     if not result.get("ok"):
