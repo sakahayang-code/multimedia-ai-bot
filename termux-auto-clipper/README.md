@@ -65,7 +65,7 @@ Lalu jalankan python worker.py.
 4. Worker memasukkan pekerjaan ke antrean D1.
 5. Worker Termux mengambil pekerjaan, mengunduh sumber, membagi audio menjadi segmen 8 menit (overlap 5 detik), lalu meminta Gemini menilai momen pada setiap segmen.
 6. FFmpeg membuat video vertikal 9:16 dan membakar teks subtitle yang dihasilkan AI.
-7. Setiap klip dikirim kembali ke chat Telegram.
+7. Setiap klip dikirim kembali ke chat Telegram.\n\nGunakan /cliphelp di Telegram untuk melihat daftar perintah Auto Clipper.
 
 ## Persyaratan dan konfigurasi Cloudflare
 
