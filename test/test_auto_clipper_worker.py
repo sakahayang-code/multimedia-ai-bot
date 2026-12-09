@@ -1,11 +1,64 @@
 import importlib.util
 import os
 import unittest
+from unittest.mock import patch
 
 WORKER_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "termux-auto-clipper", "worker.py")
 SPEC = importlib.util.spec_from_file_location("auto_clipper_worker", WORKER_PATH)
 WORKER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(WORKER)
+
+
+class NetworkRetryTests(unittest.TestCase):
+    def test_request_json_retries_http_503_then_succeeds(self):
+        calls = []
+
+        def fake_urlopen(req, timeout=60):
+            calls.append(req)
+            if len(calls) == 1:
+                raise WORKER.urllib.error.HTTPError(
+                    req.full_url, 503, "Unavailable", {"Retry-After": "0"}, None
+                )
+            import io
+            return io.BytesIO(b'{"ok":true}')
+
+        with patch.object(WORKER.urllib.request, "urlopen", side_effect=fake_urlopen), \
+             patch.object(WORKER.time, "sleep") as sleep:
+            result = WORKER.request_json("https://example.test/api")
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(len(calls), 2)
+        sleep.assert_called_once_with(0.0)
+
+    def test_request_json_does_not_retry_permanent_http_400(self):
+        calls = []
+
+        def fake_urlopen(req, timeout=60):
+            calls.append(req)
+            raise WORKER.urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, None)
+
+        with patch.object(WORKER.urllib.request, "urlopen", side_effect=fake_urlopen), \
+             patch.object(WORKER.time, "sleep") as sleep:
+            with self.assertRaises(WORKER.urllib.error.HTTPError):
+                WORKER.request_json("https://example.test/api")
+        self.assertEqual(len(calls), 1)
+        sleep.assert_not_called()
+
+    def test_request_json_retries_temporary_network_error(self):
+        calls = []
+
+        def fake_urlopen(req, timeout=60):
+            calls.append(req)
+            if len(calls) == 1:
+                raise WORKER.urllib.error.URLError("temporary DNS failure")
+            import io
+            return io.BytesIO(b'{"connected":true}')
+
+        with patch.object(WORKER.urllib.request, "urlopen", side_effect=fake_urlopen), \
+             patch.object(WORKER.time, "sleep") as sleep:
+            result = WORKER.request_json("https://example.test/api")
+        self.assertEqual(result, {"connected": True})
+        self.assertEqual(len(calls), 2)
+        sleep.assert_called_once_with(1)
 
 
 class SegmentedAnalysisTests(unittest.TestCase):
