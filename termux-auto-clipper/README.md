@@ -61,10 +61,11 @@ Lalu jalankan python worker.py.
 ## Alur penggunaan
 
 1. Kirim /clip lalu unggah video Telegram (maksimum unduhan Bot API 20 MB), atau kirim /clip https://youtu.be/....
-2. Worker memasukkan pekerjaan ke antrean D1.
-3. Worker Termux mengambil pekerjaan, mengunduh sumber, membagi audio menjadi segmen 8 menit (overlap 5 detik), lalu meminta Gemini menilai momen pada setiap segmen.
-4. FFmpeg membuat video vertikal 9:16 dan membakar teks subtitle yang dihasilkan AI.
-5. Setiap klip dikirim kembali ke chat Telegram.
+2. Periksa antrean dan hasil kapan saja dengan mengirim /clipstatus. Bot menampilkan hingga lima pekerjaan terakhir milik pengguna tersebut beserta statusnya.
+3. Worker memasukkan pekerjaan ke antrean D1.
+4. Worker Termux mengambil pekerjaan, mengunduh sumber, membagi audio menjadi segmen 8 menit (overlap 5 detik), lalu meminta Gemini menilai momen pada setiap segmen.
+5. FFmpeg membuat video vertikal 9:16 dan membakar teks subtitle yang dihasilkan AI.
+6. Setiap klip dikirim kembali ke chat Telegram.
 
 ## Persyaratan dan konfigurasi Cloudflare
 
