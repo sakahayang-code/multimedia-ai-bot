@@ -17,9 +17,9 @@ export function isPrayerReminderDue(nowMinute, prayerMinute, graceMinutes = PRAY
 
 export function isCoordinateTimezoneCompatible(latitude, longitude, timezone) {
   if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || latitude < -11.5 || latitude > 6.5 || longitude < 94 || longitude > 141.5) return false;
-  if (timezone === 'Asia/Jakarta') return longitude < 115.5;
-  if (timezone === 'Asia/Makassar') return longitude >= 115.5 && longitude < 130.5;
-  if (timezone === 'Asia/Jayapura') return longitude >= 130.5;
+  if (timezone === 'Asia/Jakarta') return longitude < 120;
+  if (timezone === 'Asia/Makassar') return longitude >= 110 && longitude < 133;
+  if (timezone === 'Asia/Jayapura') return longitude >= 128;
   return false;
 }
 
