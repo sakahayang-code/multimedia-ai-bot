@@ -24,6 +24,9 @@ test("parsePrayerTimings rejects missing and out-of-range times", () => {
   assert.throws(() => parsePrayerTimings({
     Fajr: "25:00", Dhuhr: "11:50", Asr: "15:10", Maghrib: "17:58", Isha: "19:08"
   }), /Subuh/);
+  assert.throws(() => parsePrayerTimings({
+    Fajr: "04:25garbage", Dhuhr: "11:50", Asr: "15:10", Maghrib: "17:58", Isha: "19:08"
+  }), /Subuh/);
 });
 
 test("cached prayer timings must contain all five valid minute-of-day values", () => {
