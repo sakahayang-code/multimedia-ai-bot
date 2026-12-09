@@ -114,7 +114,7 @@ test("clipstatus returns only the requesting user's latest job statuses", async 
     assert.equal(sentPayload.chat_id, 123);
     assert.match(sentPayload.text, /12345678 — Sedang diproses/);
     assert.match(sentPayload.text, /87654321 — Selesai/);
-    assert.match(sentPayload.text, /failed123 — Gagal/);
+    assert.match(sentPayload.text, /failed12 — Gagal/);
     assert.match(sentPayload.text, /Penyebab: HTTP Error 503: Service Unavailable/);
     assert.ok(calls.some(sql => /SELECT id,status,error FROM auto_clipper_jobs/.test(sql)));
     assert.ok(calls.some(sql => /WHERE user_id=\? AND chat_id=\?/.test(sql)));
