@@ -35,6 +35,7 @@ test("isPrayerReminderDue accepts only the configured delivery window", () => {
 
 test("coordinate and Indonesian timezone must be geographically compatible", () => {
   assert.equal(isCoordinateTimezoneCompatible(-7.3274, 108.2207, "Asia/Jakarta"), true);
+  assert.equal(isCoordinateTimezoneCompatible(-8.65, 115.22, "Asia/Makassar"), true);
   assert.equal(isCoordinateTimezoneCompatible(-5.1, 119.4, "Asia/Makassar"), true);
   assert.equal(isCoordinateTimezoneCompatible(-2.5, 140.7, "Asia/Jayapura"), true);
   assert.equal(isCoordinateTimezoneCompatible(-7.3274, 108.2207, "Asia/Makassar"), false);
