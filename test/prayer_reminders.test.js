@@ -38,11 +38,10 @@ test("coordinate range and supported Indonesian timezone are validated without g
   assert.equal(isValidIndonesiaCoordinatesAndTimezone(-8.65, 115.22, "Asia/Makassar"), true);
   assert.equal(isValidIndonesiaCoordinatesAndTimezone(-5.1, 119.4, "Asia/Makassar"), true);
   assert.equal(isValidIndonesiaCoordinatesAndTimezone(-2.5, 140.7, "Asia/Jayapura"), true);
-  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-7.3274, 108.2207, "Asia/Makassar"), true);
-  // Longitude-only heuristics incorrectly classify Bali and some Kalimantan
-  // locations. The selected administrative timezone must not be guessed here.
-  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-8.65, 115.22, "Asia/Jakarta"), true);
-  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-0.5, 117.1, "Asia/Jakarta"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-7.3274, 108.2207, "Asia/Makassar"), false);
+  // Obvious timezone mismatches are rejected by approximate regional bands.
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-8.65, 115.22, "Asia/Jakarta"), false);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-0.5, 117.1, "Asia/Jakarta"), false);
   assert.equal(isValidIndonesiaCoordinatesAndTimezone(-8.65, 115.22, "Asia/Makassar"), true);
   assert.equal(isValidIndonesiaCoordinatesAndTimezone(-8.65, 115.22, "Asia/Invalid"), false);
   assert.equal(isValidIndonesiaCoordinatesAndTimezone(40.7, -74, "Asia/Jakarta"), false);
@@ -169,5 +168,22 @@ test("Cron records ambiguous channel outcomes and does not retry them blindly", 
   assert.equal(telegramCalls, 1);
   const saved = JSON.parse(env.DB.row.sent_json);
   assert.equal(saved["2026-12-09"].Fajr.wa, "unknown");
+  assert.equal(saved["2026-12-09"].Fajr.telegram, true);
+});
+
+
+test("Cron retries explicitly rejected channel while preserving successful and ambiguous channels", async () => {
+  const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
+  const env = makePrayerCronEnv();
+  const nowMs = Date.parse("2026-12-08T21:30:00.000Z");
+  let waCalls = 0, telegramCalls = 0;
+  const sendWaFn = async () => { waCalls++; return waCalls === 1 ? { status: "retryable" } : true; };
+  const sendTelegramFn = async () => { telegramCalls++; return { message_id: 3 }; };
+  await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
+  await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
+  assert.equal(waCalls, 2);
+  assert.equal(telegramCalls, 1);
+  const saved = JSON.parse(env.DB.row.sent_json);
+  assert.equal(saved["2026-12-09"].Fajr.wa, true);
   assert.equal(saved["2026-12-09"].Fajr.telegram, true);
 });

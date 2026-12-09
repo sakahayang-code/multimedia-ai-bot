@@ -18,9 +18,13 @@ export function isPrayerReminderDue(nowMinute, prayerMinute, graceMinutes = PRAY
 
 export function isValidIndonesiaCoordinatesAndTimezone(latitude, longitude, timezone) {
   if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || latitude < -11.5 || latitude > 6.5 || longitude < 94 || longitude > 141.5) return false;
-  // This is a broad Indonesia coordinate-range check, not a polygon lookup.
-  // Timezone is an administrator-selected IANA zone; never infer it from longitude.
-  return TIMEZONES.has(timezone);
+  // Approximate longitudinal bands for the three Indonesian civil-time zones.
+  // These bands catch obvious mismatches (e.g. Tasikmalaya entered as WITA),
+  // but are not a substitute for an authoritative timezone-boundary polygon dataset.
+  if (timezone === "Asia/Jakarta") return longitude < 115;
+  if (timezone === "Asia/Makassar") return longitude >= 115 && longitude < 125;
+  if (timezone === "Asia/Jayapura") return longitude >= 125;
+  return false;
 }
 
 export function getLatePrayerDeliveryState(previous = {}) {
@@ -232,8 +236,8 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
         // "unknown" means the gateway call may have succeeded but its response
         // was lost. Never resend automatically: that would create duplicates.
         const current = {
-          wa: previous.wa === true ? true : (previous.wa === "unknown" || previous.wa === "pending" || previous.wa === "skipped" ? previous.wa : false),
-          telegram: previous.telegram === true ? true : (previous.telegram === "unknown" || previous.telegram === "pending" || previous.telegram === "skipped" ? previous.telegram : false)
+          wa: previous.wa === true ? true : (previous.wa === "unknown" || previous.wa === "pending" || previous.wa === "skipped" ? previous.wa : (previous.wa === "retryable" ? "retryable" : false)),
+          telegram: previous.telegram === true ? true : (previous.telegram === "unknown" || previous.telegram === "pending" || previous.telegram === "skipped" ? previous.telegram : (previous.telegram === "retryable" ? "retryable" : false))
         };
         if ([true, "skipped"].includes(current.wa) && [true, "skipped"].includes(current.telegram)) continue;
         if (!isPrayerReminderDue(dateInfo.minute, timings[prayer.key])) {
@@ -251,8 +255,8 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
         const message = prayer.icon + " Waktu Sholat " + prayer.label + "\n\nAssalamu'alaikum " + row.name + ". Waktu " + prayer.label + " telah tiba.\n\n📍 Lokasi: " + row.latitude + ", " + row.longitude + "\n🕒 Jadwal: " + hour + ":" + minute + " (" + row.timezone.replace("Asia/", "") + ")\n\nMari tunaikan sholat tepat waktu. Semoga Allah menerima ibadah kita.";
         const errors = [];
         const deliveries = [];
-        if (current.wa === false) { current.wa = "pending"; deliveries.push(["WhatsApp", () => sendWaFn(row.phone, message)]); }
-        if (current.telegram === false) { current.telegram = "pending"; deliveries.push(["Telegram", () => sendTelegramFn(row.telegram_chat_id, message)]); }
+        if (current.wa === false || current.wa === "retryable") { current.wa = "pending"; deliveries.push(["WhatsApp", () => sendWaFn(row.phone, message)]); }
+        if (current.telegram === false || current.telegram === "retryable") { current.telegram = "pending"; deliveries.push(["Telegram", () => sendTelegramFn(row.telegram_chat_id, message)]); }
         // Persist the in-flight marker before contacting external gateways.
         // A Worker crash after gateway acceptance will remain "unknown"/pending
         // rather than being blindly resent on the next Cron execution.
@@ -268,9 +272,14 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
             if (channel === "WhatsApp") current.wa = true;
             if (channel === "Telegram") current.telegram = true;
           } else {
-            if (channel === "WhatsApp") current.wa = "unknown";
-            if (channel === "Telegram") current.telegram = "unknown";
             const reason = outcome.status === "rejected" ? outcome.reason : new Error("Kanal menolak pengiriman");
+            // Explicit HTTP 4xx rejection is safe to retry within the grace window.
+            // Network errors and 5xx responses remain ambiguous to avoid duplicates.
+            const status = Number(reason?.status);
+            const retryable = status >= 400 && status < 500 && ![408, 425].includes(status);
+            const nextState = retryable ? "retryable" : "unknown";
+            if (channel === "WhatsApp") current.wa = nextState;
+            if (channel === "Telegram") current.telegram = nextState;
             errors.push(channel + ": " + String(reason?.message || reason).slice(0, 180));
           }
         }
