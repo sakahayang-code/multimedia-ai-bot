@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getLocalDateParts, parsePrayerTimings, isPrayerReminderDue, isCoordinateTimezoneCompatible, buildPrayerTimingsUrl, processWithConcurrency } from "../src/lib/prayer_reminders.js";
+import { getLocalDateParts, parsePrayerTimings, isPrayerReminderDue, isValidIndonesiaCoordinatesAndTimezone, buildPrayerTimingsUrl, processWithConcurrency, getLatePrayerDeliveryState } from "../src/lib/prayer_reminders.js";
 
 test("getLocalDateParts converts UTC instants into the configured Indonesian timezone", () => {
   const instant = Date.parse("2026-12-09T00:30:00.000Z");
@@ -33,7 +33,7 @@ test("isPrayerReminderDue accepts only the configured delivery window", () => {
   assert.equal(isPrayerReminderDue(299, 300), false);
 });
 
-test("coordinate and Indonesian timezone must be geographically compatible", () => {
+test("coordinate range and supported Indonesian timezone are validated without guessing timezone from longitude", () => {
   assert.equal(isCoordinateTimezoneCompatible(-7.3274, 108.2207, "Asia/Jakarta"), true);
   assert.equal(isCoordinateTimezoneCompatible(-8.65, 115.22, "Asia/Makassar"), true);
   assert.equal(isCoordinateTimezoneCompatible(-5.1, 119.4, "Asia/Makassar"), true);
@@ -48,6 +48,18 @@ test("coordinate and Indonesian timezone must be geographically compatible", () 
   assert.equal(isCoordinateTimezoneCompatible(40.7, -74, "Asia/Jakarta"), false);
 });
 
+
+test("late prayer state preserves successful and ambiguous channel outcomes", () => {
+  assert.deepEqual(getLatePrayerDeliveryState({ wa: true, telegram: false }), {
+    wa: true, telegram: "skipped", skipped: true
+  });
+  assert.deepEqual(getLatePrayerDeliveryState({ wa: "unknown", telegram: "pending" }), {
+    wa: "unknown", telegram: "pending", skipped: true
+  });
+  assert.deepEqual(getLatePrayerDeliveryState({}), {
+    wa: "skipped", telegram: "skipped", skipped: true
+  });
+});
 
 test("Aladhan timings URL explicitly uses each recipient timezone", () => {
   const url = buildPrayerTimingsUrl({
