@@ -88,3 +88,84 @@ test("bounded concurrent processing handles every recipient exactly once", async
   assert.ok(maximumActive <= 5);
   assert.ok(maximumActive > 1);
 });
+
+
+class FakePrayerD1 {
+  constructor(row) { this.row = { ...row }; this.claimedKey = null; }
+  prepare(sql) {
+    let values = [];
+    return {
+      bind: (...args) => { values = args; return this; },
+      run: async () => {
+        if (sql.includes("last_attempt_key=?") && sql.includes("last_status='sending'")) {
+          const [key] = values;
+          if (this.claimedKey === key) return { meta: { changes: 0 } };
+          this.claimedKey = key;
+          this.row.last_attempt_key = key;
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes("SET sent_json=?")) {
+          this.row.sent_json = values[0];
+          this.row.last_status = values[1];
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes("last_processed_seq=")) {
+          this.row.last_processed_seq = (this.row.last_processed_seq || 0) + 1;
+          return { meta: { changes: 1 } };
+        }
+        return { meta: { changes: 0 } };
+      },
+      all: async () => ({ results: [this.row] }),
+      first: async () => this.row
+    };
+  }
+}
+
+function makePrayerCronEnv() {
+  const row = {
+    id: "pr_test1234", name: "Uji", phone: "6281234567890", telegram_chat_id: "123456789",
+    latitude: -7.3, longitude: 108.2, timezone: "Asia/Jakarta", method: 20, school: 0,
+    is_active: 1, prayer_date: "2026-12-09",
+    prayer_times_json: JSON.stringify({ Fajr: 265, Dhuhr: 710, Asr: 910, Maghrib: 1078, Isha: 1148 }),
+    sent_json: "{}", last_processed_seq: 0
+  };
+  return { DB: new FakePrayerD1(row) };
+}
+
+test("Cron sends each due channel once and records both successful outcomes", async () => {
+  const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
+  const env = makePrayerCronEnv();
+  const nowMs = Date.parse("2026-12-08T21:30:00.000Z"); // 04:30 WIB, ten minutes after Subuh
+  let waCalls = 0, telegramCalls = 0;
+  const sendWaFn = async () => { waCalls++; return true; };
+  const sendTelegramFn = async () => { telegramCalls++; return { message_id: 1 }; };
+
+  const first = await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
+  const second = await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
+
+  assert.equal(first.attempted, 1);
+  assert.equal(waCalls, 1);
+  assert.equal(telegramCalls, 1);
+  assert.equal(second.attempted, 0);
+  const saved = JSON.parse(env.DB.row.sent_json);
+  assert.equal(saved["2026-12-09"].Fajr.wa, true);
+  assert.equal(saved["2026-12-09"].Fajr.telegram, true);
+});
+
+test("Cron records ambiguous channel outcomes and does not retry them blindly", async () => {
+  const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
+  const env = makePrayerCronEnv();
+  const nowMs = Date.parse("2026-12-08T21:30:00.000Z");
+  let waCalls = 0, telegramCalls = 0;
+  const sendWaFn = async () => { waCalls++; return false; };
+  const sendTelegramFn = async () => { telegramCalls++; return { message_id: 2 }; };
+
+  await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
+  await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
+
+  assert.equal(waCalls, 1);
+  assert.equal(telegramCalls, 1);
+  const saved = JSON.parse(env.DB.row.sent_json);
+  assert.equal(saved["2026-12-09"].Fajr.wa, "unknown");
+  assert.equal(saved["2026-12-09"].Fajr.telegram, true);
+});
