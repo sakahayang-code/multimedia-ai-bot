@@ -285,18 +285,26 @@ test("clipmenu merges existing Telegram commands before registering Auto Clipper
     });
   };
   try {
-    const update = { message: { chat: { id: 123 }, from: { id: 456 }, text: "/clipmenu" } };
+    const update = { message: { chat: { id: 123 }, from: { id: 456, language_code: "en-US" }, text: "/clipmenu" } };
     const response = await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
     assert.equal(response.status, 200);
-    const registration = calls.find(item => item.method === "setMyCommands");
-    assert.ok(registration);
-    assert.deepEqual(registration.payload.scope, { type: "all_private_chats" });
-    assert.ok(registration.payload.commands.some(item => item.command === "start"));
-    assert.ok(registration.payload.commands.some(item => item.command === "help"));
-    for (const command of ["clip", "clipstatus", "clipcancel", "clipretry", "cliphelp"]) {
-      assert.ok(registration.payload.commands.some(item => item.command === command));
+    const registrations = calls.filter(item => item.method === "setMyCommands");
+    assert.equal(registrations.length, 3);
+    const idRegistration = registrations.find(item => item.payload.language_code === "id");
+    const enRegistration = registrations.find(item => item.payload.language_code === "en");
+    const fallbackRegistration = registrations.find(item => !item.payload.language_code);
+    for (const registration of [idRegistration, enRegistration, fallbackRegistration]) {
+      assert.ok(registration);
+      assert.deepEqual(registration.payload.scope, { type: "all_private_chats" });
+      assert.ok(registration.payload.commands.some(item => item.command === "start"));
+      assert.ok(registration.payload.commands.some(item => item.command === "help"));
+      for (const command of ["clip", "clipstatus", "clipcancel", "clipretry", "cliphelp"]) {
+        assert.ok(registration.payload.commands.some(item => item.command === command));
+      }
     }
-    assert.match(sentText, /berhasil diperbarui/);
+    assert.ok(calls.some(item => item.method === "getMyCommands" && item.payload.language_code === "id"));
+    assert.ok(calls.some(item => item.method === "getMyCommands" && item.payload.language_code === "en"));
+    assert.match(sentText, /bahasa Indonesia dan bahasa akun Anda/);
   } finally {
     globalThis.fetch = originalFetch;
   }
