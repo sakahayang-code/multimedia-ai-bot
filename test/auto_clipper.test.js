@@ -21,7 +21,7 @@ function mockEnv(rows = []) {
       calls.push(sql);
       return {
         bind() { return this; },
-        async run() { return { meta: { changes: 0 } }; },
+        async run() { return { meta: { changes: 1 } }; },
         async first() { return null; },
         async all() { return { results: rows }; }
       };
@@ -137,6 +137,68 @@ test("clipstatus gives a helpful message when the user has no jobs", async () =>
     };
     await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
     assert.match(sentText, /Belum ada pekerjaan Auto Clipper/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
+test("clipcancel cancels only a queued job owned by the requesting user and chat", async () => {
+  const rows = [{ id: "12345678-aaaa-bbbb-cccc-123456789abc", status: "queued" }];
+  const { env, calls } = mockEnv(rows);
+  const originalFetch = globalThis.fetch;
+  let sentText = "";
+  globalThis.fetch = async (_url, options) => {
+    sentText = JSON.parse(options.body).text;
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 101 } }), {
+      status: 200, headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    const update = { message: { chat: { id: 123 }, from: { id: 456 }, text: "/clipcancel 12345678" } };
+    const response = await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
+    assert.equal(response.status, 200);
+    assert.match(sentText, /berhasil dibatalkan/);
+    assert.ok(calls.some(sql => /WHERE id LIKE \? AND user_id=\? AND chat_id=\?/.test(sql)));
+    assert.ok(calls.some(sql => /status='cancelled'.*WHERE id=\?.*user_id=\?.*chat_id=\?.*status='queued'/.test(sql)));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("clipcancel refuses to cancel a job already processing", async () => {
+  const { env } = mockEnv([{ id: "12345678-aaaa", status: "processing" }]);
+  const originalFetch = globalThis.fetch;
+  let sentText = "";
+  globalThis.fetch = async (_url, options) => {
+    sentText = JSON.parse(options.body).text;
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 102 } }), {
+      status: 200, headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    const update = { message: { chat: { id: 123 }, from: { id: 456 }, text: "/clipcancel 12345678" } };
+    await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
+    assert.match(sentText, /tidak dapat dibatalkan/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("clipcancel rejects malformed or missing job IDs", async () => {
+  const { env } = mockEnv([]);
+  const originalFetch = globalThis.fetch;
+  let sentText = "";
+  globalThis.fetch = async (_url, options) => {
+    sentText = JSON.parse(options.body).text;
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 103 } }), {
+      status: 200, headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    const update = { message: { chat: { id: 123 }, from: { id: 456 }, text: "/clipcancel xyz" } };
+    await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
+    assert.match(sentText, /Gunakan \/clipcancel diikuti ID/);
   } finally {
     globalThis.fetch = originalFetch;
   }
