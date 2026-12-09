@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getLocalDateParts, parsePrayerTimings, isPrayerReminderDue, isCoordinateTimezoneCompatible } from "../src/lib/prayer_reminders.js";
+import { getLocalDateParts, parsePrayerTimings, isPrayerReminderDue, isCoordinateTimezoneCompatible, buildPrayerTimingsUrl, processWithConcurrency } from "../src/lib/prayer_reminders.js";
 
 test("getLocalDateParts converts UTC instants into the configured Indonesian timezone", () => {
   const instant = Date.parse("2026-12-09T00:30:00.000Z");
@@ -40,4 +40,33 @@ test("coordinate and Indonesian timezone must be geographically compatible", () 
   assert.equal(isCoordinateTimezoneCompatible(-2.5, 140.7, "Asia/Jayapura"), true);
   assert.equal(isCoordinateTimezoneCompatible(-7.3274, 108.2207, "Asia/Makassar"), false);
   assert.equal(isCoordinateTimezoneCompatible(40.7, -74, "Asia/Jakarta"), false);
+});
+
+
+test("Aladhan timings URL explicitly uses each recipient timezone", () => {
+  const url = buildPrayerTimingsUrl({
+    latitude: -7.3274, longitude: 108.2207, method: 20,
+    school: 0, timezone: "Asia/Jakarta"
+  }, { apiDate: "09-12-2026" });
+  assert.equal(url.searchParams.get("timezonestring"), "Asia/Jakarta");
+  assert.equal(url.searchParams.get("method"), "20");
+  assert.equal(url.searchParams.get("school"), "0");
+});
+
+test("bounded concurrent processing handles every recipient exactly once", async () => {
+  const items = Array.from({ length: 37 }, (_, i) => i);
+  const visited = [];
+  let active = 0;
+  let maximumActive = 0;
+  await processWithConcurrency(items, 5, async item => {
+    active++;
+    maximumActive = Math.max(maximumActive, active);
+    await new Promise(resolve => setTimeout(resolve, 2));
+    visited.push(item);
+    active--;
+  });
+  assert.equal(visited.length, items.length);
+  assert.equal(new Set(visited).size, items.length);
+  assert.ok(maximumActive <= 5);
+  assert.ok(maximumActive > 1);
 });
