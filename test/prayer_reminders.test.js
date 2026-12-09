@@ -34,18 +34,18 @@ test("isPrayerReminderDue accepts only the configured delivery window", () => {
 });
 
 test("coordinate range and supported Indonesian timezone are validated without guessing timezone from longitude", () => {
-  assert.equal(isCoordinateTimezoneCompatible(-7.3274, 108.2207, "Asia/Jakarta"), true);
-  assert.equal(isCoordinateTimezoneCompatible(-8.65, 115.22, "Asia/Makassar"), true);
-  assert.equal(isCoordinateTimezoneCompatible(-5.1, 119.4, "Asia/Makassar"), true);
-  assert.equal(isCoordinateTimezoneCompatible(-2.5, 140.7, "Asia/Jayapura"), true);
-  assert.equal(isCoordinateTimezoneCompatible(-7.3274, 108.2207, "Asia/Makassar"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-7.3274, 108.2207, "Asia/Jakarta"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-8.65, 115.22, "Asia/Makassar"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-5.1, 119.4, "Asia/Makassar"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-2.5, 140.7, "Asia/Jayapura"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-7.3274, 108.2207, "Asia/Makassar"), true);
   // Longitude-only heuristics incorrectly classify Bali and some Kalimantan
   // locations. The selected administrative timezone must not be guessed here.
-  assert.equal(isCoordinateTimezoneCompatible(-8.65, 115.22, "Asia/Jakarta"), true);
-  assert.equal(isCoordinateTimezoneCompatible(-0.5, 117.1, "Asia/Jakarta"), true);
-  assert.equal(isCoordinateTimezoneCompatible(-8.65, 115.22, "Asia/Makassar"), true);
-  assert.equal(isCoordinateTimezoneCompatible(-8.65, 115.22, "Asia/Invalid"), false);
-  assert.equal(isCoordinateTimezoneCompatible(40.7, -74, "Asia/Jakarta"), false);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-8.65, 115.22, "Asia/Jakarta"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-0.5, 117.1, "Asia/Jakarta"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-8.65, 115.22, "Asia/Makassar"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-8.65, 115.22, "Asia/Invalid"), false);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(40.7, -74, "Asia/Jakarta"), false);
 });
 
 
