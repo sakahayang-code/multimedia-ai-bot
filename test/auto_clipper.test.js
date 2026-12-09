@@ -21,7 +21,10 @@ function mockEnv(rows = [], activeCount = 0) {
       calls.push(sql);
       return {
         bind() { return this; },
-        async run() { return { meta: { changes: 1 } }; },
+        async run() {
+          const blockedInsert = /INSERT INTO auto_clipper_jobs[\\s\\S]*SELECT[\\s\\S]*COUNT\\(\\*\\)/.test(sql) && activeCount >= 3;
+          return { meta: { changes: blockedInsert ? 0 : 1 } };
+        },
         async first() { return { active_count: activeCount }; },
         async all() { return { results: rows }; }
       };
@@ -244,8 +247,31 @@ test("clip rejects a new YouTube job when three jobs are already active", async 
     const body = await response.json();
     assert.equal(body.queueLimit, true);
     assert.match(sentText, /batas 3 pekerjaan/);
-    assert.ok(calls.some(sql => /COUNT\(\*\).*status IN \('queued','processing'\)/.test(sql)));
-    assert.equal(calls.some(sql => /INSERT INTO auto_clipper_jobs/.test(sql)), false);
+    assert.ok(calls.some(sql => /INSERT INTO auto_clipper_jobs[\\s\\S]*SELECT[\\s\\S]*COUNT\\(\\*\\)/.test(sql)));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
+test("clip enqueue uses a single conditional insert to enforce the active limit", async () => {
+  const { env, calls } = mockEnv([], 2);
+  const originalFetch = globalThis.fetch;
+  let sentText = "";
+  globalThis.fetch = async (_url, options) => {
+    sentText = JSON.parse(options.body).text;
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 106 } }), {
+      status: 200, headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    const update = { message: { chat: { id: 123 }, from: { id: 456 }, text: "/clip https://youtu.be/example" } };
+    const response = await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
+    assert.equal(response.status, 200);
+    assert.match(sentText, /Permintaan clipping diterima/);
+    const insert = calls.find(sql => /INSERT INTO auto_clipper_jobs/.test(sql));
+    assert.ok(insert);
+    assert.match(insert, /SELECT[\\s\\S]*WHERE[\\s\\S]*COUNT\\(\\*\\)/);
   } finally {
     globalThis.fetch = originalFetch;
   }
