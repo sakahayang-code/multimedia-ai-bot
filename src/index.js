@@ -107,7 +107,7 @@ import {
 } from "./lib/cs_ai_saas.js";
 import { handleTermuxCommand } from "./lib/termux_guide.js";
 import { handleWaDailyReminderCommand, handleWaDailyReminderInput, handleWaDailyReminderCallback, runWaDailyRemindersCron } from "./lib/wa_daily_reminders.js";
-import { handlePrayerReminderCommand, handlePrayerReminderInput, handlePrayerReminderCallback, runPrayerRemindersCron } from "./lib/prayer_reminders.js";
+import { handlePrayerReminderCommand, handlePrayerReminderInput, handlePrayerReminderCallback, runPrayerRemindersCron, classifyPrayerWaHttpStatus } from "./lib/prayer_reminders.js";
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -1476,10 +1476,12 @@ async function broadcastToAdmins(env, text, extra = {}) {
 }
 
 // Helper pengiriman pesan proaktif ke WhatsApp
-async function sendWaText(env, toPhone, text) {
+async function sendWaText(env, toPhone, text, { detailed = false } = {}) {
   try {
     const waConfig = await getWaGatewayConfig(env);
-    if (!waConfig || !waConfig.url) return false;
+    if (!waConfig || !waConfig.url) {
+      return detailed ? { status: "retryable", message: "Konfigurasi WhatsApp Gateway belum tersedia." } : false;
+    }
     let clean = String(toPhone || "").replace(/\D/g, "");
     if (clean.startsWith("0")) clean = "62" + clean.slice(1);
     const res = await fetch(`${waConfig.url.replace(/\/+$/, "")}/send`, {
@@ -1491,10 +1493,13 @@ async function sendWaText(env, toPhone, text) {
       body: JSON.stringify({ to: clean, text: String(text) }),
       signal: AbortSignal.timeout(18000)
     });
-    return res.ok;
+    if (res.ok) return detailed ? { status: "sent" } : true;
+    const message = `WhatsApp Gateway HTTP ${res.status}`;
+    return detailed ? { status: classifyPrayerWaHttpStatus(res.status), message } : false;
   } catch (e) {
     console.error("Gagal mengirim pesan WA:", e);
-    return false;
+    // Network/timeout errors are ambiguous: gateway may have accepted the message.
+    return detailed ? { status: "unknown", message: String(e?.message || e) } : false;
   }
 }
 
@@ -21745,7 +21750,7 @@ echo "=================================================="
     }
     try {
       await runPrayerRemindersCron(env, {
-        sendWaFn: (toPhone, txt) => sendWaText(env, toPhone, txt),
+        sendWaFn: (toPhone, txt) => sendWaText(env, toPhone, txt, { detailed: true }),
         sendTelegramFn: (targetChatId, txt) => sendText(env, targetChatId, txt)
       });
     } catch (e) {
