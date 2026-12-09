@@ -107,6 +107,7 @@ import {
 } from "./lib/cs_ai_saas.js";
 import { handleTermuxCommand } from "./lib/termux_guide.js";
 import { handleWaDailyReminderCommand, handleWaDailyReminderInput, handleWaDailyReminderCallback, runWaDailyRemindersCron } from "./lib/wa_daily_reminders.js";
+import { handlePrayerReminderCommand, handlePrayerReminderInput, handlePrayerReminderCallback, runPrayerRemindersCron } from "./lib/prayer_reminders.js";
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -5997,6 +5998,7 @@ async function sendAdminWhatsAppMenu(env, chatId) {
   const commonRows = [
     [{ text: "🎯 AI Radar & Filter WA", callback_data: "menu_wa_radar" }],
     [{ text: "🔔 Pengingat WhatsApp Harian", callback_data: "wa_daily_menu" }],
+    [{ text: "🕌 Pengingat Sholat Otomatis", callback_data: "prayer_reminders_menu" }],
     [
       { text: "📝 Kelola Kata Kunci", callback_data: "wa_manage_keywords" },
       { text: "🔐 Izin Dokumen", callback_data: "wa_doc_access_menu" }
@@ -11248,6 +11250,7 @@ async function handleCallbackQuery(env, query) {
   }
 
   if (await handleWaDailyReminderCallback(env, query, chatId, admin)) return;
+  if (await handlePrayerReminderCallback(env, query, chatId, admin)) return;
 
   // --- SUBMENU & AKSI PENGINGAT JATUH TEMPO ASET/PAJAK/DOMAIN/SERVIS (ADMIN) ---
   if (await handleExpiryCallback(env, query, chatId, admin, { sendWaFn: (toPhone, txt) => sendWaText(env, toPhone, txt) })) {
@@ -12420,6 +12423,14 @@ async function handleMessage(env, message) {
 
     if (adminState === "awaiting_wa_daily_add") {
       const completed = await handleWaDailyReminderInput(env, chatId, userId, text);
+      if (completed) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      }
+      return;
+    }
+
+    if (adminState === "awaiting_prayer_reminder_add") {
+      const completed = await handlePrayerReminderInput(env, chatId, userId, text);
       if (completed) {
         await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
       }
@@ -15332,6 +15343,11 @@ async function handleMessage(env, message) {
 
   if (/^\/waingat(\s|$)/i.test(text)) {
     await handleWaDailyReminderCommand(env, chatId, userId, text, admin);
+    return;
+  }
+
+  if (/^\/sholat(\s|$)/i.test(text)) {
+    await handlePrayerReminderCommand(env, chatId, userId, text, admin);
     return;
   }
 
@@ -21726,6 +21742,14 @@ echo "=================================================="
       await runWaDailyRemindersCron(env, { sendWaFn: (toPhone, txt) => sendWaText(env, toPhone, txt) });
     } catch (e) {
       console.error("Scheduled WhatsApp daily reminders error:", e);
+    }
+    try {
+      await runPrayerRemindersCron(env, {
+        sendWaFn: (toPhone, txt) => sendWaText(env, toPhone, txt),
+        sendTelegramFn: (targetChatId, txt) => sendText(env, targetChatId, txt)
+      });
+    } catch (e) {
+      console.error("Scheduled prayer reminders error:", e);
     }
     try {
       await runExpiryRemindersCron(env, {
