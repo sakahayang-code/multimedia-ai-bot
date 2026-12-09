@@ -18,11 +18,40 @@ MIN_SEGMENT_TAIL_SECONDS = 15
 def run(args, timeout=3600):
     return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout)
 
+MAX_HTTP_RETRIES = 3
+RETRYABLE_HTTP_STATUS = {408, 429, 500, 502, 503, 504}
+
+
+def _retry_delay(attempt, retry_after=None):
+    """Return a bounded delay, honoring numeric Retry-After when provided."""
+    try:
+        if retry_after is not None:
+            return min(60.0, max(0.0, float(retry_after)))
+    except (TypeError, ValueError):
+        pass
+    return min(30.0, 2 ** attempt)
+
+
 def request_json(url, method="GET", data=None, headers=None, timeout=60):
+    """Retry transient HTTP/network failures; never retry permanent 4xx responses."""
     req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
-    with urllib.request.urlopen(req, timeout=timeout) as response:
-        raw = response.read()
-        return json.loads(raw.decode("utf-8")) if raw else {}
+    for attempt in range(MAX_HTTP_RETRIES + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                raw = response.read()
+                return json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError as error:
+            if error.code not in RETRYABLE_HTTP_STATUS or attempt >= MAX_HTTP_RETRIES:
+                raise
+            delay = _retry_delay(attempt, error.headers.get("Retry-After") if error.headers else None)
+            print(f"HTTP {error.code}; mencoba ulang {attempt + 1}/{MAX_HTTP_RETRIES} dalam {delay:g} detik.")
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            if attempt >= MAX_HTTP_RETRIES:
+                raise
+            delay = _retry_delay(attempt)
+            print(f"Koneksi sementara gagal ({error}); mencoba ulang {attempt + 1}/{MAX_HTTP_RETRIES} dalam {delay:g} detik.")
+        time.sleep(delay)
+    raise RuntimeError("Permintaan jaringan gagal setelah seluruh percobaan ulang.")
 
 def download_source(job, folder):
     target = os.path.join(folder, "source.mp4")
