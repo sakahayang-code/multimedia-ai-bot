@@ -107,6 +107,10 @@ Pekerjaan yang macet akan dikembalikan ke antrean setelah enam jam.
 - Video hasil dibatasi 48 MB per klip.
 - Termux harus online, memiliki ruang penyimpanan cukup, dan tetap aktif. Proses berhenti jika Android mematikan Termux.
 
+## Ketahanan koneksi
+
+Worker otomatis mencoba ulang hingga 3 kali untuk gangguan jaringan sementara dan respons HTTP 408, 429, 500, 502, 503, atau 504. Jeda meningkat bertahap (1, 2, lalu 4 detik), dan nilai Retry-After numerik dari server dihormati hingga maksimum 60 detik. Respons 4xx permanen seperti 400/401 tidak diulang. Pengiriman klip multipart tidak diulang otomatis untuk menghindari risiko klip terkirim ganda jika koneksi terputus setelah server menerima unggahan.
+
 ## Troubleshooting
 
 - Unauthorized: samakan secret CLIPPER_AGENT_TOKEN di Cloudflare dan Termux.
