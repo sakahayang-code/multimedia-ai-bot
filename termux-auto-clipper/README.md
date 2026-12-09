@@ -1,75 +1,96 @@
 # AI Auto Clipper (Telegram + Termux)
 
-Fitur ini menambahkan perintah Telegram `/clip` dengan mesin rendering di Android/Termux. Worker hanya mengelola antrean; unduhan, analisis audio Gemini, dan rendering FFmpeg berjalan di HP.
+Fitur ini menambahkan perintah /clip dengan mesin rendering di Android/Termux. Worker mengambil antrean dari Cloudflare Worker; unduhan, analisis audio Gemini, dan rendering FFmpeg berjalan di HP.
 
-## Alur penggunaan
+## Instalasi otomatis (disarankan)
 
-1. Kirim `/clip` lalu unggah video Telegram (maksimum unduhan Bot API 20 MB), atau kirim `/clip https://youtu.be/...`.
-2. Worker memasukkan pekerjaan ke antrean D1.
-3. Worker Termux mengambil pekerjaan, mengunduh sumber, mengekstrak audio, dan meminta Gemini memilih momen.
-4. FFmpeg membuat video vertikal 9:16 dan membakar teks subtitle yang dihasilkan AI.
-5. Setiap klip dikirim kembali ke chat Telegram.
+Gunakan Termux dari F-Droid atau GitHub. Karena repository ini privat, autentikasi GitHub diperlukan saat clone pertama. Jangan menaruh Personal Access Token di URL, file skrip, atau chat.
 
-## Persyaratan
-
-- Android dengan Termux (versi F-Droid/GitHub disarankan).
-- Bot Telegram yang webhook-nya mengarah ke Worker ini.
-- Cloudflare D1 binding `DB` yang sudah digunakan aplikasi.
-- Gemini API key.
-- Termux harus tetap berjalan dan tidak dibatasi optimasi baterai selama pemrosesan.
-- Gunakan hanya video yang Anda miliki atau memiliki izin untuk diproses.
-
-## Setup Termux
-
-Salin folder `termux-auto-clipper` ke HP atau clone repository, lalu jalankan:
-
-```bash
+~~~bash
 pkg update -y
-pkg install python ffmpeg git -y
-python -m pip install --upgrade pip yt-dlp
-```
+pkg install git -y
+git clone https://github.com/sakahayang-code/multimedia-ai-bot.git
+cd multimedia-ai-bot/termux-auto-clipper
+bash install.sh
+~~~
 
-Atur variabel lingkungan (jangan masukkan token ke repository):
+Saat Git meminta autentikasi untuk repository privat, masukkan username GitHub dan gunakan Personal Access Token dengan akses baca repository sebagai password. Jangan bagikan token tersebut. Jika repository sudah ada di HP, cukup jalankan bash install.sh dari folder worker.
 
-```bash
+Installer akan:
+- Memasang Python, FFmpeg, FFprobe, Git, curl, dan yt-dlp.
+- Meminta URL Worker Cloudflare, CLIPPER_AGENT_TOKEN, GEMINI_API_KEY, dan TELEGRAM_BOT_TOKEN secara interaktif (token tidak ditampilkan saat diketik).
+- Menyimpan konfigurasi hanya di ~/.config/multimedia-ai-bot/clipper.env dengan izin direktori 700 dan file 600.
+- Membuat perintah lokal untuk diagnostik dan menjalankan worker.
+
+## Diagnostik dan menjalankan worker
+
+Jalankan pemeriksaan kapan saja:
+
+~~~bash
+bash ~/multimedia-ai-bot/termux-auto-clipper/diagnose.sh
+~~~
+
+Jalankan worker:
+
+~~~bash
+bash ~/multimedia-ai-bot/termux-auto-clipper/run.sh
+~~~
+
+Diagnostik memeriksa binary lokal, variabel konfigurasi, konektivitas dan autentikasi Worker (tanpa mengambil job), Telegram Bot API melalui getMe, serta akses Gemini API dan daftar model. Probe Worker memakai rute agent yang tidak dikenal; kode saat ini memastikan autentikasi dan binding D1 sebelum mengembalikan 404, sehingga pemeriksaan ini tidak mengklaim atau mengambil pekerjaan antrean.
+
+## Konfigurasi manual (opsional)
+
+~~~bash
+pkg update -y
+pkg install python ffmpeg git curl -y
+python -m pip install --upgrade yt-dlp
+~~~
+
+Atur variabel lingkungan pada sesi shell:
+
+~~~bash
 export CLIPPER_WORKER_URL="https://YOUR-WORKER.workers.dev"
 export CLIPPER_AGENT_TOKEN="TOKEN_ACAK_PANJANG"
 export TELEGRAM_BOT_TOKEN="TOKEN_BOT_TELEGRAM"
 export GEMINI_API_KEY="GEMINI_API_KEY"
 export GEMINI_MODEL="gemini-2.5-flash"
-```
+~~~
 
-Jalankan agent:
+Lalu jalankan python worker.py.
 
-```bash
-python worker.py
-```
+## Alur penggunaan
 
-Agar tetap aktif, jalankan Termux dengan wake lock:
+1. Kirim /clip lalu unggah video Telegram (maksimum unduhan Bot API 20 MB), atau kirim /clip https://youtu.be/....
+2. Worker memasukkan pekerjaan ke antrean D1.
+3. Worker Termux mengambil pekerjaan, mengunduh sumber, mengekstrak audio, dan meminta Gemini memilih momen.
+4. FFmpeg membuat video vertikal 9:16 dan membakar teks subtitle yang dihasilkan AI.
+5. Setiap klip dikirim kembali ke chat Telegram.
 
-```bash
-termux-wake-lock
-python worker.py
-```
+## Persyaratan dan konfigurasi Cloudflare
 
-## Konfigurasi Cloudflare
+- Android dengan Termux; Termux harus tetap berjalan dan tidak dibatasi optimasi baterai.
+- Bot Telegram yang webhook-nya mengarah ke Worker ini.
+- Cloudflare D1 binding DB.
+- Worker Cloudflare harus sudah di-deploy dan secret CLIPPER_AGENT_TOKEN harus sama dengan nilai lokal.
+- Gemini API key dan token bot Telegram.
+- Gunakan hanya video yang Anda miliki atau memiliki izin untuk diproses.
 
-Tambahkan secret Worker bernama `CLIPPER_AGENT_TOKEN` dengan nilai yang sama seperti di Termux:
+Atur secret Worker melalui Cloudflare Dashboard atau:
 
-```bash
+~~~bash
 wrangler secret put CLIPPER_AGENT_TOKEN
-```
+~~~
 
-Deploy Worker setelah PR ditinjau dan di-merge oleh pemilik repository. Tidak ada secret/token yang disimpan di source code.
+Merge PR tidak otomatis men-deploy Worker. Deployment tetap melalui prosedur produksi yang disetujui pemilik repository. Tidak ada token yang disimpan dalam source code.
 
 ## Endpoint internal agent
 
-Semua endpoint agent memerlukan header `Authorization: Bearer <CLIPPER_AGENT_TOKEN>`.
+Semua endpoint agent memerlukan header Authorization: Bearer CLIPPER_AGENT_TOKEN.
 
-- `GET /api/clipper/agent/jobs` — klaim satu pekerjaan antrean.
-- `POST /api/clipper/agent/complete` — unggah satu klip MP4 (multipart: `jobId`, `caption`, `video`).
-- `POST /api/clipper/agent/finish` — tandai pekerjaan selesai setelah semua klip terkirim.
-- `POST /api/clipper/agent/fail` — laporkan kegagalan.
+- GET /api/clipper/agent/jobs — klaim satu pekerjaan antrean.
+- POST /api/clipper/agent/complete — unggah satu klip MP4 (multipart: jobId, caption, video).
+- POST /api/clipper/agent/finish — tandai pekerjaan selesai setelah semua klip terkirim.
+- POST /api/clipper/agent/fail — laporkan kegagalan.
 
 Pekerjaan yang macet akan dikembalikan ke antrean setelah enam jam.
 
@@ -84,8 +105,10 @@ Pekerjaan yang macet akan dikembalikan ke antrean setelah enam jam.
 
 ## Troubleshooting
 
-- `Unauthorized`: pastikan `CLIPPER_AGENT_TOKEN` sama di Worker dan Termux.
-- Tidak ada job diproses: pastikan webhook Telegram menuju Worker dan kirim perintah `/clip`.
-- `ffmpeg`/ `ffprobe` tidak ditemukan: jalankan `pkg install ffmpeg`.
-- `yt-dlp` tidak ditemukan: jalankan `python -m pip install -U yt-dlp`.
-- Gemini gagal: periksa API key, kuota, dan model yang tersedia di akun Anda.
+- Unauthorized: samakan secret CLIPPER_AGENT_TOKEN di Cloudflare dan Termux.
+- D1 tidak tersedia: pastikan binding D1 DB dikonfigurasi pada Worker.
+- Tidak ada job diproses: pastikan webhook Telegram menuju Worker dan kirim perintah /clip.
+- ffmpeg/ffprobe tidak ditemukan: jalankan pkg install ffmpeg.
+- yt-dlp tidak ditemukan: jalankan python -m pip install -U yt-dlp.
+- Gemini gagal: periksa API key, kuota, billing, dan ketersediaan model.
+- Konfigurasi lokal tersimpan di ~/.config/multimedia-ai-bot/clipper.env; jangan unggah atau kirim file tersebut.
