@@ -4,17 +4,17 @@ import { getTelegramVideoMedia, handleAutoClipperTelegramWebhook, hasValidTelegr
 
 const SECRET = "test-webhook-secret-32-characters";
 
-function request(secret, path = "/webhook", method = "POST") {
+function request(secret, path = "/webhook", method = "POST", payload = { update_id: 1 }) {
   const headers = new Headers();
   if (secret !== undefined) headers.set("x-telegram-bot-api-secret-token", secret);
   return new Request("https://example.workers.dev" + path, {
     method,
     headers,
-    body: method === "POST" ? JSON.stringify({ update_id: 1 }) : undefined
+    body: method === "POST" ? JSON.stringify(payload) : undefined
   });
 }
 
-function mockEnv() {
+function mockEnv(rows = []) {
   const calls = [];
   const DB = {
     prepare(sql) {
@@ -22,7 +22,8 @@ function mockEnv() {
       return {
         bind() { return this; },
         async run() { return { meta: { changes: 0 } }; },
-        async first() { return null; }
+        async first() { return null; },
+        async all() { return { results: rows }; }
       };
     }
   };
@@ -78,4 +79,65 @@ test("non-video documents are not treated as clip sources", () => {
 test("native Telegram video takes precedence over document metadata", () => {
   const video = { file_id: "native-video-id" };
   assert.equal(getTelegramVideoMedia({ video, document: { mime_type: "video/mp4" } }), video);
+});
+
+
+test("clipstatus returns only the requesting user's latest job statuses", async () => {
+  const rows = [
+    { id: "12345678-aaaa", status: "processing" },
+    { id: "87654321-bbbb", status: "completed" }
+  ];
+  const { env, calls } = mockEnv(rows);
+  const originalFetch = globalThis.fetch;
+  let sentPayload;
+  globalThis.fetch = async (url, options) => {
+    sentPayload = JSON.parse(options.body);
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 99 } }), {
+      status: 200,
+      headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    const update = {
+      message: {
+        chat: { id: 123 },
+        from: { id: 456 },
+        text: "/clipstatus"
+      }
+    };
+    const response = await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
+    assert.equal(response.status, 200);
+    assert.equal(sentPayload.chat_id, 123);
+    assert.match(sentPayload.text, /12345678 — Sedang diproses/);
+    assert.match(sentPayload.text, /87654321 — Selesai/);
+    assert.ok(calls.some(sql => /WHERE user_id=\? AND chat_id=\?/.test(sql)));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("clipstatus gives a helpful message when the user has no jobs", async () => {
+  const { env } = mockEnv([]);
+  const originalFetch = globalThis.fetch;
+  let sentText = "";
+  globalThis.fetch = async (_url, options) => {
+    sentText = JSON.parse(options.body).text;
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 100 } }), {
+      status: 200,
+      headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    const update = {
+      message: {
+        chat: { id: 123 },
+        from: { id: 456 },
+        text: "/clipstatus"
+      }
+    };
+    await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
+    assert.match(sentText, /Belum ada pekerjaan Auto Clipper/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
