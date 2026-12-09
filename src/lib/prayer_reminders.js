@@ -12,6 +12,12 @@ const MAX_RECIPIENTS_PER_CRON = 100;
 const PRAYER_CRON_CONCURRENCY = 10;
 const PRAYER_GRACE_MINUTES = 10;
 
+export function classifyPrayerWaHttpStatus(status) {
+  const code = Number(status);
+  // Explicit 4xx rejection is safe to retry; timeout/early-data and 5xx are ambiguous.
+  return code >= 400 && code < 500 && ![408, 425].includes(code) ? "retryable" : "unknown";
+}
+
 export function isPrayerReminderDue(nowMinute, prayerMinute, graceMinutes = PRAYER_GRACE_MINUTES) {
   return Number.isFinite(nowMinute) && Number.isFinite(prayerMinute) && nowMinute >= prayerMinute && nowMinute - prayerMinute <= graceMinutes;
 }

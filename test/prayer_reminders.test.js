@@ -167,6 +167,16 @@ function makePrayerCronEnv() {
   return { DB: new FakePrayerD1(row) };
 }
 
+test("WhatsApp gateway HTTP failures are classified safely for prayer reminders", async () => {
+  const { classifyPrayerWaHttpStatus } = await import("../src/lib/prayer_reminders.js");
+  for (const status of [400, 401, 403, 404, 422, 429]) {
+    assert.equal(classifyPrayerWaHttpStatus(status), "retryable", `HTTP ${status}`);
+  }
+  for (const status of [408, 425, 500, 502, 503, 504]) {
+    assert.equal(classifyPrayerWaHttpStatus(status), "unknown", `HTTP ${status}`);
+  }
+});
+
 test("Cron sends each due channel once and records both successful outcomes", async () => {
   const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
   const env = makePrayerCronEnv();
