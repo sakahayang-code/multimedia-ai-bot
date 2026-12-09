@@ -187,12 +187,23 @@ async function getPrayerTimes(env, row, dateInfo) {
   return timings;
 }
 
+async function processWithConcurrency(items, limit, worker) {
+  let next = 0;
+  const count = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(Array.from({ length: count }, async () => {
+    while (next < items.length) {
+      const item = items[next++];
+      await worker(item);
+    }
+  }));
+}
+
 export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs = Date.now() } = {}) {
   if (!env?.DB || typeof sendWaFn !== "function" || typeof sendTelegramFn !== "function") return { checked: 0, attempted: 0, sent: 0, failed: 0 };
   await ensureTable(env);
   const q = await env.DB.prepare("SELECT * FROM prayer_reminders WHERE is_active=1 ORDER BY COALESCE(last_processed_at, '') ASC, id ASC LIMIT " + MAX_RECIPIENTS_PER_CRON).all();
   let attempted = 0, sent = 0, failed = 0;
-  for (const row of q.results || []) {
+  await processWithConcurrency(q.results || [], PRAYER_CRON_CONCURRENCY, async (row) => {
     try {
       const dateInfo = getLocalDateParts(nowMs, row.timezone);
       const timings = await getPrayerTimes(env, row, dateInfo);
@@ -219,25 +230,20 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
         const minute = String(timings[prayer.key] % 60).padStart(2, "0");
         const message = prayer.icon + " Waktu Sholat " + prayer.label + "\n\nAssalamu'alaikum " + row.name + ". Waktu " + prayer.label + " telah tiba.\n\n📍 Lokasi: " + row.latitude + ", " + row.longitude + "\n🕒 Jadwal: " + hour + ":" + minute + " (" + row.timezone.replace("Asia/", "") + ")\n\nMari tunaikan sholat tepat waktu. Semoga Allah menerima ibadah kita.";
         const errors = [];
-        if (!current.wa) {
-          try {
-            const result = await sendWaFn(row.phone, message);
-            if (result === false) throw new Error("Gateway menolak pengiriman");
-            current.wa = true;
-            todayState[prayer.key] = current;
-            delivery[dateInfo.date] = todayState;
-            await env.DB.prepare("UPDATE prayer_reminders SET sent_json=? WHERE id=?").bind(JSON.stringify(delivery), row.id).run();
-          } catch (error) { errors.push("WhatsApp: " + String(error?.message || error).slice(0, 180)); }
-        }
-        if (!current.telegram) {
-          try {
-            const result = await sendTelegramFn(row.telegram_chat_id, message);
-            if (result === false) throw new Error("Telegram menolak pengiriman");
-            current.telegram = true;
-            todayState[prayer.key] = current;
-            delivery[dateInfo.date] = todayState;
-            await env.DB.prepare("UPDATE prayer_reminders SET sent_json=? WHERE id=?").bind(JSON.stringify(delivery), row.id).run();
-          } catch (error) { errors.push("Telegram: " + String(error?.message || error).slice(0, 180)); }
+        const deliveries = [];
+        if (!current.wa) deliveries.push(["WhatsApp", () => sendWaFn(row.phone, message)]);
+        if (!current.telegram) deliveries.push(["Telegram", () => sendTelegramFn(row.telegram_chat_id, message)]);
+        const outcomes = await Promise.allSettled(deliveries.map(([, send]) => send()));
+        for (let i = 0; i < outcomes.length; i++) {
+          const channel = deliveries[i][0];
+          const outcome = outcomes[i];
+          if (outcome.status === "fulfilled" && outcome.value !== false && outcome.value != null) {
+            if (channel === "WhatsApp") current.wa = true;
+            if (channel === "Telegram") current.telegram = true;
+          } else {
+            const reason = outcome.status === "rejected" ? outcome.reason : new Error("Kanal menolak pengiriman");
+            errors.push(channel + ": " + String(reason?.message || reason).slice(0, 180));
+          }
         }
         todayState[prayer.key] = current;
         delivery[dateInfo.date] = todayState;
@@ -245,12 +251,12 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
           .bind(JSON.stringify(delivery), current.wa && current.telegram ? "sent " + prayer.label : "partial " + prayer.label, errors.join("; ").slice(0, 500) || null, row.id).run();
         if (current.wa && current.telegram) sent++; else failed++;
       }
-      await env.DB.prepare("UPDATE prayer_reminders SET last_processed_at=datetime('now') WHERE id=?").bind(row.id).run();
+      await env.DB.prepare("UPDATE prayer_reminders SET last_processed_at=strftime('%Y-%m-%d %H:%M:%f','now'), last_processed_seq=(SELECT COALESCE(MAX(last_processed_seq),0)+1 FROM prayer_reminders) WHERE id=?").bind(row.id).run();
     } catch (error) {
       failed++;
-      await env.DB.prepare("UPDATE prayer_reminders SET last_processed_at=datetime('now'),last_status='schedule_error',last_error=?,updated_at=datetime('now') WHERE id=?").bind(String(error?.message || error).slice(0, 500), row.id).run().catch(() => {});
+      await env.DB.prepare("UPDATE prayer_reminders SET last_processed_at=strftime('%Y-%m-%d %H:%M:%f','now'), last_processed_seq=(SELECT COALESCE(MAX(last_processed_seq),0)+1 FROM prayer_reminders),last_status='schedule_error',last_error=?,updated_at=datetime('now') WHERE id=?").bind(String(error?.message || error).slice(0, 500), row.id).run().catch(() => {});
       console.error("Prayer reminder processing failed:", row.id, error);
     }
-  }
-  return { checked: (q.results || []).length, limit: MAX_RECIPIENTS_PER_CRON, attempted, sent, failed };
+  });
+  return { checked: (q.results || []).length, limit: MAX_RECIPIENTS_PER_CRON, concurrency: PRAYER_CRON_CONCURRENCY, attempted, sent, failed };
 }
