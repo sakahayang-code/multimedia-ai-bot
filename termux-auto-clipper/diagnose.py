@@ -15,7 +15,9 @@ def report(name, ok, detail):
     print(("[OK] " if ok else "[GAGAL] ") + name + ": " + detail)
 
 def http_json(url, headers=None, timeout=15):
-    request = urllib.request.Request(url, headers=headers or {})
+    request_headers = {"User-Agent": "curl/8.0.0"}
+    request_headers.update(headers or {})
+    request = urllib.request.Request(url, headers=request_headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read()
