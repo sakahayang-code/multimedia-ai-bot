@@ -203,6 +203,13 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
         const key = dateInfo.date + ":" + prayer.key;
         const current = todayState[prayer.key] || { wa: false, telegram: false };
         if (current.wa && current.telegram) continue;
+        if (!isPrayerReminderDue(dateInfo.minute, timings[prayer.key])) {
+          todayState[prayer.key] = { wa: true, telegram: true, skipped: true };
+          delivery[dateInfo.date] = todayState;
+          await env.DB.prepare("UPDATE prayer_reminders SET sent_json=?,last_status=?,updated_at=datetime('now') WHERE id=?")
+            .bind(JSON.stringify(delivery), "skipped late " + prayer.label, row.id).run();
+          continue;
+        }
         const claim = await env.DB.prepare("UPDATE prayer_reminders SET last_attempt_key=?,last_attempt_at=datetime('now'),last_status='sending',last_error=NULL WHERE id=? AND is_active=1 AND (last_attempt_key IS NULL OR last_attempt_key<>? OR last_attempt_at<datetime('now','-4 minutes'))").bind(key, row.id, key).run();
         if (!(claim.meta?.changes > 0)) continue;
         attempted++;
@@ -236,11 +243,12 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
           .bind(JSON.stringify(delivery), current.wa && current.telegram ? "sent " + prayer.label : "partial " + prayer.label, errors.join("; ").slice(0, 500) || null, row.id).run();
         if (current.wa && current.telegram) sent++; else failed++;
       }
+      await env.DB.prepare("UPDATE prayer_reminders SET last_processed_at=datetime('now') WHERE id=?").bind(row.id).run();
     } catch (error) {
       failed++;
-      await env.DB.prepare("UPDATE prayer_reminders SET last_status='schedule_error',last_error=?,updated_at=datetime('now') WHERE id=?").bind(String(error?.message || error).slice(0, 500), row.id).run().catch(() => {});
+      await env.DB.prepare("UPDATE prayer_reminders SET last_processed_at=datetime('now'),last_status='schedule_error',last_error=?,updated_at=datetime('now') WHERE id=?").bind(String(error?.message || error).slice(0, 500), row.id).run().catch(() => {});
       console.error("Prayer reminder processing failed:", row.id, error);
     }
   }
-  return { checked: (q.results || []).length, attempted, sent, failed };
+  return { checked: (q.results || []).length, limit: MAX_RECIPIENTS_PER_CRON, attempted, sent, failed };
 }
