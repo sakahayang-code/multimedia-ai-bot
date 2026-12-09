@@ -39,4 +39,6 @@ jobs:
         run: bash -n termux-auto-clipper/install.sh
 
       - name: Validate Python worker and diagnostics syntax
-        run: python -m py_compile termux-auto-clipper/worker.py termux-auto-clipper/diagnose.py
+        run: python -m py_compile termux-auto-clipper/worker.py termux-auto-clipper/diagnose.py test/test_auto_clipper_worker.py
+      - name: Test long-video segmentation helpers
+        run: python -m unittest test.test_auto_clipper_worker

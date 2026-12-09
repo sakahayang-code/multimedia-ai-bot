@@ -62,7 +62,7 @@ Lalu jalankan python worker.py.
 
 1. Kirim /clip lalu unggah video Telegram (maksimum unduhan Bot API 20 MB), atau kirim /clip https://youtu.be/....
 2. Worker memasukkan pekerjaan ke antrean D1.
-3. Worker Termux mengambil pekerjaan, mengunduh sumber, mengekstrak audio, dan meminta Gemini memilih momen.
+3. Worker Termux mengambil pekerjaan, mengunduh sumber, membagi audio menjadi segmen 8 menit (overlap 5 detik), lalu meminta Gemini menilai momen pada setiap segmen.
 4. FFmpeg membuat video vertikal 9:16 dan membakar teks subtitle yang dihasilkan AI.
 5. Setiap klip dikirim kembali ke chat Telegram.
 
@@ -97,7 +97,7 @@ Pekerjaan yang macet akan dikembalikan ke antrean setelah enam jam.
 ## Batasan MVP
 
 - Telegram Bot API standar membatasi unduhan file bot hingga 20 MB; untuk video lebih besar gunakan YouTube.
-- Analisis audio Gemini dibatasi 14 MiB setelah kompresi agar payload Base64 dan overhead JSON tetap berada di bawah batas inline request. Video panjang dapat ditolak dan perlu dipotong dahulu.
+- Audio dianalisis per segmen maksimal 8 menit dengan overlap 5 detik. Setiap segmen dikirim terpisah ke Gemini, sehingga video panjang tidak perlu dimuat sebagai satu payload audio. Batas pengaman 14 MiB tetap berlaku untuk setiap segmen. Timestamp lokal dikonversi ke waktu video asli; klip duplikat atau bertumpang tindih disaring berdasarkan skor AI. Durasi total video maksimum tetap 4 jam.
 - Maksimum 8 klip per video, masing-masing 10–60 detik.
 - Subtitle MVP berupa teks ringkas hasil AI pada klip, bukan subtitle kata-per-kata dengan sinkronisasi presisi.
 - Video hasil dibatasi 48 MB per klip.

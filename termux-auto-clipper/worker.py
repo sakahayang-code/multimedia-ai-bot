@@ -11,6 +11,9 @@ POLL_SECONDS = max(3, int(os.environ.get("CLIPPER_POLL_SECONDS", "8")))
 MAX_CLIPS = 8
 MAX_CLIP_SECONDS = 60
 MAX_AUDIO_BYTES = 14 * 1024 * 1024
+SEGMENT_SECONDS = 8 * 60
+SEGMENT_OVERLAP_SECONDS = 5
+MIN_SEGMENT_TAIL_SECONDS = 15
 
 def run(args, timeout=3600):
     return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout)
@@ -48,37 +51,129 @@ def probe_duration(path):
         raise RuntimeError("Durasi video tidak valid atau melebihi 4 jam.")
     return duration
 
-def analyze_with_gemini(video, duration, folder):
-    audio = os.path.join(folder, "analysis.mp3")
-    run(["ffmpeg", "-y", "-i", video, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", audio], timeout=900)
-    size = os.path.getsize(audio)
-    if size > MAX_AUDIO_BYTES:
-        raise RuntimeError("Audio analisis melebihi 14 MiB agar payload Base64 tetap berada di bawah batas inline request Gemini. Gunakan video yang lebih pendek.")
-    encoded = base64.b64encode(open(audio, "rb").read()).decode("ascii")
-    prompt = (
-        "Dengarkan audio berbahasa Indonesia atau bahasa lain berikut dan pilih momen terbaik untuk video pendek. "
-        "Kembalikan HANYA JSON valid berbentuk {\"clips\":[{\"start\":angka_detik,\"end\":angka_detik,\"title\":\"judul singkat\",\"reason\":\"alasan\",\"subtitle\":\"teks subtitle ringkas\"}]}. "
-        f"Durasi sumber {duration:.2f} detik. Pilih maksimal {MAX_CLIPS} klip, tiap klip 15 sampai {MAX_CLIP_SECONDS} detik, "
-        "utamakan ide utuh, kalimat kuat, tips, humor, insight, atau momen emosional; hindari jeda dan potongan di tengah kata. "
-        "Rentang harus berada dalam durasi sumber, tidak tumpang tindih, dan urut berdasarkan kualitas terbaik. "
-        "Subtitle harus berupa transkrip akurat ringkas dalam bahasa asli audio, jangan mengarang."
+def segment_window_starts(duration):
+    """Return segment offsets with a small overlap for boundary context."""
+    starts = []
+    start = 0.0
+    step = SEGMENT_SECONDS - SEGMENT_OVERLAP_SECONDS
+    while start < duration:
+        starts.append(start)
+        covered_until = start + SEGMENT_SECONDS
+        if covered_until >= duration or duration - covered_until <= MIN_SEGMENT_TAIL_SECONDS:
+            break
+        start += step
+    return starts
+
+
+def select_non_overlapping_clips(clips, limit=MAX_CLIPS):
+    """Prefer higher-scored moments and remove duplicates/overlapping ranges."""
+    ranked = sorted(
+        clips,
+        key=lambda item: (float(item.get("score", 50)), item["end"] - item["start"]),
+        reverse=True,
     )
-    body = json.dumps({"contents":[{"parts":[{"text":prompt},{"inline_data":{"mime_type":"audio/mpeg","data":encoded}}]}],"generationConfig":{"temperature":0.2,"responseMimeType":"application/json"}}).encode()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={urllib.parse.quote(GEMINI_KEY)}"
-    result = request_json(url, "POST", body, {"Content-Type":"application/json"}, timeout=240)
-    text = result["candidates"][0]["content"]["parts"][0]["text"]
-    parsed = json.loads(text)
-    clips = []
-    for item in parsed.get("clips", []):
-        start, end = float(item["start"]), float(item["end"])
-        if start < 0 or end <= start or end > duration + 0.5:
-            continue
-        if end - start < 10 or end - start > MAX_CLIP_SECONDS:
-            continue
-        clips.append({"start":start,"end":min(end,duration),"title":str(item.get("title","Klip AI"))[:80],"reason":str(item.get("reason",""))[:180],"subtitle":str(item.get("subtitle",""))[:1200]})
+    selected = []
+    for candidate in ranked:
+        overlaps = any(
+            min(candidate["end"], current["end"]) - max(candidate["start"], current["start"]) > 0.5
+            for current in selected
+        )
+        if not overlaps:
+            selected.append(candidate)
+        if len(selected) >= limit:
+            break
+    return sorted(selected, key=lambda item: float(item.get("score", 50)), reverse=True)
+
+
+def analyze_with_gemini(video, duration, folder):
+    """Analyze a long video's audio in bounded segments and restore global timestamps."""
+    candidates = []
+    segment_dir = os.path.join(folder, "analysis-segments")
+    os.makedirs(segment_dir, exist_ok=True)
+
+    for segment_index, offset in enumerate(segment_window_starts(duration), 1):
+        audio = os.path.join(segment_dir, f"segment-{segment_index:03}.mp3")
+        requested_duration = min(SEGMENT_SECONDS, duration - offset)
+        run([
+            "ffmpeg", "-y", "-ss", str(offset), "-i", video, "-t", str(requested_duration),
+            "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", audio
+        ], timeout=900)
+        size = os.path.getsize(audio)
+        if size <= 0:
+            raise RuntimeError(f"Segmen audio {segment_index} kosong atau gagal dibuat.")
+        if size > MAX_AUDIO_BYTES:
+            raise RuntimeError(
+                f"Audio segmen {segment_index} melebihi 14 MiB. "
+                "Proses dihentikan agar payload inline Gemini tetap aman."
+            )
+
+        with open(audio, "rb") as audio_file:
+            encoded = base64.b64encode(audio_file.read()).decode("ascii")
+        segment_duration = probe_duration(audio)
+        prompt = (
+            "Dengarkan audio berikut dan pilih momen terbaik untuk video pendek. "
+            "Kembalikan HANYA JSON valid berbentuk "
+            "{\"clips\":[{\"start\":angka_detik,\"end\":angka_detik,"
+            "\"score\":angka_0_sampai_100,\"title\":\"judul singkat\","
+            "\"reason\":\"alasan\",\"subtitle\":\"teks subtitle ringkas\"}]}. "
+            f"Durasi segmen ini {segment_duration:.2f} detik. "
+            f"Pilih maksimal {MAX_CLIPS} klip, tiap klip 10 sampai {MAX_CLIP_SECONDS} detik. "
+            "Nilai score berdasarkan kekuatan momen, keutuhan ide, dan potensi menarik penonton. "
+            "Utamakan ide utuh, kalimat kuat, tips, humor, insight, atau momen emosional; "
+            "hindari jeda dan potongan di tengah kata. Rentang harus berada dalam segmen ini "
+            "dan tidak tumpang tindih. Subtitle harus berupa transkrip akurat ringkas dalam "
+            "bahasa asli audio, jangan mengarang. Timestamp start/end bersifat lokal terhadap segmen."
+        )
+        body = json.dumps({
+            "contents": [{"parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": "audio/mpeg", "data": encoded}}
+            ]}],
+            "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"}
+        }).encode()
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+            f"?key={urllib.parse.quote(GEMINI_KEY)}"
+        )
+        result = request_json(
+            url, "POST", body, {"Content-Type": "application/json"}, timeout=240
+        )
+        try:
+            response_text = result["candidates"][0]["content"]["parts"][0]["text"]
+        except (KeyError, IndexError, TypeError):
+            message = result.get("promptFeedback", {}).get("blockReason") or "Gemini tidak mengembalikan kandidat analisis."
+            raise RuntimeError(f"Analisis Gemini pada segmen {segment_index} gagal: {message}")
+        try:
+            parsed = json.loads(response_text)
+        except (TypeError, ValueError):
+            raise RuntimeError(f"Gemini mengembalikan JSON tidak valid pada segmen {segment_index}.") from None
+
+        for item in parsed.get("clips", []):
+            try:
+                local_start, local_end = float(item["start"]), float(item["end"])
+                score = max(0.0, min(100.0, float(item.get("score", 50))))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if local_start < 0 or local_end <= local_start or local_end > segment_duration + 0.5:
+                continue
+            if local_end - local_start < 10 or local_end - local_start > MAX_CLIP_SECONDS:
+                continue
+            global_start = offset + local_start
+            global_end = min(offset + local_end, duration)
+            candidates.append({
+                "start": global_start,
+                "end": global_end,
+                "score": score,
+                "title": str(item.get("title", "Klip AI"))[:80],
+                "reason": str(item.get("reason", ""))[:180],
+                "subtitle": str(item.get("subtitle", ""))[:1200],
+            })
+
+    clips = select_non_overlapping_clips(candidates)
     if not clips:
-        raise RuntimeError("Gemini tidak menemukan rentang klip valid pada video ini.")
-    return clips[:MAX_CLIPS]
+        raise RuntimeError("Gemini tidak menemukan rentang klip valid pada seluruh segmen video.")
+    print(f"Analisis selesai: {len(segment_window_starts(duration))} segmen, {len(clips)} klip terpilih.")
+    return clips
 
 def srt_time(seconds):
     ms = int(max(0, seconds) * 1000)
