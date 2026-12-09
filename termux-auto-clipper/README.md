@@ -53,7 +53,7 @@ export CLIPPER_WORKER_URL="https://YOUR-WORKER.workers.dev"
 export CLIPPER_AGENT_TOKEN="TOKEN_ACAK_PANJANG"
 export TELEGRAM_BOT_TOKEN="TOKEN_BOT_TELEGRAM"
 export GEMINI_API_KEY="GEMINI_API_KEY"
-export GEMINI_MODEL="gemini-2.5-flash"
+export GEMINI_MODEL="gemini-3.5-flash-lite"
 ~~~
 
 Lalu jalankan python worker.py.

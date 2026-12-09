@@ -6,7 +6,8 @@ WORKER_URL = os.environ.get("CLIPPER_WORKER_URL", "").rstrip("/")
 AGENT_TOKEN = os.environ.get("CLIPPER_AGENT_TOKEN", "")
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite"
 POLL_SECONDS = max(3, int(os.environ.get("CLIPPER_POLL_SECONDS", "8")))
 MAX_CLIPS = 8
 MAX_CLIP_SECONDS = 60
@@ -78,6 +79,38 @@ def request_json(url, method="GET", data=None, headers=None, timeout=60):
             print(f"Koneksi sementara gagal ({error}); mencoba ulang {attempt + 1}/{MAX_HTTP_RETRIES} dalam {delay:g} detik.")
         time.sleep(delay)
     raise RuntimeError("Permintaan jaringan gagal setelah seluruh percobaan ulang.")
+
+
+def gemini_generate_content(body, timeout=240):
+    """Call the configured model and recover from the known retired-model 404."""
+    global GEMINI_MODEL
+    def endpoint(model):
+        return (
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            f"?key={urllib.parse.quote(GEMINI_KEY)}"
+        )
+    try:
+        return request_json(
+            endpoint(GEMINI_MODEL), "POST", body,
+            {"Content-Type": "application/json"}, timeout=timeout
+        )
+    except RuntimeError as error:
+        message = str(error).lower()
+        if "http 404" not in message or "no longer available" not in message:
+            raise
+        if GEMINI_MODEL == FALLBACK_GEMINI_MODEL:
+            raise
+        previous_model = GEMINI_MODEL
+        print(
+            f"Model Gemini {previous_model} sudah tidak tersedia; "
+            f"beralih otomatis ke {FALLBACK_GEMINI_MODEL}."
+        )
+        GEMINI_MODEL = FALLBACK_GEMINI_MODEL
+        return request_json(
+            endpoint(GEMINI_MODEL), "POST", body,
+            {"Content-Type": "application/json"}, timeout=timeout
+        )
+
 
 def download_source(job, folder):
     target = os.path.join(folder, "source.mp4")
@@ -190,13 +223,7 @@ def analyze_with_gemini(video, duration, folder):
             ]}],
             "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"}
         }).encode()
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-            f"?key={urllib.parse.quote(GEMINI_KEY)}"
-        )
-        result = request_json(
-            url, "POST", body, {"Content-Type": "application/json"}, timeout=240
-        )
+        result = gemini_generate_content(body, timeout=240)
         try:
             response_text = result["candidates"][0]["content"]["parts"][0]["text"]
         except (KeyError, IndexError, TypeError):

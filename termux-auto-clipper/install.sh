@@ -68,7 +68,7 @@ if [ "$REPLACE" != "no" ]; then
     printf 'export CLIPPER_AGENT_TOKEN=%q\n' "$AGENT_TOKEN"
     printf 'export GEMINI_API_KEY=%q\n' "$GEMINI_KEY"
     printf 'export TELEGRAM_BOT_TOKEN=%q\n' "$TELEGRAM_TOKEN"
-    printf 'export GEMINI_MODEL=%q\n' "gemini-2.5-flash"
+    printf 'export GEMINI_MODEL=%q\n' "gemini-3.5-flash-lite"
   } > "$CONFIG_FILE"
   chmod 600 "$CONFIG_FILE"
   unset AGENT_TOKEN GEMINI_KEY TELEGRAM_TOKEN
