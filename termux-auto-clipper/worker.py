@@ -38,8 +38,8 @@ def _format_http_error(error, url):
     for secret in (GEMINI_KEY, AGENT_TOKEN, TELEGRAM_TOKEN):
         if secret:
             body = body.replace(secret, "[REDACTED]")
-    body = re.sub(r"(?i)(key=)[^&\\s]+", r"\\1[REDACTED]", body)
-    body = re.sub(r"(?i)(bot)[0-9]{5,}:[A-Za-z0-9_-]+", r"\\1[REDACTED]", body)
+    body = re.sub(r"(?i)(key=)[^&\s]+", r"\1[REDACTED]", body)
+    body = re.sub(r"(?i)(bot)[0-9]{5,}:[A-Za-z0-9_-]+", r"\1[REDACTED]", body)
     if len(body) > 600:
         body = body[:600] + "..."
     detail = body or str(getattr(error, "reason", "tanpa detail respons"))
