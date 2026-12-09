@@ -5,7 +5,7 @@ async function ensureTable(env) {
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_wa_daily_due ON wa_daily_reminders(is_active,send_time)").run();
 }
 function phoneNumber(raw) {
-  let n = String(raw || "").replace(/\\D/g, "");
+  let n = String(raw || "").replace(/\D/g, "");
   if (n.startsWith("0")) n = "62" + n.slice(1);
   return n;
 }
@@ -22,7 +22,7 @@ async function list(env, chatId) {
   }
   for (const r of rows) {
     const status = r.is_active ? "🟢 Aktif" : "⏸ Nonaktif";
-    const msg = "🔔 Pengingat #" + r.id + "\\n" + status + "\\nKontak: " + r.phone + "\\nTujuan: " + r.purpose + "\\nJam: " + r.send_time + " WIB\\nPesan: " + r.message + "\\nTerakhir: " + (r.last_sent_date || "Belum terkirim") + " (" + (r.last_status || "-") + ")";
+    const msg = "🔔 Pengingat #" + r.id + "\n" + status + "\nKontak: " + r.phone + "\nTujuan: " + r.purpose + "\nJam: " + r.send_time + " WIB\nPesan: " + r.message + "\nTerakhir: " + (r.last_sent_date || "Belum terkirim") + " (" + (r.last_status || "-") + ")";
     await sendText(env, chatId, msg, { reply_markup: { inline_keyboard: [[{ text: r.is_active ? "⏸ Jeda" : "▶️ Aktifkan", callback_data: "wa_daily_toggle_" + r.id }, { text: "🗑 Hapus", callback_data: "wa_daily_delete_" + r.id }]] } });
   }
   await sendText(env, chatId, "Kelola pengingat:", { reply_markup: kb() });
@@ -30,18 +30,18 @@ async function list(env, chatId) {
 export async function handleWaDailyReminderCommand(env, chatId, userId, rawText, admin) {
   if (!admin) { await sendText(env, chatId, "Fitur ini khusus administrator."); return; }
   await ensureTable(env);
-  const rest = String(rawText || "").replace(/^\\/waingat\\b/i, "").trim();
+  const rest = String(rawText || "").replace(/^\/waingat\b/i, "").trim();
   const sub = rest.toLowerCase();
   if (!sub || ["menu", "daftar", "list"].includes(sub)) {
-    await sendText(env, chatId, "📅 WhatsApp Daily Reminder\\n\\nMengirim pesan berbeda ke setiap kontak secara otomatis setiap hari.\\n\\n/waingat tambah\\n/waingat daftar\\n/waingat jeda ID\\n/waingat aktif ID\\n/waingat hapus ID", { reply_markup: kb() });
+    await sendText(env, chatId, "📅 WhatsApp Daily Reminder\n\nMengirim pesan berbeda ke setiap kontak secara otomatis setiap hari.\n\n/waingat tambah\n/waingat daftar\n/waingat jeda ID\n/waingat aktif ID\n/waingat hapus ID", { reply_markup: kb() });
     return;
   }
   if (sub === "tambah" || sub === "add") {
     await env.DB.prepare("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind("admin_state_" + userId, "awaiting_wa_daily_add").run();
-    await sendText(env, chatId, "Kirim format:\\nNomor WA | HH:MM | Tujuan | Isi pesan\\n\\nContoh:\\n081234567890 | 08:00 | Pengingat pembayaran | Selamat pagi, jangan lupa melakukan pembayaran hari ini.\\n\\nZona waktu WIB. Ketik /cancel untuk batal.");
+    await sendText(env, chatId, "Kirim format:\nNomor WA | HH:MM | Tujuan | Isi pesan\n\nContoh:\n081234567890 | 08:00 | Pengingat pembayaran | Selamat pagi, jangan lupa melakukan pembayaran hari ini.\n\nZona waktu WIB. Ketik /cancel untuk batal.");
     return;
   }
-  const a = rest.split(/\\s+/), action = (a[0] || "").toLowerCase(), id = a[1] || "";
+  const a = rest.split(/\s+/), action = (a[0] || "").toLowerCase(), id = a[1] || "";
   if (["jeda", "pause", "aktif", "lanjut", "hapus", "delete"].includes(action) && id) {
     if (["hapus", "delete"].includes(action)) {
       await env.DB.prepare("DELETE FROM wa_daily_reminders WHERE id=?").bind(id).run();
@@ -67,11 +67,11 @@ export async function handleWaDailyReminderInput(env, chatId, userId, rawText) {
     return false;
   }
   const phone = phoneNumber(f[0]), time = f[1], purpose = f[2].slice(0, 120), message = f.slice(3).join(" | ").slice(0, 3000);
-  if (!/^\\d{10,15}$/.test(phone)) {
+  if (!/^\d{10,15}$/.test(phone)) {
     await sendText(env, chatId, "Nomor WA tidak valid. Gunakan contoh 6281234567890. Sesi tetap aktif; silakan coba lagi.");
     return false;
   }
-  if (!/^([01]\\d|2[0-3]):[0-5]\\d$/.test(time)) {
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) {
     await sendText(env, chatId, "Jam tidak valid. Gunakan HH:MM, misalnya 08:00. Sesi tetap aktif; silakan coba lagi.");
     return false;
   }
@@ -82,7 +82,7 @@ export async function handleWaDailyReminderInput(env, chatId, userId, rawText) {
   await ensureTable(env);
   const id = "wd_" + Date.now().toString(36);
   await env.DB.prepare("INSERT INTO wa_daily_reminders(id,phone,purpose,message,send_time,created_by) VALUES(?,?,?,?,?,?)").bind(id, phone, purpose, message, time, String(userId)).run();
-  await sendText(env, chatId, "✅ Pengingat tersimpan.\\nID: " + id + "\\nKontak: " + phone + "\\nTujuan: " + purpose + "\\nJam: " + time + " WIB\\nSistem akan mengirim setelah jam jadwal tercapai pada hari ini.", { reply_markup: kb() });
+  await sendText(env, chatId, "✅ Pengingat tersimpan.\nID: " + id + "\nKontak: " + phone + "\nTujuan: " + purpose + "\nJam: " + time + " WIB\nSistem akan mengirim setelah jam jadwal tercapai pada hari ini.", { reply_markup: kb() });
   return true;
 }
 export async function handleWaDailyReminderCallback(env, query, chatId, admin) {
@@ -94,7 +94,7 @@ export async function handleWaDailyReminderCallback(env, query, chatId, admin) {
     const uid = String(query?.from?.id || chatId);
     await env.DB.prepare("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind("admin_state_" + uid, "awaiting_wa_daily_add").run();
     await answerCallback(env, query.id, "Isi detail pengingat");
-    await sendText(env, chatId, "Kirim: Nomor WA | HH:MM | Tujuan | Isi pesan\\nKetik /cancel untuk batal.");
+    await sendText(env, chatId, "Kirim: Nomor WA | HH:MM | Tujuan | Isi pesan\nKetik /cancel untuk batal.");
     return true;
   }
   if (d === "wa_daily_list") { await answerCallback(env, query.id, "Memuat daftar"); await list(env, chatId); return true; }
