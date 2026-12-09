@@ -1479,7 +1479,7 @@ async function broadcastToAdmins(env, text, extra = {}) {
 async function sendWaText(env, toPhone, text) {
   try {
     const waConfig = await getWaGatewayConfig(env);
-    if (!waConfig || !waConfig.url) return { status: "retryable", reason: "WhatsApp gateway belum dikonfigurasi." };
+    if (!waConfig || !waConfig.url) return false;
     let clean = String(toPhone || "").replace(/\D/g, "");
     if (clean.startsWith("0")) clean = "62" + clean.slice(1);
     const res = await fetch(`${waConfig.url.replace(/\/+$/, "")}/send`, {
@@ -1491,18 +1491,10 @@ async function sendWaText(env, toPhone, text) {
       body: JSON.stringify({ to: clean, text: String(text) }),
       signal: AbortSignal.timeout(18000)
     });
-    if (res.ok) return true;
-    // A 4xx response is an explicit rejection; retryable inside the prayer grace window.
-    // 5xx may occur after upstream acceptance, so treat it as ambiguous.
-    if (res.status >= 400 && res.status < 500 && ![408, 425].includes(res.status)) {
-      return { status: "retryable", reason: "WhatsApp gateway HTTP " + res.status };
-    }
-    const error = new Error("WhatsApp gateway HTTP " + res.status);
-    error.status = res.status;
-    throw error;
+    return res.ok;
   } catch (e) {
     console.error("Gagal mengirim pesan WA:", e);
-    throw e;
+    return false;
   }
 }
 

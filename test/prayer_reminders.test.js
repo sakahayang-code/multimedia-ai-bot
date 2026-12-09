@@ -99,7 +99,10 @@ class FakePrayerD1 {
       run: async () => {
         if (sql.includes("last_attempt_key=?") && sql.includes("last_status='sending'")) {
           const [key] = values;
-          if (db.claimedKey === key) return { meta: { changes: 0 } };
+          const saved = JSON.parse(db.row.sent_json || "{}");
+          const hasRetryable = Object.values(saved).some(day => Object.values(day || {}).some(state =>
+            state && (state.wa === "retryable" || state.telegram === "retryable")));
+          if (db.claimedKey === key && !hasRetryable) return { meta: { changes: 0 } };
           db.claimedKey = key;
           db.row.last_attempt_key = key;
           return { meta: { changes: 1 } };
@@ -180,7 +183,7 @@ test("Cron retries explicitly rejected channel while preserving successful and a
   const sendWaFn = async () => { waCalls++; return waCalls === 1 ? { status: "retryable" } : true; };
   const sendTelegramFn = async () => { telegramCalls++; return { message_id: 3 }; };
   await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
-  await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
+  await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs: nowMs + 5 * 60 * 1000 });
   assert.equal(waCalls, 2);
   assert.equal(telegramCalls, 1);
   const saved = JSON.parse(env.DB.row.sent_json);

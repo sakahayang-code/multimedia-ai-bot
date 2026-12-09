@@ -247,7 +247,7 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
             .bind(JSON.stringify(delivery), "skipped late " + prayer.label, row.id).run();
           continue;
         }
-        const claim = await env.DB.prepare("UPDATE prayer_reminders SET last_attempt_key=?,last_attempt_at=datetime('now'),last_status='sending',last_error=NULL WHERE id=? AND is_active=1 AND (last_attempt_key IS NULL OR last_attempt_key<>? OR last_attempt_at<datetime('now','-15 minutes'))").bind(key, row.id, key).run();
+        const claim = await env.DB.prepare("UPDATE prayer_reminders SET last_attempt_key=?,last_attempt_at=datetime('now'),last_status='sending',last_error=NULL WHERE id=? AND is_active=1 AND (last_attempt_key IS NULL OR last_attempt_key<>? OR last_attempt_at<datetime('now','-4 minutes'))").bind(key, row.id, key).run();
         if (!(claim.meta?.changes > 0)) continue;
         attempted++;
         const hour = String(Math.floor(timings[prayer.key] / 60)).padStart(2, "0");
@@ -268,7 +268,7 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
         for (let i = 0; i < outcomes.length; i++) {
           const channel = deliveries[i][0];
           const outcome = outcomes[i];
-          if (outcome.status === "fulfilled" && outcome.value !== false && outcome.value != null) {
+          if (outcome.status === "fulfilled" && outcome.value !== false && outcome.value != null && outcome.value?.status !== "retryable") {
             if (channel === "WhatsApp") current.wa = true;
             if (channel === "Telegram") current.telegram = true;
           } else {
@@ -276,7 +276,8 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
             // Explicit HTTP 4xx rejection is safe to retry within the grace window.
             // Network errors and 5xx responses remain ambiguous to avoid duplicates.
             const status = Number(reason?.status);
-            const retryable = status >= 400 && status < 500 && ![408, 425].includes(status);
+            const retryable = outcome.status === "fulfilled" && outcome.value?.status === "retryable"
+              || (status >= 400 && status < 500 && ![408, 425].includes(status));
             const nextState = retryable ? "retryable" : "unknown";
             if (channel === "WhatsApp") current.wa = nextState;
             if (channel === "Telegram") current.telegram = nextState;
