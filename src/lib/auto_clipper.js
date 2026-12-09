@@ -86,12 +86,42 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
         queued: "Menunggu antrean",
         processing: "Sedang diproses",
         completed: "Selesai",
-        failed: "Gagal"
+        failed: "Gagal",
+        cancelled: "Dibatalkan"
       };
       const lines = jobs.map(job => `• ${String(job.id).slice(0, 8)} — ${labels[job.status] || "Status tidak dikenal"}`);
       await sendText(env, chatId, "📋 Status 5 pekerjaan Auto Clipper terakhir:\n" + lines.join("\n"));
     }
     return json({ ok: true, autoClipper: true, command: "clipstatus" });
+  }
+
+  if (/^\/clipcancel(?:@\w+)?(?:\s|$)/i.test(text)) {
+    const requestedId = text.replace(/^\/clipcancel(?:@\w+)?\s*/i, "").trim().toLowerCase();
+    if (!/^[0-9a-f-]{8,36}$/.test(requestedId)) {
+      await sendText(env, chatId, "Gunakan /clipcancel diikuti ID pekerjaan (minimal 8 karakter), misalnya /clipcancel 1234abcd. Lihat ID melalui /clipstatus.");
+      return json({ ok: true, autoClipper: true, command: "clipcancel" });
+    }
+    const matches = await env.DB.prepare(
+      "SELECT id,status FROM auto_clipper_jobs WHERE id LIKE ? AND user_id=? AND chat_id=? LIMIT 2"
+    ).bind(requestedId + "%", String(userId), String(chatId)).all();
+    const jobs = Array.isArray(matches?.results) ? matches.results : [];
+    if (!jobs.length) {
+      await sendText(env, chatId, "Pekerjaan tidak ditemukan pada akun/chat ini. Periksa ID dengan /clipstatus.");
+    } else if (jobs.length > 1) {
+      await sendText(env, chatId, "ID terlalu pendek dan cocok dengan beberapa pekerjaan. Gunakan lebih banyak karakter ID.");
+    } else if (jobs[0].status !== "queued") {
+      await sendText(env, chatId, jobs[0].status === "processing"
+        ? "Pekerjaan sudah diproses worker dan tidak dapat dibatalkan."
+        : "Hanya pekerjaan yang masih menunggu antrean yang dapat dibatalkan.");
+    } else {
+      const result = await env.DB.prepare(
+        "UPDATE auto_clipper_jobs SET status='cancelled',updated_at=? WHERE id=? AND user_id=? AND chat_id=? AND status='queued'"
+      ).bind(Date.now(), jobs[0].id, String(userId), String(chatId)).run();
+      await sendText(env, chatId, result.meta?.changes
+        ? `Pekerjaan ${jobs[0].id.slice(0, 8)} berhasil dibatalkan.`
+        : "Pekerjaan tidak berubah; mungkin sudah mulai diproses. Periksa kembali dengan /clipstatus.");
+    }
+    return json({ ok: true, autoClipper: true, command: "clipcancel" });
   }
 
   if (/^\/clip(?:@\w+)?(?:\s|$)/i.test(text)) {
