@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getLocalDateParts, parsePrayerTimings, isPrayerReminderDue, isValidIndonesiaCoordinatesAndTimezone, buildPrayerTimingsUrl, processWithConcurrency, getLatePrayerDeliveryState } from "../src/lib/prayer_reminders.js";
+import { getLocalDateParts, parsePrayerTimings, normalizeCachedPrayerTimings, summarizeUnresolvedPrayerDeliveries, isPrayerReminderDue, isValidIndonesiaCoordinatesAndTimezone, buildPrayerTimingsUrl, processWithConcurrency, getLatePrayerDeliveryState } from "../src/lib/prayer_reminders.js";
 
 test("getLocalDateParts converts UTC instants into the configured Indonesian timezone", () => {
   const instant = Date.parse("2026-12-09T00:30:00.000Z");
@@ -24,6 +24,33 @@ test("parsePrayerTimings rejects missing and out-of-range times", () => {
   assert.throws(() => parsePrayerTimings({
     Fajr: "25:00", Dhuhr: "11:50", Asr: "15:10", Maghrib: "17:58", Isha: "19:08"
   }), /Subuh/);
+  assert.throws(() => parsePrayerTimings({
+    Fajr: "04:25garbage", Dhuhr: "11:50", Asr: "15:10", Maghrib: "17:58", Isha: "19:08"
+  }), /Subuh/);
+});
+
+test("cached prayer timings must contain all five valid minute-of-day values", () => {
+  const valid = { Fajr: 265, Dhuhr: 710, Asr: 910, Maghrib: 1078, Isha: 1148 };
+  assert.deepEqual(normalizeCachedPrayerTimings(valid), valid);
+  assert.equal(normalizeCachedPrayerTimings({ ...valid, Isha: null }), null);
+  assert.equal(normalizeCachedPrayerTimings({ ...valid, Fajr: 1440 }), null);
+  assert.equal(normalizeCachedPrayerTimings({ Fajr: 265 }), null);
+  assert.equal(normalizeCachedPrayerTimings("not-json"), null);
+});
+
+test("unresolved prayer delivery states are visible for manual reconciliation", () => {
+  assert.deepEqual(summarizeUnresolvedPrayerDeliveries(JSON.stringify({
+    "2026-12-09": {
+      Fajr: { wa: "unknown", telegram: true },
+      Dhuhr: { wa: "retryable", telegram: "pending" },
+      Asr: { wa: false, telegram: false }
+    }
+  })), [
+    "2026-12-09 Subuh WhatsApp: unknown",
+    "2026-12-09 Dzuhur WhatsApp: retryable",
+    "2026-12-09 Dzuhur Telegram: pending"
+  ]);
+  assert.deepEqual(summarizeUnresolvedPrayerDeliveries("{broken"), []);
 });
 
 test("isPrayerReminderDue accepts only the configured delivery window", () => {
@@ -37,6 +64,10 @@ test("coordinate range and supported Indonesian timezone are validated without g
   assert.equal(isValidIndonesiaCoordinatesAndTimezone(-7.3274, 108.2207, "Asia/Jakarta"), true);
   assert.equal(isValidIndonesiaCoordinatesAndTimezone(-8.65, 115.22, "Asia/Makassar"), true);
   assert.equal(isValidIndonesiaCoordinatesAndTimezone(-5.1, 119.4, "Asia/Makassar"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(1.0, 125.5, "Asia/Makassar"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-3.7, 127.3, "Asia/Jayapura"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(1.0, 125.5, "Asia/Jayapura"), false);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-3.7, 127.3, "Asia/Makassar"), false);
   assert.equal(isValidIndonesiaCoordinatesAndTimezone(-2.5, 140.7, "Asia/Jayapura"), true);
   assert.equal(isValidIndonesiaCoordinatesAndTimezone(-7.3274, 108.2207, "Asia/Makassar"), false);
   // Obvious timezone mismatches are rejected by approximate regional bands.
