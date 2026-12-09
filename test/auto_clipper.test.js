@@ -203,3 +203,26 @@ test("clipcancel rejects malformed or missing job IDs", async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+
+test("cliphelp returns the supported Auto Clipper commands", async () => {
+  const { env } = mockEnv([]);
+  const originalFetch = globalThis.fetch;
+  let sentText = "";
+  globalThis.fetch = async (_url, options) => {
+    sentText = JSON.parse(options.body).text;
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 104 } }), {
+      status: 200, headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    const update = { message: { chat: { id: 123 }, from: { id: 456 }, text: "/cliphelp" } };
+    const response = await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
+    assert.equal(response.status, 200);
+    assert.match(sentText, /\/clipstatus/);
+    assert.match(sentText, /\/clipcancel ID/);
+    assert.match(sentText, /Worker Termux harus aktif/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
