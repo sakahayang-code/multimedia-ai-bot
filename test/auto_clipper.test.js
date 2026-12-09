@@ -14,7 +14,7 @@ function request(secret, path = "/webhook", method = "POST", payload = { update_
   });
 }
 
-function mockEnv(rows = []) {
+function mockEnv(rows = [], activeCount = 0) {
   const calls = [];
   const DB = {
     prepare(sql) {
@@ -22,7 +22,7 @@ function mockEnv(rows = []) {
       return {
         bind() { return this; },
         async run() { return { meta: { changes: 1 } }; },
-        async first() { return null; },
+        async first() { return { active_count: activeCount }; },
         async all() { return { results: rows }; }
       };
     }
@@ -222,6 +222,30 @@ test("cliphelp returns the supported Auto Clipper commands", async () => {
     assert.match(sentText, /\/clipstatus/);
     assert.match(sentText, /\/clipcancel ID/);
     assert.match(sentText, /Worker Termux harus aktif/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
+test("clip rejects a new YouTube job when three jobs are already active", async () => {
+  const { env, calls } = mockEnv([], 3);
+  const originalFetch = globalThis.fetch;
+  let sentText = "";
+  globalThis.fetch = async (_url, options) => {
+    sentText = JSON.parse(options.body).text;
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 105 } }), {
+      status: 200, headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    const update = { message: { chat: { id: 123 }, from: { id: 456 }, text: "/clip https://youtu.be/example" } };
+    const response = await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
+    const body = await response.json();
+    assert.equal(body.queueLimit, true);
+    assert.match(sentText, /batas 3 pekerjaan/);
+    assert.ok(calls.some(sql => /COUNT\(\*\).*status IN \('queued','processing'\)/.test(sql)));
+    assert.equal(calls.some(sql => /INSERT INTO auto_clipper_jobs/.test(sql)), false);
   } finally {
     globalThis.fetch = originalFetch;
   }
