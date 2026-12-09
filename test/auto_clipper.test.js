@@ -22,7 +22,7 @@ function mockEnv(rows = [], activeCount = 0) {
       return {
         bind() { return this; },
         async run() {
-          const blockedInsert = /INSERT INTO auto_clipper_jobs[\\s\\S]*SELECT[\\s\\S]*COUNT\\(\\*\\)/.test(sql) && activeCount >= 3;
+          const blockedInsert = sql.includes("INSERT INTO auto_clipper_jobs") && sql.includes("SELECT") && sql.includes("COUNT(*)") && activeCount >= 3;
           return { meta: { changes: blockedInsert ? 0 : 1 } };
         },
         async first() { return { active_count: activeCount }; },
@@ -247,7 +247,7 @@ test("clip rejects a new YouTube job when three jobs are already active", async 
     const body = await response.json();
     assert.equal(body.queueLimit, true);
     assert.match(sentText, /batas 3 pekerjaan/);
-    assert.ok(calls.some(sql => /INSERT INTO auto_clipper_jobs[\\s\\S]*SELECT[\\s\\S]*COUNT\\(\\*\\)/.test(sql)));
+    assert.ok(calls.some(sql => sql.includes("INSERT INTO auto_clipper_jobs") && sql.includes("SELECT") && sql.includes("COUNT(*)")));
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -271,7 +271,7 @@ test("clip enqueue uses a single conditional insert to enforce the active limit"
     assert.match(sentText, /Permintaan clipping diterima/);
     const insert = calls.find(sql => /INSERT INTO auto_clipper_jobs/.test(sql));
     assert.ok(insert);
-    assert.match(insert, /SELECT[\\s\\S]*WHERE[\\s\\S]*COUNT\\(\\*\\)/);
+    assert.ok(insert.includes("SELECT") && insert.includes("WHERE") && insert.includes("COUNT(*)"));
   } finally {
     globalThis.fetch = originalFetch;
   }
