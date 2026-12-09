@@ -12418,8 +12418,10 @@ async function handleMessage(env, message) {
     }
 
     if (adminState === "awaiting_wa_daily_add") {
-      await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
-      await handleWaDailyReminderInput(env, chatId, userId, text);
+      const completed = await handleWaDailyReminderInput(env, chatId, userId, text);
+      if (completed) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      }
       return;
     }
 
