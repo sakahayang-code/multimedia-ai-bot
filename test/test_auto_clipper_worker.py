@@ -76,6 +76,47 @@ class NetworkRetryTests(unittest.TestCase):
         sleep.assert_called_once_with(1)
 
 
+class GeminiModelFallbackTests(unittest.TestCase):
+
+    def test_gemini_retries_retired_model_with_flash_lite(self):
+        original_model = WORKER.GEMINI_MODEL
+        WORKER.GEMINI_MODEL = "gemini-2.5-flash"
+        calls = []
+
+        def fake_request(url, method, data, headers, timeout):
+            calls.append(url)
+            if len(calls) == 1:
+                raise RuntimeError(
+                    "HTTP 404: This model is no longer available to new users."
+                )
+            return {"ok": True}
+
+        try:
+            with patch.object(WORKER, "request_json", side_effect=fake_request):
+                result = WORKER.gemini_generate_content(b"{}")
+            self.assertEqual(result, {"ok": True})
+            self.assertIn("/models/gemini-2.5-flash:generateContent", calls[0])
+            self.assertIn("/models/gemini-3.5-flash-lite:generateContent", calls[1])
+            self.assertEqual(WORKER.GEMINI_MODEL, "gemini-3.5-flash-lite")
+        finally:
+            WORKER.GEMINI_MODEL = original_model
+
+    def test_gemini_does_not_fallback_for_unrelated_http_404(self):
+        original_model = WORKER.GEMINI_MODEL
+        WORKER.GEMINI_MODEL = "custom-model"
+        try:
+            with patch.object(
+                WORKER, "request_json",
+                side_effect=RuntimeError("HTTP 404: unrelated endpoint not found")
+            ) as request:
+                with self.assertRaises(RuntimeError):
+                    WORKER.gemini_generate_content(b"{}")
+            request.assert_called_once()
+            self.assertEqual(WORKER.GEMINI_MODEL, "custom-model")
+        finally:
+            WORKER.GEMINI_MODEL = original_model
+
+
 class SegmentedAnalysisTests(unittest.TestCase):
     def test_short_video_uses_one_segment(self):
         self.assertEqual(WORKER.segment_window_starts(300), [0.0])
