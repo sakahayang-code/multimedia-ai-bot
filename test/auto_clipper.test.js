@@ -88,7 +88,8 @@ test("native Telegram video takes precedence over document metadata", () => {
 test("clipstatus returns only the requesting user's latest job statuses", async () => {
   const rows = [
     { id: "12345678-aaaa", status: "processing" },
-    { id: "87654321-bbbb", status: "completed" }
+    { id: "87654321-bbbb", status: "completed" },
+    { id: "failed1234", status: "failed", error: "HTTP Error 503: Service Unavailable" }
   ];
   const { env, calls } = mockEnv(rows);
   const originalFetch = globalThis.fetch;
@@ -113,6 +114,9 @@ test("clipstatus returns only the requesting user's latest job statuses", async 
     assert.equal(sentPayload.chat_id, 123);
     assert.match(sentPayload.text, /12345678 — Sedang diproses/);
     assert.match(sentPayload.text, /87654321 — Selesai/);
+    assert.match(sentPayload.text, /failed123 — Gagal/);
+    assert.match(sentPayload.text, /Penyebab: HTTP Error 503: Service Unavailable/);
+    assert.ok(calls.some(sql => /SELECT id,status,error FROM auto_clipper_jobs/.test(sql)));
     assert.ok(calls.some(sql => /WHERE user_id=\? AND chat_id=\?/.test(sql)));
   } finally {
     globalThis.fetch = originalFetch;
@@ -326,6 +330,31 @@ test("clipretry refuses a job that is not failed", async () => {
     const update = { message: { chat: { id: 123 }, from: { id: 456 }, text: "/clipretry 12345678" } };
     await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
     assert.match(sentText, /Hanya pekerjaan berstatus gagal/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("clipstatus redacts credentials and URLs from stored failure details", async () => {
+  const { env } = mockEnv([{
+    id: "abcdef12-aaaa",
+    status: "failed",
+    error: "Request failed https://example.test/path?key=AIza012345678901234567890123456789012345"
+  }]);
+  const originalFetch = globalThis.fetch;
+  let sentText = "";
+  globalThis.fetch = async (_url, options) => {
+    sentText = JSON.parse(options.body).text;
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 109 } }), {
+      status: 200, headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    const update = { message: { chat: { id: 123 }, from: { id: 456 }, text: "/clipstatus" } };
+    await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
+    assert.match(sentText, /Penyebab:/);
+    assert.doesNotMatch(sentText, /AIza012345678901234567890123456789012345/);
+    assert.doesNotMatch(sentText, /example\.test/);
   } finally {
     globalThis.fetch = originalFetch;
   }
