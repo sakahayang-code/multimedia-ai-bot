@@ -127,11 +127,30 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
     }
     try {
       const scope = { type: "all_private_chats" };
+      const senderLanguage = String(message.from.language_code || "").split("-")[0].toLowerCase();
+      const languageCodes = [...new Set(["id", senderLanguage].filter(code => /^[a-z]{2}$/.test(code)))];
+      const registered = [];
+
+      // Telegram prioritizes language-specific command lists over the language-neutral
+      // list for the same scope. Register both so Indonesian clients do not inherit
+      // a stale list configured through BotFather or an earlier deployment.
+      for (const languageCode of languageCodes) {
+        const params = { scope, language_code: languageCode };
+        const existing = await telegram(env, "getMyCommands", params);
+        const commands = mergeAutoClipperCommands(existing);
+        await telegram(env, "setMyCommands", { ...params, commands });
+        registered.push({ language_code: languageCode, count: commands.length });
+      }
+
+      // Keep a language-neutral fallback for private chats whose language has no
+      // dedicated command list.
       const existing = await telegram(env, "getMyCommands", { scope });
       const commands = mergeAutoClipperCommands(existing);
       await telegram(env, "setMyCommands", { scope, commands });
-      await sendText(env, chatId, "✅ Menu perintah Telegram berhasil diperbarui. Buka daftar perintah (ikon /) untuk melihat menu Auto Clipper.");
-      return json({ ok: true, autoClipper: true, command: "clipmenu", count: commands.length });
+      registered.push({ language_code: null, count: commands.length });
+
+      await sendText(env, chatId, "✅ Menu perintah Telegram berhasil diperbarui untuk bahasa Indonesia dan bahasa akun Anda. Buka daftar perintah (ikon /) untuk melihat menu Auto Clipper.");
+      return json({ ok: true, autoClipper: true, command: "clipmenu", registered });
     } catch (error) {
       console.error("Gagal memperbarui menu perintah Auto Clipper:", error?.message || error);
       await sendText(env, chatId, "⚠️ Menu perintah belum berhasil diperbarui. Silakan coba lagi beberapa saat nanti.");
