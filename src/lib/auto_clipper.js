@@ -96,6 +96,7 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
       "• /clip — mulai lalu kirim video Telegram (maks. 20 MB).\n" +
       "• /clip LINK_YOUTUBE — antrekan video YouTube.\n" +
       "• /clipstatus — lihat 5 pekerjaan terakhir.\n" +
+      "• /clipretry ID — antrekan ulang pekerjaan yang gagal.\n" +
       "• /clipcancel ID — batalkan pekerjaan yang masih menunggu.\n\n" +
       "Gunakan ID minimal 8 karakter dari /clipstatus. Pekerjaan yang sudah diproses tidak dapat dibatalkan. Worker Termux harus aktif agar antrean diproses."
     );
@@ -121,6 +122,37 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
       await sendText(env, chatId, "📋 Status 5 pekerjaan Auto Clipper terakhir:\n" + lines.join("\n"));
     }
     return json({ ok: true, autoClipper: true, command: "clipstatus" });
+  }
+
+  if (/^\/clipretry(?:@\w+)?(?:\s|$)/i.test(text)) {
+    const requestedId = text.replace(/^\/clipretry(?:@\w+)?\s*/i, "").trim().toLowerCase();
+    if (!/^[0-9a-f-]{8,36}$/.test(requestedId)) {
+      await sendText(env, chatId, "Gunakan /clipretry diikuti ID pekerjaan minimal 8 karakter dari /clipstatus.");
+      return json({ ok: true, autoClipper: true, command: "clipretry" });
+    }
+    const matches = await env.DB.prepare(
+      "SELECT id,status,source_type,source_value FROM auto_clipper_jobs WHERE id LIKE ? AND user_id=? AND chat_id=? LIMIT 2"
+    ).bind(requestedId + "%", String(userId), String(chatId)).all();
+    const jobs = Array.isArray(matches?.results) ? matches.results : [];
+    if (!jobs.length) {
+      await sendText(env, chatId, "Pekerjaan tidak ditemukan pada akun/chat ini. Periksa ID dengan /clipstatus.");
+    } else if (jobs.length > 1) {
+      await sendText(env, chatId, "ID terlalu pendek dan cocok dengan beberapa pekerjaan. Gunakan lebih banyak karakter ID.");
+    } else if (jobs[0].status !== "failed") {
+      await sendText(env, chatId, "Hanya pekerjaan berstatus gagal yang dapat diantrekan ulang. Periksa /clipstatus.");
+    } else {
+      const id = await enqueue(env, {
+        chatId, userId,
+        sourceType: jobs[0].source_type,
+        sourceValue: jobs[0].source_value
+      });
+      if (!id) {
+        await sendQueueLimitMessage(env, chatId);
+      } else {
+        await sendText(env, chatId, `🔁 Pekerjaan gagal berhasil diantrekan ulang. ID baru: ${id.slice(0, 8)}`);
+      }
+    }
+    return json({ ok: true, autoClipper: true, command: "clipretry" });
   }
 
   if (/^\/clipcancel(?:@\w+)?(?:\s|$)/i.test(text)) {
