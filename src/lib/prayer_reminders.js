@@ -169,15 +169,21 @@ export async function handlePrayerReminderCallback(env, query, chatId, admin) {
   return false;
 }
 
-async function getPrayerTimes(env, row, dateInfo) {
-  if (row.prayer_date === dateInfo.date && row.prayer_times_json) {
-    try { return JSON.parse(row.prayer_times_json); } catch {}
-  }
+export function buildPrayerTimingsUrl(row, dateInfo) {
   const url = new URL("https://api.aladhan.com/v1/timings/" + dateInfo.apiDate);
   url.searchParams.set("latitude", String(row.latitude));
   url.searchParams.set("longitude", String(row.longitude));
   url.searchParams.set("method", String(row.method));
   url.searchParams.set("school", String(row.school));
+  url.searchParams.set("timezonestring", row.timezone);
+  return url;
+}
+
+async function getPrayerTimes(env, row, dateInfo) {
+  if (row.prayer_date === dateInfo.date && row.prayer_times_json) {
+    try { return JSON.parse(row.prayer_times_json); } catch {}
+  }
+  const url = buildPrayerTimingsUrl(row, dateInfo);
   const response = await fetch(url, { signal: AbortSignal.timeout(10000) });
   if (!response.ok) throw new Error("Penyedia jadwal sholat HTTP " + response.status);
   const payload = await response.json();
@@ -187,7 +193,7 @@ async function getPrayerTimes(env, row, dateInfo) {
   return timings;
 }
 
-async function processWithConcurrency(items, limit, worker) {
+export async function processWithConcurrency(items, limit, worker) {
   let next = 0;
   const count = Math.min(Math.max(1, limit), items.length);
   await Promise.all(Array.from({ length: count }, async () => {
