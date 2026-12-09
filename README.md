@@ -118,4 +118,5 @@ Contoh: `Budi | 081234567890 | 123456789 | -7.3274 | 108.2207 | Asia/Jakarta | 2
 - Zona waktu yang didukung: `Asia/Jakarta`, `Asia/Makassar`, `Asia/Jayapura`.
 - Kelima waktu sholat aktif otomatis. Penerima harus memiliki WhatsApp aktif pada Gateway dan sudah membuka bot Telegram dengan `/start` agar bot dapat mengirim pesan pribadi.
 - Worker Cron yang sudah ada memeriksa jadwal setiap lima menit. Jadwal harian disimpan per penerima; pengiriman yang gagal pada salah satu kanal dicoba ulang tanpa sengaja mengulang kanal yang sudah tercatat berhasil.
+- Untuk mencegah pesan menumpuk, notifikasi hanya dikirim sampai 10 menit setelah waktu sholat; jadwal yang terlambat lebih dari itu dilewati. Cron memproses maksimal 20 penerima per putaran secara bergilir agar beban eksekusi tetap terbatas.
 - Perintah pengelolaan: `/sholat daftar`, `/sholat jeda ID`, `/sholat aktif ID`, `/sholat hapus ID`.
