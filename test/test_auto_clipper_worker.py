@@ -38,8 +38,9 @@ class NetworkRetryTests(unittest.TestCase):
 
         with patch.object(WORKER.urllib.request, "urlopen", side_effect=fake_urlopen), \
              patch.object(WORKER.time, "sleep") as sleep:
-            with self.assertRaisesRegex(RuntimeError, r"HTTP 400 pada https://example\\.test/api"):
+            with self.assertRaises(RuntimeError) as raised:
                 WORKER.request_json("https://example.test/api")
+        self.assertIn("HTTP 400 pada https://example.test/api", str(raised.exception))
         self.assertEqual(len(calls), 1)
         sleep.assert_not_called()
 
