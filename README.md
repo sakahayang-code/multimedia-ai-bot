@@ -24,6 +24,7 @@ Telegram AI bot berbasis Cloudflare Workers + D1 + Gemini API. Source code dikel
 - **Portal Klien CS AI** (`/portal/<slug>`): klien login dengan Kunci Portal (ditampilkan admin di detail klien CS AI), mengisi materi sendiri (teks, link, upload PDF/Word/Excel/PPT/TXT), dan menautkan WhatsApp mereka via QR Code sebagai WhatsApp CS AI (sesi gateway `cs_<id>`). **Gateway WhatsApp harus di-update** ke versi terbaru agar mendukung `/sessions/create`.
 - **Dashboard Admin**: Statistik, daftar pengguna, broadcast pesan, link website
 - **CI/CD Otomatis**: GitHub Actions untuk migrasi D1 dan deployment ke Cloudflare Workers
+- **Pengingat Waktu Sholat Otomatis** (`/sholat`): jadwal Subuh, Dzuhur, Ashar, Maghrib, dan Isya dihitung per koordinat penerima; notifikasi dikirim ke WhatsApp dan Telegram pribadi. Pengaturan penerima, zona waktu Indonesia, metode perhitungan, mazhab, jeda, dan hapus tersedia dari menu Kelola WhatsApp.
 
 ## Penting sebelum produksi
 1. Periksa model Gemini yang tersedia pada akun Google AI Studio. Default `gemini-3.8-flash` dapat diganti melalui `GEMINI_MODEL`.
@@ -104,3 +105,17 @@ Agent Termux saat ini hanya melakukan pemeriksaan read-only. Bot Telegram utama 
 
 ## I. Catatan Android-only
 Pembuatan repository, pengaturan secrets, D1, dan deployment dapat dilakukan melalui browser HP. Untuk perubahan source code besar, editor Android seperti Acode membantu. GitHub Actions menjalankan deployment di cloud sehingga tidak perlu laptop atau server pribadi.
+
+
+## Pengingat waktu sholat otomatis
+
+Administrator membuka **Kelola WhatsApp → Pengingat Sholat Otomatis** atau mengirim `/sholat`. Pilih **Tambah Penerima**, lalu kirim delapan kolom dengan urutan: `Nama | Nomor WA | Telegram Chat ID | Latitude | Longitude | Zona Waktu | Metode | Mazhab`.
+
+Contoh: `Budi | 081234567890 | 123456789 | -7.3274 | 108.2207 | Asia/Jakarta | 20 | 0`.
+
+- Metode `20` menggunakan parameter Kementerian Agama Republik Indonesia pada penyedia jadwal Aladhan; metode lain `0–23` dapat dipilih sesuai kebutuhan.
+- Mazhab `0` = Syafi'i dan `1` = Hanafi (terutama untuk perhitungan Ashar).
+- Zona waktu yang didukung: `Asia/Jakarta`, `Asia/Makassar`, `Asia/Jayapura`.
+- Kelima waktu sholat aktif otomatis. Penerima harus memiliki WhatsApp aktif pada Gateway dan sudah membuka bot Telegram dengan `/start` agar bot dapat mengirim pesan pribadi.
+- Worker Cron yang sudah ada memeriksa jadwal setiap lima menit. Jadwal harian disimpan per penerima; pengiriman yang gagal pada salah satu kanal dicoba ulang tanpa sengaja mengulang kanal yang sudah tercatat berhasil.
+- Perintah pengelolaan: `/sholat daftar`, `/sholat jeda ID`, `/sholat aktif ID`, `/sholat hapus ID`.
