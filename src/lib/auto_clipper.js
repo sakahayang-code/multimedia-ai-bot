@@ -76,11 +76,11 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
 
   if (/^\/cliphelp(?:@\w+)?(?:\s|$)/i.test(text)) {
     await sendText(env, chatId,
-      "🎬 Panduan AI Auto Clipper\\n\\n" +
-      "• /clip — mulai lalu kirim video Telegram (maks. 20 MB).\\n" +
-      "• /clip LINK_YOUTUBE — antrekan video YouTube.\\n" +
-      "• /clipstatus — lihat 5 pekerjaan terakhir.\\n" +
-      "• /clipcancel ID — batalkan pekerjaan yang masih menunggu.\\n\\n" +
+      "🎬 Panduan AI Auto Clipper\n\n" +
+      "• /clip — mulai lalu kirim video Telegram (maks. 20 MB).\n" +
+      "• /clip LINK_YOUTUBE — antrekan video YouTube.\n" +
+      "• /clipstatus — lihat 5 pekerjaan terakhir.\n" +
+      "• /clipcancel ID — batalkan pekerjaan yang masih menunggu.\n\n" +
       "Gunakan ID minimal 8 karakter dari /clipstatus. Pekerjaan yang sudah diproses tidak dapat dibatalkan. Worker Termux harus aktif agar antrean diproses."
     );
     return json({ ok: true, autoClipper: true, command: "cliphelp" });
