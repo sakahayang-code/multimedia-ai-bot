@@ -32,8 +32,12 @@ export async function handleWaDailyReminderCommand(env, chatId, userId, rawText,
   await ensureTable(env);
   const rest = String(rawText || "").replace(/^\/waingat\b/i, "").trim();
   const sub = rest.toLowerCase();
-  if (!sub || ["menu", "daftar", "list"].includes(sub)) {
+  if (!sub || sub === "menu") {
     await sendText(env, chatId, "📅 WhatsApp Daily Reminder\n\nMengirim pesan berbeda ke setiap kontak secara otomatis setiap hari.\n\n/waingat tambah\n/waingat daftar\n/waingat jeda ID\n/waingat aktif ID\n/waingat hapus ID", { reply_markup: kb() });
+    return;
+  }
+  if (["daftar", "list"].includes(sub)) {
+    await list(env, chatId);
     return;
   }
   if (sub === "tambah" || sub === "add") {
