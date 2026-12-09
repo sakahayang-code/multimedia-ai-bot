@@ -16,13 +16,16 @@ export function isPrayerReminderDue(nowMinute, prayerMinute, graceMinutes = PRAY
   return Number.isFinite(nowMinute) && Number.isFinite(prayerMinute) && nowMinute >= prayerMinute && nowMinute - prayerMinute <= graceMinutes;
 }
 
-export function isCoordinateTimezoneCompatible(latitude, longitude, timezone) {
+export function isValidIndonesiaCoordinatesAndTimezone(latitude, longitude, timezone) {
   if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || latitude < -11.5 || latitude > 6.5 || longitude < 94 || longitude > 141.5) return false;
-  // Indonesia's time-zone borders follow administrative/geographic boundaries,
-  // not straight longitude bands. Validate that coordinates are in Indonesia
-  // and that the administrator selected a supported IANA zone; do not guess
-  // the zone from longitude (e.g. Bali and parts of Kalimantan).
+  // This is a broad Indonesia coordinate-range check, not a polygon lookup.
+  // Timezone is an administrator-selected IANA zone; never infer it from longitude.
   return TIMEZONES.has(timezone);
+}
+
+export function getLatePrayerDeliveryState(previous = {}) {
+  const keep = value => value === true || value === "pending" || value === "unknown" || value === "skipped" ? value : "skipped";
+  return { wa: keep(previous.wa), telegram: keep(previous.telegram), skipped: true };
 }
 
 export function getLocalDateParts(nowMs = Date.now(), timeZone = "Asia/Jakarta") {
@@ -132,7 +135,7 @@ export async function handlePrayerReminderInput(env, chatId, userId, rawText) {
   if (!/^\d{1,20}$/.test(telegramId) || /^0+$/.test(telegramId)) { await sendText(env, chatId, "Telegram Chat ID harus berupa ID akun pribadi berupa angka positif. Grup tidak didukung."); return false; }
   if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) { await sendText(env, chatId, "Koordinat latitude/longitude tidak valid."); return false; }
   if (!TIMEZONES.has(timezone)) { await sendText(env, chatId, "Zona waktu harus Asia/Jakarta, Asia/Makassar, atau Asia/Jayapura."); return false; }
-  if (!isCoordinateTimezoneCompatible(lat, lon, timezone)) { await sendText(env, chatId, "Koordinat harus berada di wilayah Indonesia dan sesuai dengan zona waktu yang dipilih."); return false; }
+  if (!isValidIndonesiaCoordinatesAndTimezone(lat, lon, timezone)) { await sendText(env, chatId, "Koordinat harus berada dalam rentang wilayah Indonesia dan zona waktu harus didukung."); return false; }
   if (!Number.isInteger(method) || method < 0 || method > 23 || ![0, 1].includes(school)) { await sendText(env, chatId, "Metode harus angka 0–23 dan mazhab 0 (Syafi'i) atau 1 (Hanafi)."); return false; }
   await ensureTable(env);
   const randomSuffix = Math.floor(Math.random() * 0x100000).toString(36).padStart(4, "0");
@@ -232,9 +235,9 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
           wa: previous.wa === true ? true : (previous.wa === "unknown" || previous.wa === "pending" ? previous.wa : false),
           telegram: previous.telegram === true ? true : (previous.telegram === "unknown" || previous.telegram === "pending" ? previous.telegram : false)
         };
-        if (current.wa === true && current.telegram === true) continue;
+        if ([true, "skipped"].includes(current.wa) && [true, "skipped"].includes(current.telegram)) continue;
         if (!isPrayerReminderDue(dateInfo.minute, timings[prayer.key])) {
-          todayState[prayer.key] = { wa: true, telegram: true, skipped: true };
+          todayState[prayer.key] = getLatePrayerDeliveryState(current);
           delivery[dateInfo.date] = todayState;
           await env.DB.prepare("UPDATE prayer_reminders SET sent_json=?,last_status=?,updated_at=datetime('now') WHERE id=?")
             .bind(JSON.stringify(delivery), "skipped late " + prayer.label, row.id).run();
