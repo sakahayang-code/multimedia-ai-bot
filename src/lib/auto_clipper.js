@@ -74,6 +74,15 @@ export function hasValidTelegramWebhookSecret(request, env) {
   return Boolean(expected && supplied && supplied === expected);
 }
 
+function safeJobError(value) {
+  return String(value || "")
+    .replace(/bot\d{6,}:[A-Za-z0-9_-]+/g, "[token disamarkan]")
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, "[API key disamarkan]")
+    .replace(/([?&]key=)[^&\s]+/gi, "$1[disamarkan]")
+    .replace(/Bearer\s+[^\s]+/gi, "Bearer [disamarkan]")
+    .replace(/https?:\/\/[^\s]+/g, "[alamat layanan]")
+    .slice(0, 180);
+}
 export async function handleAutoClipperTelegramWebhook(request, env) {
   if (!env.DB || !env.TELEGRAM_BOT_TOKEN) return null;
   const url = new URL(request.url);
@@ -105,7 +114,7 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
 
   if (/^\/clipstatus(?:@\w+)?(?:\s|$)/i.test(text)) {
     const result = await env.DB.prepare(
-      "SELECT id,status FROM auto_clipper_jobs WHERE user_id=? AND chat_id=? ORDER BY created_at DESC LIMIT 5"
+      "SELECT id,status,error FROM auto_clipper_jobs WHERE user_id=? AND chat_id=? ORDER BY created_at DESC LIMIT 5"
     ).bind(String(userId), String(chatId)).all();
     const jobs = Array.isArray(result?.results) ? result.results : [];
     if (!jobs.length) {
@@ -118,7 +127,12 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
         failed: "Gagal",
         cancelled: "Dibatalkan"
       };
-      const lines = jobs.map(job => `• ${String(job.id).slice(0, 8)} — ${labels[job.status] || "Status tidak dikenal"}`);
+      const lines = jobs.map(job => {
+        const status = `• ${String(job.id).slice(0, 8)} — ${labels[job.status] || "Status tidak dikenal"}`;
+        return job.status === "failed" && job.error
+          ? `${status}\n  Penyebab: ${safeJobError(job.error)}`
+          : status;
+      });
       await sendText(env, chatId, "📋 Status 5 pekerjaan Auto Clipper terakhir:\n" + lines.join("\n"));
     }
     return json({ ok: true, autoClipper: true, command: "clipstatus" });
