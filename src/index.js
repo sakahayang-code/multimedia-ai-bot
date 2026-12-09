@@ -106,6 +106,7 @@ import {
   runCsSaasCron
 } from "./lib/cs_ai_saas.js";
 import { handleTermuxCommand } from "./lib/termux_guide.js";
+import { handleWaDailyReminderCommand, handleWaDailyReminderInput, handleWaDailyReminderCallback, runWaDailyRemindersCron } from "./lib/wa_daily_reminders.js";
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -11245,6 +11246,8 @@ async function handleCallbackQuery(env, query) {
     return;
   }
 
+  if (await handleWaDailyReminderCallback(env, query, chatId, admin)) return;
+
   // --- SUBMENU & AKSI PENGINGAT JATUH TEMPO ASET/PAJAK/DOMAIN/SERVIS (ADMIN) ---
   if (await handleExpiryCallback(env, query, chatId, admin, { sendWaFn: (toPhone, txt) => sendWaText(env, toPhone, txt) })) {
     return;
@@ -12411,6 +12414,14 @@ async function handleMessage(env, message) {
     if (adminState && adminState.startsWith("awaiting_wf_")) {
       await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
       await handleWebFormsAdminInput(env, chatId, userId, adminState, text, "https://multimedia-ai-bot.info-sakahayang.workers.dev");
+      return;
+    }
+
+    if (adminState === "awaiting_wa_daily_add") {
+      const completed = await handleWaDailyReminderInput(env, chatId, userId, text);
+      if (completed) {
+        await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
+      }
       return;
     }
 
@@ -15315,6 +15326,11 @@ async function handleMessage(env, message) {
   // Perintah Pembuat Formulir Web Instan (Admin)
   if (text === "/form" || text.startsWith("/form ") || text === "/formulir" || text.startsWith("/formulir ")) {
     await handleWebFormsCommand(env, chatId, userId, text, admin, "https://multimedia-ai-bot.info-sakahayang.workers.dev");
+    return;
+  }
+
+  if (/^\/waingat(\s|$)/i.test(text)) {
+    await handleWaDailyReminderCommand(env, chatId, userId, text, admin);
     return;
   }
 
@@ -21704,6 +21720,11 @@ echo "=================================================="
       }
     } catch (e) {
       console.error("Scheduled keepalive error:", e);
+    }
+    try {
+      await runWaDailyRemindersCron(env, { sendWaFn: (toPhone, txt) => sendWaText(env, toPhone, txt) });
+    } catch (e) {
+      console.error("Scheduled WhatsApp daily reminders error:", e);
     }
     try {
       await runExpiryRemindersCron(env, {
