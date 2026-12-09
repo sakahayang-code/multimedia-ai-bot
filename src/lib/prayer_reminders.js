@@ -22,8 +22,10 @@ export function isValidIndonesiaCoordinatesAndTimezone(latitude, longitude, time
   // These bands catch obvious mismatches (e.g. Tasikmalaya entered as WITA),
   // but are not a substitute for an authoritative timezone-boundary polygon dataset.
   if (timezone === "Asia/Jakarta") return longitude < 115;
-  if (timezone === "Asia/Makassar") return longitude >= 115 && longitude < 125;
-  if (timezone === "Asia/Jayapura") return longitude >= 125;
+  // The WITA/WIT transition is farther east than 125°E; this coarse cutoff
+  // avoids rejecting eastern Sulawesi but is not an authoritative boundary polygon.
+  if (timezone === "Asia/Makassar") return longitude >= 115 && longitude < 126;
+  if (timezone === "Asia/Jayapura") return longitude >= 126;
   return false;
 }
 
@@ -51,6 +53,36 @@ export function parsePrayerTimings(raw) {
     result[prayer.key] = hour * 60 + minute;
   }
   return result;
+}
+
+
+export function normalizeCachedPrayerTimings(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const result = {};
+  for (const prayer of PRAYERS) {
+    const value = raw[prayer.key];
+    if (!Number.isInteger(value) || value < 0 || value > 1439) return null;
+    result[prayer.key] = value;
+  }
+  return result;
+}
+
+export function summarizeUnresolvedPrayerDeliveries(raw) {
+  let delivery;
+  try { delivery = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {}); } catch { return []; }
+  const unresolved = [];
+  for (const [date, prayers] of Object.entries(delivery)) {
+    for (const prayer of PRAYERS) {
+      const state = prayers?.[prayer.key];
+      for (const channel of ["wa", "telegram"]) {
+        const status = state?.[channel];
+        if (["pending", "unknown", "retryable"].includes(status)) {
+          unresolved.push(date + " " + prayer.label + " " + (channel === "wa" ? "WhatsApp" : "Telegram") + ": " + status);
+        }
+      }
+    }
+  }
+  return unresolved;
 }
 
 async function ensureTable(env) {
@@ -85,11 +117,13 @@ async function listRecipients(env, chatId) {
   const rows = q.results || [];
   if (!rows.length) { await sendText(env, chatId, "Belum ada penerima pengingat sholat otomatis.", { reply_markup: keyboard() }); return; }
   for (const row of rows) {
+    const unresolved = summarizeUnresolvedPrayerDeliveries(row.sent_json);
+    const unresolvedText = unresolved.length ? "\n⚠️ Perlu pemeriksaan manual:\n" + unresolved.slice(0, 5).join("\n") : "";
     const body = "🕌 Penerima #" + row.id + "\n" + (row.is_active ? "🟢 Aktif" : "⏸ Dijeda") +
       "\nNama: " + row.name + "\nWhatsApp: +" + row.phone + "\nTelegram Chat ID: " + row.telegram_chat_id +
       "\nLokasi: " + row.latitude + ", " + row.longitude + "\nZona waktu: " + row.timezone +
       "\nMetode: " + row.method + " • Mazhab: " + (row.school === 1 ? "Hanafi" : "Syafi'i") +
-      "\nPengiriman terakhir: " + (row.last_status || "Belum ada pengiriman");
+      "\nPengiriman terakhir: " + (row.last_status || "Belum ada pengiriman") + unresolvedText;
     await sendText(env, chatId, body, { reply_markup: { inline_keyboard: [[
       { text: row.is_active ? "⏸ Jeda" : "▶️ Aktifkan", callback_data: "prayer_toggle_" + row.id },
       { text: "🗑 Hapus", callback_data: "prayer_delete_" + row.id }
@@ -191,7 +225,13 @@ export function buildPrayerTimingsUrl(row, dateInfo) {
 
 async function getPrayerTimes(env, row, dateInfo) {
   if (row.prayer_date === dateInfo.date && row.prayer_times_json) {
-    try { return JSON.parse(row.prayer_times_json); } catch {}
+    try {
+      const cached = normalizeCachedPrayerTimings(JSON.parse(row.prayer_times_json));
+      if (cached) return cached;
+      console.warn("Invalid cached prayer timings; refreshing schedule:", row.id);
+    } catch {
+      console.warn("Unreadable cached prayer timings; refreshing schedule:", row.id);
+    }
   }
   const url = buildPrayerTimingsUrl(row, dateInfo);
   const response = await fetch(url, { signal: AbortSignal.timeout(10000) });
