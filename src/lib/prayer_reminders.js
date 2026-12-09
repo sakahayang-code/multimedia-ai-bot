@@ -8,7 +8,8 @@ const PRAYERS = [
   { key: "Isha", label: "Isya", icon: "🌙" }
 ];
 const TIMEZONES = new Set(["Asia/Jakarta", "Asia/Makassar", "Asia/Jayapura"]);
-const MAX_RECIPIENTS_PER_CRON = 20;
+const MAX_RECIPIENTS_PER_CRON = 100;
+const PRAYER_CRON_CONCURRENCY = 10;
 const PRAYER_GRACE_MINUTES = 10;
 
 export function isPrayerReminderDue(nowMinute, prayerMinute, graceMinutes = PRAYER_GRACE_MINUTES) {
@@ -50,13 +51,14 @@ async function ensureTable(env) {
     latitude REAL NOT NULL, longitude REAL NOT NULL, timezone TEXT NOT NULL DEFAULT 'Asia/Jakarta',
     method INTEGER NOT NULL DEFAULT 20, school INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1,
     prayer_date TEXT, prayer_times_json TEXT, sent_json TEXT NOT NULL DEFAULT '{}',
-    last_attempt_key TEXT, last_attempt_at TEXT, last_status TEXT, last_error TEXT, last_processed_at TEXT,
+    last_attempt_key TEXT, last_attempt_at TEXT, last_status TEXT, last_error TEXT, last_processed_at TEXT, last_processed_seq INTEGER NOT NULL DEFAULT 0,
     created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   )`).run();
   await env.DB.prepare("ALTER TABLE prayer_reminders ADD COLUMN last_processed_at TEXT").run().catch(() => {});
+  await env.DB.prepare("ALTER TABLE prayer_reminders ADD COLUMN last_processed_seq INTEGER NOT NULL DEFAULT 0").run().catch(() => {});
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_prayer_reminders_active ON prayer_reminders(is_active, timezone)").run();
-  await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_prayer_reminders_rotation ON prayer_reminders(is_active, last_processed_at, id)").run();
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_prayer_reminders_rotation_seq ON prayer_reminders(is_active, last_processed_seq, id)").run();
 }
 
 function normalizePhone(raw) {
@@ -188,6 +190,8 @@ async function getPrayerTimes(env, row, dateInfo) {
   if (!response.ok) throw new Error("Penyedia jadwal sholat HTTP " + response.status);
   const payload = await response.json();
   if (payload?.code !== 200 || !payload?.data?.timings) throw new Error("Respons jadwal sholat tidak lengkap.");
+  const returnedTimezone = payload?.data?.meta?.timezone;
+  if (returnedTimezone && returnedTimezone !== row.timezone) throw new Error("Zona waktu API tidak cocok: " + returnedTimezone + " (diminta " + row.timezone + ").");
   const timings = parsePrayerTimings(payload.data.timings);
   await env.DB.prepare("UPDATE prayer_reminders SET prayer_date=?,prayer_times_json=?,updated_at=datetime('now') WHERE id=?").bind(dateInfo.date, JSON.stringify(timings), row.id).run();
   return timings;
@@ -207,7 +211,7 @@ export async function processWithConcurrency(items, limit, worker) {
 export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs = Date.now() } = {}) {
   if (!env?.DB || typeof sendWaFn !== "function" || typeof sendTelegramFn !== "function") return { checked: 0, attempted: 0, sent: 0, failed: 0 };
   await ensureTable(env);
-  const q = await env.DB.prepare("SELECT * FROM prayer_reminders WHERE is_active=1 ORDER BY COALESCE(last_processed_at, '') ASC, id ASC LIMIT " + MAX_RECIPIENTS_PER_CRON).all();
+  const q = await env.DB.prepare("SELECT * FROM prayer_reminders WHERE is_active=1 ORDER BY COALESCE(last_processed_seq, 0) ASC, id ASC LIMIT " + MAX_RECIPIENTS_PER_CRON).all();
   let attempted = 0, sent = 0, failed = 0;
   await processWithConcurrency(q.results || [], PRAYER_CRON_CONCURRENCY, async (row) => {
     try {
