@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getLocalDateParts, parsePrayerTimings, isPrayerReminderDue, isCoordinateTimezoneCompatible, buildPrayerTimingsUrl, processWithConcurrency } from "../src/lib/prayer_reminders.js";
+import { getLocalDateParts, parsePrayerTimings, isPrayerReminderDue, isValidIndonesiaCoordinatesAndTimezone, buildPrayerTimingsUrl, processWithConcurrency, getLatePrayerDeliveryState } from "../src/lib/prayer_reminders.js";
 
 test("getLocalDateParts converts UTC instants into the configured Indonesian timezone", () => {
   const instant = Date.parse("2026-12-09T00:30:00.000Z");
@@ -33,15 +33,33 @@ test("isPrayerReminderDue accepts only the configured delivery window", () => {
   assert.equal(isPrayerReminderDue(299, 300), false);
 });
 
-test("coordinate and Indonesian timezone must be geographically compatible", () => {
-  assert.equal(isCoordinateTimezoneCompatible(-7.3274, 108.2207, "Asia/Jakarta"), true);
-  assert.equal(isCoordinateTimezoneCompatible(-8.65, 115.22, "Asia/Makassar"), true);
-  assert.equal(isCoordinateTimezoneCompatible(-5.1, 119.4, "Asia/Makassar"), true);
-  assert.equal(isCoordinateTimezoneCompatible(-2.5, 140.7, "Asia/Jayapura"), true);
-  assert.equal(isCoordinateTimezoneCompatible(-7.3274, 108.2207, "Asia/Makassar"), false);
-  assert.equal(isCoordinateTimezoneCompatible(40.7, -74, "Asia/Jakarta"), false);
+test("coordinate range and supported Indonesian timezone are validated without guessing timezone from longitude", () => {
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-7.3274, 108.2207, "Asia/Jakarta"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-8.65, 115.22, "Asia/Makassar"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-5.1, 119.4, "Asia/Makassar"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-2.5, 140.7, "Asia/Jayapura"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-7.3274, 108.2207, "Asia/Makassar"), true);
+  // Longitude-only heuristics incorrectly classify Bali and some Kalimantan
+  // locations. The selected administrative timezone must not be guessed here.
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-8.65, 115.22, "Asia/Jakarta"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-0.5, 117.1, "Asia/Jakarta"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-8.65, 115.22, "Asia/Makassar"), true);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(-8.65, 115.22, "Asia/Invalid"), false);
+  assert.equal(isValidIndonesiaCoordinatesAndTimezone(40.7, -74, "Asia/Jakarta"), false);
 });
 
+
+test("late prayer state preserves successful and ambiguous channel outcomes", () => {
+  assert.deepEqual(getLatePrayerDeliveryState({ wa: true, telegram: false }), {
+    wa: true, telegram: "skipped", skipped: true
+  });
+  assert.deepEqual(getLatePrayerDeliveryState({ wa: "unknown", telegram: "pending" }), {
+    wa: "unknown", telegram: "pending", skipped: true
+  });
+  assert.deepEqual(getLatePrayerDeliveryState({}), {
+    wa: "skipped", telegram: "skipped", skipped: true
+  });
+});
 
 test("Aladhan timings URL explicitly uses each recipient timezone", () => {
   const url = buildPrayerTimingsUrl({
@@ -69,4 +87,87 @@ test("bounded concurrent processing handles every recipient exactly once", async
   assert.equal(new Set(visited).size, items.length);
   assert.ok(maximumActive <= 5);
   assert.ok(maximumActive > 1);
+});
+
+
+class FakePrayerD1 {
+  constructor(row) { this.row = { ...row }; this.claimedKey = null; }
+  prepare(sql) {
+    let values = [];
+    const db = this;
+    const statement = {
+      bind(...args) { values = args; return statement; },
+      run: async () => {
+        if (sql.includes("last_attempt_key=?") && sql.includes("last_status='sending'")) {
+          const [key] = values;
+          if (db.claimedKey === key) return { meta: { changes: 0 } };
+          db.claimedKey = key;
+          db.row.last_attempt_key = key;
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes("SET sent_json=?")) {
+          db.row.sent_json = values[0];
+          db.row.last_status = values[1];
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes("last_processed_seq=")) {
+          db.row.last_processed_seq = (db.row.last_processed_seq || 0) + 1;
+          return { meta: { changes: 1 } };
+        }
+        return { meta: { changes: 0 } };
+      },
+      all: async () => ({ results: [db.row] }),
+      first: async () => db.row
+    };
+    return statement;
+  }
+}
+
+function makePrayerCronEnv() {
+  const row = {
+    id: "pr_test1234", name: "Uji", phone: "6281234567890", telegram_chat_id: "123456789",
+    latitude: -7.3, longitude: 108.2, timezone: "Asia/Jakarta", method: 20, school: 0,
+    is_active: 1, prayer_date: "2026-12-09",
+    prayer_times_json: JSON.stringify({ Fajr: 265, Dhuhr: 710, Asr: 910, Maghrib: 1078, Isha: 1148 }),
+    sent_json: "{}", last_processed_seq: 0
+  };
+  return { DB: new FakePrayerD1(row) };
+}
+
+test("Cron sends each due channel once and records both successful outcomes", async () => {
+  const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
+  const env = makePrayerCronEnv();
+  const nowMs = Date.parse("2026-12-08T21:30:00.000Z"); // 04:30 WIB, ten minutes after Subuh
+  let waCalls = 0, telegramCalls = 0;
+  const sendWaFn = async () => { waCalls++; return true; };
+  const sendTelegramFn = async () => { telegramCalls++; return { message_id: 1 }; };
+
+  const first = await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
+  const second = await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
+
+  assert.equal(first.attempted, 1);
+  assert.equal(waCalls, 1);
+  assert.equal(telegramCalls, 1);
+  assert.equal(second.attempted, 0);
+  const saved = JSON.parse(env.DB.row.sent_json);
+  assert.equal(saved["2026-12-09"].Fajr.wa, true);
+  assert.equal(saved["2026-12-09"].Fajr.telegram, true);
+});
+
+test("Cron records ambiguous channel outcomes and does not retry them blindly", async () => {
+  const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
+  const env = makePrayerCronEnv();
+  const nowMs = Date.parse("2026-12-08T21:30:00.000Z");
+  let waCalls = 0, telegramCalls = 0;
+  const sendWaFn = async () => { waCalls++; return false; };
+  const sendTelegramFn = async () => { telegramCalls++; return { message_id: 2 }; };
+
+  await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
+  await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
+
+  assert.equal(waCalls, 1);
+  assert.equal(telegramCalls, 1);
+  const saved = JSON.parse(env.DB.row.sent_json);
+  assert.equal(saved["2026-12-09"].Fajr.wa, "unknown");
+  assert.equal(saved["2026-12-09"].Fajr.telegram, true);
 });
