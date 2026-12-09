@@ -8,6 +8,20 @@ const PRAYERS = [
   { key: "Isha", label: "Isya", icon: "🌙" }
 ];
 const TIMEZONES = new Set(["Asia/Jakarta", "Asia/Makassar", "Asia/Jayapura"]);
+const MAX_RECIPIENTS_PER_CRON = 20;
+const PRAYER_GRACE_MINUTES = 10;
+
+export function isPrayerReminderDue(nowMinute, prayerMinute, graceMinutes = PRAYER_GRACE_MINUTES) {
+  return Number.isFinite(nowMinute) && Number.isFinite(prayerMinute) && nowMinute >= prayerMinute && nowMinute - prayerMinute <= graceMinutes;
+}
+
+export function isCoordinateTimezoneCompatible(latitude, longitude, timezone) {
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || latitude < -11.5 || latitude > 6.5 || longitude < 94 || longitude > 141.5) return false;
+  if (timezone === 'Asia/Jakarta') return longitude < 115.5;
+  if (timezone === 'Asia/Makassar') return longitude >= 115.5 && longitude < 130.5;
+  if (timezone === 'Asia/Jayapura') return longitude >= 130.5;
+  return false;
+}
 
 export function getLocalDateParts(nowMs = Date.now(), timeZone = "Asia/Jakarta") {
   const parts = new Intl.DateTimeFormat("en-GB", {
