@@ -61,7 +61,7 @@ Lalu jalankan python worker.py.
 ## Alur penggunaan
 
 1. Kirim /clip lalu unggah video Telegram (maksimum unduhan Bot API 20 MB), atau kirim /clip https://youtu.be/....
-2. Periksa antrean dan hasil kapan saja dengan mengirim /clipstatus. Bot menampilkan hingga lima pekerjaan terakhir milik pengguna tersebut beserta statusnya.
+2. Periksa antrean dan hasil kapan saja dengan mengirim /clipstatus. Bot menampilkan hingga lima pekerjaan terakhir milik pengguna tersebut beserta statusnya. Untuk pekerjaan gagal, ringkasan penyebab juga ditampilkan setelah informasi sensitif dan alamat URL disamarkan.
 3. Jika pekerjaan gagal, kirim /clipretry ID dengan minimal delapan karakter ID dari /clipstatus. Bot membuat pekerjaan baru dari sumber yang sama; pekerjaan asli tetap berstatus gagal dan batas antrean tetap berlaku.
 4. Batalkan pekerjaan yang masih antre dengan /clipcancel ID, menggunakan minimal delapan karakter ID dari /clipstatus. Pekerjaan yang sudah diproses worker tidak dapat dibatalkan. ID harus unik; tambahkan karakter jika bot menyatakan ID terlalu pendek.
 5. Worker memasukkan pekerjaan ke antrean D1.
