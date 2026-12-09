@@ -54,7 +54,9 @@ async function ensureTable(env) {
     created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   )`).run();
+  await env.DB.prepare("ALTER TABLE prayer_reminders ADD COLUMN last_processed_at TEXT").run().catch(() => {});
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_prayer_reminders_active ON prayer_reminders(is_active, timezone)").run();
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_prayer_reminders_rotation ON prayer_reminders(is_active, last_processed_at, id)").run();
 }
 
 function normalizePhone(raw) {
