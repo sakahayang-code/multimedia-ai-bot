@@ -42,7 +42,14 @@ function isYouTubeUrl(value) {
   } catch { return false; }
 }
 
+const MAX_ACTIVE_JOBS_PER_CHAT = 3;
+
 async function enqueue(env, { chatId, userId, sourceType, sourceValue }) {
+  const active = await env.DB.prepare(
+    "SELECT COUNT(*) AS active_count FROM auto_clipper_jobs WHERE user_id=? AND chat_id=? AND status IN ('queued','processing')"
+  ).bind(String(userId), String(chatId)).first();
+  if (Number(active?.active_count || 0) >= MAX_ACTIVE_JOBS_PER_CHAT) return null;
+
   const id = crypto.randomUUID();
   const now = Date.now();
   await env.DB.prepare(`
@@ -50,6 +57,12 @@ async function enqueue(env, { chatId, userId, sourceType, sourceValue }) {
     VALUES(?,?,?,?,?,'queued',?,?)
   `).bind(id, String(chatId), String(userId), sourceType, sourceValue, now, now).run();
   return id;
+}
+
+async function sendQueueLimitMessage(env, chatId) {
+  await sendText(env, chatId,
+    "Antrean Anda sudah mencapai batas 3 pekerjaan yang masih menunggu atau diproses. Periksa /clipstatus, lalu tunggu hingga ada pekerjaan selesai sebelum mengirim video baru."
+  );
 }
 
 export function hasValidTelegramWebhookSecret(request, env) {
@@ -144,6 +157,10 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
         return json({ ok: true, autoClipper: true });
       }
       const id = await enqueue(env, { chatId, userId, sourceType: "youtube", sourceValue: arg });
+      if (!id) {
+        await sendQueueLimitMessage(env, chatId);
+        return json({ ok: true, autoClipper: true, queueLimit: true });
+      }
       await sendText(env, chatId, `🎬 Permintaan clipping diterima. ID: ${id.slice(0, 8)}\nAI akan memilih momen terbaik secara otomatis dan mengirim klip ke chat ini.`);
       return json({ ok: true, autoClipper: true });
     }
@@ -154,6 +171,10 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
         return json({ ok: true, autoClipper: true });
       }
       const id = await enqueue(env, { chatId, userId, sourceType: "telegram_file", sourceValue: attachedMedia.file_id });
+      if (!id) {
+        await sendQueueLimitMessage(env, chatId);
+        return json({ ok: true, autoClipper: true, queueLimit: true });
+      }
       await sendText(env, chatId, `🎬 Video diterima. AI mulai menganalisis. ID: ${id.slice(0, 8)}`);
       return json({ ok: true, autoClipper: true });
     }
@@ -174,6 +195,10 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
       }
       await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`auto_clipper_waiting_${userId}`).run();
       const id = await enqueue(env, { chatId, userId, sourceType: "telegram_file", sourceValue: media.file_id });
+      if (!id) {
+        await sendQueueLimitMessage(env, chatId);
+        return json({ ok: true, autoClipper: true, queueLimit: true });
+      }
       await sendText(env, chatId, `🎬 Video diterima. AI mulai menganalisis dan memilih momen terbaik. ID: ${id.slice(0, 8)}`);
       return json({ ok: true, autoClipper: true });
     }
