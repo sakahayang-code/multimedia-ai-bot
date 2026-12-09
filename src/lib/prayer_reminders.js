@@ -18,10 +18,11 @@ export function isPrayerReminderDue(nowMinute, prayerMinute, graceMinutes = PRAY
 
 export function isCoordinateTimezoneCompatible(latitude, longitude, timezone) {
   if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || latitude < -11.5 || latitude > 6.5 || longitude < 94 || longitude > 141.5) return false;
-  if (timezone === 'Asia/Jakarta') return longitude < 120;
-  if (timezone === 'Asia/Makassar') return longitude >= 110 && longitude < 133;
-  if (timezone === 'Asia/Jayapura') return longitude >= 128;
-  return false;
+  // Indonesia's time-zone borders follow administrative/geographic boundaries,
+  // not straight longitude bands. Validate that coordinates are in Indonesia
+  // and that the administrator selected a supported IANA zone; do not guess
+  // the zone from longitude (e.g. Bali and parts of Kalimantan).
+  return TIMEZONES.has(timezone);
 }
 
 export function getLocalDateParts(nowMs = Date.now(), timeZone = "Asia/Jakarta") {
@@ -224,8 +225,14 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
       for (const prayer of PRAYERS) {
         if (dateInfo.minute < timings[prayer.key]) continue;
         const key = dateInfo.date + ":" + prayer.key;
-        const current = todayState[prayer.key] || { wa: false, telegram: false };
-        if (current.wa && current.telegram) continue;
+        const previous = todayState[prayer.key] || {};
+        // "unknown" means the gateway call may have succeeded but its response
+        // was lost. Never resend automatically: that would create duplicates.
+        const current = {
+          wa: previous.wa === true ? true : (previous.wa === "unknown" || previous.wa === "pending" ? previous.wa : false),
+          telegram: previous.telegram === true ? true : (previous.telegram === "unknown" || previous.telegram === "pending" ? previous.telegram : false)
+        };
+        if (current.wa === true && current.telegram === true) continue;
         if (!isPrayerReminderDue(dateInfo.minute, timings[prayer.key])) {
           todayState[prayer.key] = { wa: true, telegram: true, skipped: true };
           delivery[dateInfo.date] = todayState;
@@ -233,7 +240,7 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
             .bind(JSON.stringify(delivery), "skipped late " + prayer.label, row.id).run();
           continue;
         }
-        const claim = await env.DB.prepare("UPDATE prayer_reminders SET last_attempt_key=?,last_attempt_at=datetime('now'),last_status='sending',last_error=NULL WHERE id=? AND is_active=1 AND (last_attempt_key IS NULL OR last_attempt_key<>? OR last_attempt_at<datetime('now','-4 minutes'))").bind(key, row.id, key).run();
+        const claim = await env.DB.prepare("UPDATE prayer_reminders SET last_attempt_key=?,last_attempt_at=datetime('now'),last_status='sending',last_error=NULL WHERE id=? AND is_active=1 AND (last_attempt_key IS NULL OR last_attempt_key<>? OR last_attempt_at<datetime('now','-15 minutes'))").bind(key, row.id, key).run();
         if (!(claim.meta?.changes > 0)) continue;
         attempted++;
         const hour = String(Math.floor(timings[prayer.key] / 60)).padStart(2, "0");
@@ -241,8 +248,15 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
         const message = prayer.icon + " Waktu Sholat " + prayer.label + "\n\nAssalamu'alaikum " + row.name + ". Waktu " + prayer.label + " telah tiba.\n\n📍 Lokasi: " + row.latitude + ", " + row.longitude + "\n🕒 Jadwal: " + hour + ":" + minute + " (" + row.timezone.replace("Asia/", "") + ")\n\nMari tunaikan sholat tepat waktu. Semoga Allah menerima ibadah kita.";
         const errors = [];
         const deliveries = [];
-        if (!current.wa) deliveries.push(["WhatsApp", () => sendWaFn(row.phone, message)]);
-        if (!current.telegram) deliveries.push(["Telegram", () => sendTelegramFn(row.telegram_chat_id, message)]);
+        if (current.wa === false) { current.wa = "pending"; deliveries.push(["WhatsApp", () => sendWaFn(row.phone, message)]); }
+        if (current.telegram === false) { current.telegram = "pending"; deliveries.push(["Telegram", () => sendTelegramFn(row.telegram_chat_id, message)]); }
+        // Persist the in-flight marker before contacting external gateways.
+        // A Worker crash after gateway acceptance will remain "unknown"/pending
+        // rather than being blindly resent on the next Cron execution.
+        todayState[prayer.key] = current;
+        delivery[dateInfo.date] = todayState;
+        await env.DB.prepare("UPDATE prayer_reminders SET sent_json=?,last_status=?,updated_at=datetime('now') WHERE id=?")
+          .bind(JSON.stringify(delivery), "sending " + prayer.label, row.id).run();
         const outcomes = await Promise.allSettled(deliveries.map(([, send]) => send()));
         for (let i = 0; i < outcomes.length; i++) {
           const channel = deliveries[i][0];
@@ -251,6 +265,8 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
             if (channel === "WhatsApp") current.wa = true;
             if (channel === "Telegram") current.telegram = true;
           } else {
+            if (channel === "WhatsApp") current.wa = "unknown";
+            if (channel === "Telegram") current.telegram = "unknown";
             const reason = outcome.status === "rejected" ? outcome.reason : new Error("Kanal menolak pengiriman");
             errors.push(channel + ": " + String(reason?.message || reason).slice(0, 180));
           }
@@ -258,8 +274,8 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
         todayState[prayer.key] = current;
         delivery[dateInfo.date] = todayState;
         await env.DB.prepare("UPDATE prayer_reminders SET sent_json=?,last_status=?,last_error=?,updated_at=datetime('now') WHERE id=?")
-          .bind(JSON.stringify(delivery), current.wa && current.telegram ? "sent " + prayer.label : "partial " + prayer.label, errors.join("; ").slice(0, 500) || null, row.id).run();
-        if (current.wa && current.telegram) sent++; else failed++;
+          .bind(JSON.stringify(delivery), current.wa === true && current.telegram === true ? "sent " + prayer.label : "partial/unknown " + prayer.label, errors.join("; ").slice(0, 500) || null, row.id).run();
+        if (current.wa === true && current.telegram === true) sent++; else failed++;
       }
       await env.DB.prepare("UPDATE prayer_reminders SET last_processed_at=strftime('%Y-%m-%d %H:%M:%f','now'), last_processed_seq=(SELECT COALESCE(MAX(last_processed_seq),0)+1 FROM prayer_reminders) WHERE id=?").bind(row.id).run();
     } catch (error) {
