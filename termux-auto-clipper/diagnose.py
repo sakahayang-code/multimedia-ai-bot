@@ -41,7 +41,7 @@ worker_url = os.environ.get("CLIPPER_WORKER_URL", "").rstrip("/")
 agent_token = os.environ.get("CLIPPER_AGENT_TOKEN", "")
 gemini_key = os.environ.get("GEMINI_API_KEY", "")
 telegram_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 for name, value in (
     ("CLIPPER_WORKER_URL", worker_url),
