@@ -393,6 +393,49 @@ def process(job):
         print(f"RECOVERY: seluruh file job dipertahankan di {folder}")
         raise
 
+
+def cleanup_completed_job_folders():
+    """Delete only old temp folders whose Cloudflare job status is confirmed completed."""
+    try:
+        result = request_json(
+            WORKER_URL + "/api/clipper/agent/cleanup-list",
+            headers={"Authorization": "Bearer " + AGENT_TOKEN},
+            timeout=30
+        )
+        completed = {
+            str(job_id)[:8]
+            for job_id in result.get("completedIds", [])
+            if re.fullmatch(r"[0-9a-f-]{36}", str(job_id), re.I)
+        }
+        protected = {
+            str(job_id)[:8]
+            for job_id in result.get("protectedIds", [])
+            if re.fullmatch(r"[0-9a-f-]{36}", str(job_id), re.I)
+        }
+        safe_prefixes = completed - protected
+        if not safe_prefixes:
+            print("Pembersihan: tidak ada folder job lama berstatus selesai.")
+            return
+
+        temp_root = os.path.realpath(tempfile.gettempdir())
+        removed = 0
+        for entry in os.scandir(temp_root):
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            match = re.fullmatch(r"ai-clipper-([0-9a-f]{8})-[^/]+", entry.name, re.I)
+            if not match or match.group(1).lower() not in safe_prefixes:
+                continue
+            folder = os.path.realpath(entry.path)
+            if os.path.dirname(folder) != temp_root:
+                continue
+            shutil.rmtree(folder)
+            removed += 1
+        print(f"Pembersihan: {removed} folder job lama yang sudah selesai dihapus.")
+    except Exception as error:
+        # Cleanup must never prevent the worker from processing queued jobs.
+        print(f"Pembersihan file job lama dilewati: {error}")
+
+
 def main():
     missing = [name for name, value in [("CLIPPER_WORKER_URL",WORKER_URL),("CLIPPER_AGENT_TOKEN",AGENT_TOKEN),("GEMINI_API_KEY",GEMINI_KEY)] if not value]
     if missing:
@@ -401,6 +444,7 @@ def main():
         if not shutil.which(binary):
             raise SystemExit(f"Perintah {binary} belum terpasang.")
     print("AI Auto Clipper Termux aktif. Tekan Ctrl+C untuk berhenti.")
+    cleanup_completed_job_folders()
     while True:
         try:
             data = request_json(WORKER_URL + "/api/clipper/agent/jobs",headers={"Authorization":"Bearer "+AGENT_TOKEN},timeout=30)
