@@ -47,8 +47,7 @@ test("unresolved prayer delivery states are visible for manual reconciliation", 
     }
   })), [
     "2026-12-09 Subuh WhatsApp: unknown",
-    "2026-12-09 Dzuhur WhatsApp: retryable",
-    "2026-12-09 Dzuhur Telegram: pending"
+    "2026-12-09 Dzuhur WhatsApp: retryable"
   ]);
   assert.deepEqual(summarizeUnresolvedPrayerDeliveries("{broken"), []);
 });
@@ -81,13 +80,13 @@ test("coordinate range and supported Indonesian timezone are validated without g
 
 test("late prayer state preserves successful and ambiguous channel outcomes", () => {
   assert.deepEqual(getLatePrayerDeliveryState({ wa: true, telegram: false }), {
-    wa: true, telegram: "skipped", skipped: true
+    wa: true, skipped: true
   });
   assert.deepEqual(getLatePrayerDeliveryState({ wa: "unknown", telegram: "pending" }), {
-    wa: "unknown", telegram: "pending", skipped: true
+    wa: "unknown", skipped: true
   });
   assert.deepEqual(getLatePrayerDeliveryState({}), {
-    wa: "skipped", telegram: "skipped", skipped: true
+    wa: "skipped", skipped: true
   });
 });
 
@@ -132,7 +131,7 @@ class FakePrayerD1 {
           const [key] = values;
           const saved = JSON.parse(db.row.sent_json || "{}");
           const hasRetryable = Object.values(saved).some(day => Object.values(day || {}).some(state =>
-            state && (state.wa === "retryable" || state.telegram === "retryable")));
+            state && (state.wa === "retryable")));
           if (db.claimedKey === key && !hasRetryable) return { meta: { changes: 0 } };
           db.claimedKey = key;
           db.row.last_attempt_key = key;
@@ -158,7 +157,7 @@ class FakePrayerD1 {
 
 function makePrayerCronEnv() {
   const row = {
-    id: "pr_test1234", name: "Uji", phone: "6281234567890", telegram_chat_id: "123456789",
+    id: "pr_test1234", name: "Uji", phone: "6281234567890",
     latitude: -7.3, longitude: 108.2, timezone: "Asia/Jakarta", method: 20, school: 0,
     is_active: 1, prayer_date: "2026-12-09",
     prayer_times_json: JSON.stringify({ Fajr: 265, Dhuhr: 710, Asr: 910, Maghrib: 1078, Isha: 1148 }),
@@ -166,17 +165,6 @@ function makePrayerCronEnv() {
   };
   return { DB: new FakePrayerD1(row) };
 }
-
-test("Telegram HTTP failures distinguish rate limits, permanent rejection and ambiguous outcomes", async () => {
-  const { classifyPrayerTelegramHttpStatus } = await import("../src/lib/prayer_reminders.js");
-  assert.equal(classifyPrayerTelegramHttpStatus(429), "retryable");
-  for (const status of [400, 401, 403, 404, 422]) {
-    assert.equal(classifyPrayerTelegramHttpStatus(status), "rejected", `HTTP ${status}`);
-  }
-  for (const status of [408, 425, 500, 502, 503, 504]) {
-    assert.equal(classifyPrayerTelegramHttpStatus(status), "unknown", `HTTP ${status}`);
-  }
-});
 
 test("WhatsApp gateway HTTP failures are classified safely for prayer reminders", async () => {
   const { classifyPrayerWaHttpStatus } = await import("../src/lib/prayer_reminders.js");
@@ -188,78 +176,34 @@ test("WhatsApp gateway HTTP failures are classified safely for prayer reminders"
   }
 });
 
-test("Cron sends each due channel once and records both successful outcomes", async () => {
+test("Cron sends prayer reminders only through WhatsApp", async () => {
   const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
   const env = makePrayerCronEnv();
   const nowMs = Date.parse("2026-12-08T21:30:00.000Z"); // 04:30 WIB, ten minutes after Subuh
-  let waCalls = 0, telegramCalls = 0;
+  let waCalls = 0;
   const sendWaFn = async () => { waCalls++; return true; };
-  const sendTelegramFn = async () => { telegramCalls++; return { message_id: 1 }; };
 
-  const first = await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
-  const second = await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
+  const first = await runPrayerRemindersCron(env, { sendWaFn, nowMs });
+  const second = await runPrayerRemindersCron(env, { sendWaFn, nowMs });
 
   assert.equal(first.attempted, 1);
   assert.equal(waCalls, 1);
-  assert.equal(telegramCalls, 1);
   assert.equal(second.attempted, 0);
   const saved = JSON.parse(env.DB.row.sent_json);
   assert.equal(saved["2026-12-09"].Fajr.wa, true);
-  assert.equal(saved["2026-12-09"].Fajr.telegram, true);
+  assert.equal(Object.hasOwn(saved["2026-12-09"].Fajr, "telegram"), false);
 });
 
-test("Cron records ambiguous channel outcomes and does not retry them blindly", async () => {
+test("Cron retries only WhatsApp when the gateway explicitly marks a message retryable", async () => {
   const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
   const env = makePrayerCronEnv();
   const nowMs = Date.parse("2026-12-08T21:30:00.000Z");
-  let waCalls = 0, telegramCalls = 0;
-  const sendWaFn = async () => { waCalls++; return false; };
-  const sendTelegramFn = async () => { telegramCalls++; return { message_id: 2 }; };
-
-  await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
-  await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
-
-  assert.equal(waCalls, 1);
-  assert.equal(telegramCalls, 1);
-  const saved = JSON.parse(env.DB.row.sent_json);
-  assert.equal(saved["2026-12-09"].Fajr.wa, "unknown");
-  assert.equal(saved["2026-12-09"].Fajr.telegram, true);
-});
-
-
-test("Cron preserves permanently rejected Telegram messages without retrying them", async () => {
-  const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
-  const env = makePrayerCronEnv();
-  const nowMs = Date.parse("2026-12-08T21:30:00.000Z");
-  let waCalls = 0, telegramCalls = 0;
-  const sendWaFn = async () => { waCalls++; return true; };
-  const sendTelegramFn = async () => {
-    telegramCalls++;
-    const error = new Error("Bad Request: chat not found");
-    error.status = 400;
-    throw error;
-  };
-  await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
-  await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs: nowMs + 5 * 60 * 1000 });
-  assert.equal(waCalls, 1);
-  assert.equal(telegramCalls, 1);
-  const saved = JSON.parse(env.DB.row.sent_json);
-  assert.equal(saved["2026-12-09"].Fajr.wa, true);
-  assert.equal(saved["2026-12-09"].Fajr.telegram, "rejected");
-});
-
-test("Cron retries explicitly rejected channel while preserving successful and ambiguous channels", async () => {
-  const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
-  const env = makePrayerCronEnv();
-  const nowMs = Date.parse("2026-12-08T21:30:00.000Z");
-  let waCalls = 0, telegramCalls = 0;
+  let waCalls = 0;
   const sendWaFn = async () => { waCalls++; return waCalls === 1 ? { status: "retryable" } : true; };
-  const sendTelegramFn = async () => { telegramCalls++; return { message_id: 3 }; };
-  await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
-  await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs: nowMs + 5 * 60 * 1000 });
+  await runPrayerRemindersCron(env, { sendWaFn, nowMs });
+  await runPrayerRemindersCron(env, { sendWaFn, nowMs: nowMs + 5 * 60 * 1000 });
   assert.equal(waCalls, 2);
-  assert.equal(telegramCalls, 1);
   const saved = JSON.parse(env.DB.row.sent_json);
   assert.equal(saved["2026-12-09"].Fajr.wa, true);
-  assert.equal(saved["2026-12-09"].Fajr.telegram, true);
+  assert.equal(Object.hasOwn(saved["2026-12-09"].Fajr, "telegram"), false);
 });

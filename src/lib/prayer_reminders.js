@@ -18,16 +18,6 @@ export function classifyPrayerWaHttpStatus(status) {
   return code >= 400 && code < 500 && ![408, 425].includes(code) ? "retryable" : "unknown";
 }
 
-export function classifyPrayerTelegramHttpStatus(status) {
-  const code = Number(status);
-  // Telegram 429 explicitly rejects a rate-limited request; most other 4xx
-  // responses (400 chat not found, 401 token, 403 bot blocked) are permanent.
-  if (code === 429) return "retryable";
-  if (code >= 400 && code < 500 && ![408, 425].includes(code)) return "rejected";
-  // Timeouts, early-data errors and server errors may have an unknown outcome.
-  return "unknown";
-}
-
 export function isPrayerReminderDue(nowMinute, prayerMinute, graceMinutes = PRAYER_GRACE_MINUTES) {
   return Number.isFinite(nowMinute) && Number.isFinite(prayerMinute) && nowMinute >= prayerMinute && nowMinute - prayerMinute <= graceMinutes;
 }
@@ -47,7 +37,7 @@ export function isValidIndonesiaCoordinatesAndTimezone(latitude, longitude, time
 
 export function getLatePrayerDeliveryState(previous = {}) {
   const keep = value => value === true || ["pending", "unknown", "retryable", "rejected", "skipped"].includes(value) ? value : "skipped";
-  return { wa: keep(previous.wa), telegram: keep(previous.telegram), skipped: true };
+  return { wa: keep(previous.wa), skipped: true };
 }
 
 export function getLocalDateParts(nowMs = Date.now(), timeZone = "Asia/Jakarta") {
@@ -89,12 +79,9 @@ export function summarizeUnresolvedPrayerDeliveries(raw) {
   const unresolved = [];
   for (const [date, prayers] of Object.entries(delivery)) {
     for (const prayer of PRAYERS) {
-      const state = prayers?.[prayer.key];
-      for (const channel of ["wa", "telegram"]) {
-        const status = state?.[channel];
-        if (["pending", "unknown", "retryable", "rejected"].includes(status)) {
-          unresolved.push(date + " " + prayer.label + " " + (channel === "wa" ? "WhatsApp" : "Telegram") + ": " + status);
-        }
+      const status = prayers?.[prayer.key]?.wa;
+      if (["pending", "unknown", "retryable", "rejected"].includes(status)) {
+        unresolved.push(date + " " + prayer.label + " WhatsApp: " + status);
       }
     }
   }
@@ -136,7 +123,7 @@ async function listRecipients(env, chatId) {
     const unresolved = summarizeUnresolvedPrayerDeliveries(row.sent_json);
     const unresolvedText = unresolved.length ? "\n⚠️ Perlu pemeriksaan manual:\n" + unresolved.slice(0, 5).join("\n") : "";
     const body = "🕌 Penerima #" + row.id + "\n" + (row.is_active ? "🟢 Aktif" : "⏸ Dijeda") +
-      "\nNama: " + row.name + "\nWhatsApp: +" + row.phone + "\nTelegram Chat ID: " + row.telegram_chat_id +
+      "\nNama: " + row.name + "\nWhatsApp: +" + row.phone +
       "\nLokasi: " + row.latitude + ", " + row.longitude + "\nZona waktu: " + row.timezone +
       "\nMetode: " + row.method + " • Mazhab: " + (row.school === 1 ? "Hanafi" : "Syafi'i") +
       "\nPengiriman terakhir: " + (row.last_status || "Belum ada pengiriman") +
@@ -155,13 +142,13 @@ export async function handlePrayerReminderCommand(env, chatId, userId, rawText, 
   const rest = String(rawText || "").replace(/^\/sholat\b/i, "").trim();
   const sub = rest.toLowerCase();
   if (!sub || sub === "menu") {
-    await sendText(env, chatId, "🕌 Pengingat Waktu Sholat Otomatis\n\nMengirim pengingat ke WhatsApp dan Telegram setiap penerima berdasarkan koordinat lokasi.\n\n/sholat tambah\n/sholat daftar\n/sholat jeda ID\n/sholat aktif ID\n/sholat hapus ID\n\nSemua lima waktu sholat aktif secara default.", { reply_markup: keyboard() });
+    await sendText(env, chatId, "🕌 Pengingat Waktu Sholat Otomatis\n\nMengirim pengingat hanya ke WhatsApp berdasarkan koordinat lokasi.\n\n/sholat tambah\n/sholat daftar\n/sholat jeda ID\n/sholat aktif ID\n/sholat hapus ID\n\nSemua lima waktu sholat aktif secara default.", { reply_markup: keyboard() });
     return;
   }
   if (["daftar", "list"].includes(sub)) { await listRecipients(env, chatId); return; }
   if (["tambah", "add"].includes(sub)) {
     await env.DB.prepare("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind("admin_state_" + userId, "awaiting_prayer_reminder_add").run();
-    await sendText(env, chatId, "Kirim 8 data dipisahkan tanda | :\nNama | Nomor WA | Telegram Chat ID | Latitude | Longitude | Zona Waktu | Metode | Mazhab\n\nContoh: Budi | 081234567890 | 123456789 | -7.3274 | 108.2207 | Asia/Jakarta | 20 | 0\n\nZona waktu: Asia/Jakarta, Asia/Makassar, Asia/Jayapura. Metode 20 = Kemenag RI; mazhab 0 = Syafi'i, 1 = Hanafi. Chat ID harus akun pribadi yang sudah /start bot. Grup tidak didukung. Ketik /cancel untuk batal.");
+    await sendText(env, chatId, "Kirim 7 data dipisahkan tanda | :\nNama | Nomor WA | Latitude | Longitude | Zona Waktu | Metode | Mazhab\n\nContoh: Budi | 081234567890 | -7.3274 | 108.2207 | Asia/Jakarta | 20 | 0\n\nZona waktu: Asia/Jakarta, Asia/Makassar, Asia/Jayapura. Metode 20 = Kemenag RI; mazhab 0 = Syafi'i, 1 = Hanafi. Ketik /cancel untuk batal.");
     return;
   }
   const parts = rest.split(/\s+/), action = (parts[0] || "").toLowerCase(), id = parts[1] || "";
@@ -182,12 +169,11 @@ export async function handlePrayerReminderInput(env, chatId, userId, rawText) {
   const raw = String(rawText || "").trim();
   if (raw === "/cancel") { await sendText(env, chatId, "Penambahan penerima dibatalkan."); return true; }
   const f = raw.split("|").map(x => x.trim());
-  if (f.length !== 8) { await sendText(env, chatId, "Harus tepat 8 kolom dipisahkan |. Sesi tetap aktif."); return false; }
-  const [name, rawPhone, telegramId, rawLat, rawLon, timezone, rawMethod, rawSchool] = f;
+  if (f.length !== 7) { await sendText(env, chatId, "Harus tepat 7 kolom dipisahkan |. Sesi tetap aktif."); return false; }
+  const [name, rawPhone, rawLat, rawLon, timezone, rawMethod, rawSchool] = f;
   const phone = normalizePhone(rawPhone), lat = Number(rawLat), lon = Number(rawLon), method = Number(rawMethod), school = Number(rawSchool);
   if (!name || name.length > 80) { await sendText(env, chatId, "Nama wajib diisi (maksimal 80 karakter)."); return false; }
   if (!/^\d{10,15}$/.test(phone)) { await sendText(env, chatId, "Nomor WhatsApp tidak valid."); return false; }
-  if (!/^\d{1,20}$/.test(telegramId) || /^0+$/.test(telegramId)) { await sendText(env, chatId, "Telegram Chat ID harus berupa ID akun pribadi berupa angka positif. Grup tidak didukung."); return false; }
   if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) { await sendText(env, chatId, "Koordinat latitude/longitude tidak valid."); return false; }
   if (!TIMEZONES.has(timezone)) { await sendText(env, chatId, "Zona waktu harus Asia/Jakarta, Asia/Makassar, atau Asia/Jayapura."); return false; }
   if (!isValidIndonesiaCoordinatesAndTimezone(lat, lon, timezone)) { await sendText(env, chatId, "Koordinat harus berada dalam rentang wilayah Indonesia dan zona waktu harus didukung."); return false; }
@@ -196,8 +182,8 @@ export async function handlePrayerReminderInput(env, chatId, userId, rawText) {
   const randomSuffix = Math.floor(Math.random() * 0x100000).toString(36).padStart(4, "0");
   const id = "pr_" + Date.now().toString(36) + randomSuffix;
   await env.DB.prepare("INSERT INTO prayer_reminders(id,name,phone,telegram_chat_id,latitude,longitude,timezone,method,school,created_by) VALUES(?,?,?,?,?,?,?,?,?,?)")
-    .bind(id, name, phone, telegramId, lat, lon, timezone, method, school, String(userId)).run();
-  await sendText(env, chatId, "✅ Penerima tersimpan.\nID: " + id + "\nNama: " + name + "\nWA: +" + phone + "\nTelegram: " + telegramId + "\nLokasi: " + lat + ", " + lon + "\nZona waktu: " + timezone + "\nMetode: " + method + " • Mazhab: " + (school === 1 ? "Hanafi" : "Syafi'i") + "\n\nJadwal lima waktu dihitung otomatis setiap hari.", { reply_markup: keyboard() });
+    .bind(id, name, phone, "", lat, lon, timezone, method, school, String(userId)).run();
+  await sendText(env, chatId, "✅ Penerima tersimpan.\nID: " + id + "\nNama: " + name + "\nWA: +" + phone + "\nLokasi: " + lat + ", " + lon + "\nZona waktu: " + timezone + "\nMetode: " + method + " • Mazhab: " + (school === 1 ? "Hanafi" : "Syafi'i") + "\n\nJadwal lima waktu dihitung otomatis setiap hari.", { reply_markup: keyboard() });
   return true;
 }
 
@@ -208,13 +194,13 @@ export async function handlePrayerReminderCallback(env, query, chatId, admin) {
   await ensureTable(env);
   if (data === "prayer_reminders_menu") {
     await answerCallback(env, query.id);
-    await sendText(env, chatId, "🕌 Pengingat Waktu Sholat Otomatis\n\nAtur penerima individual untuk WhatsApp dan Telegram.", { reply_markup: keyboard() }); return true;
+    await sendText(env, chatId, "🕌 Pengingat Waktu Sholat Otomatis\n\nAtur penerima pengingat sholat melalui WhatsApp.", { reply_markup: keyboard() }); return true;
   }
   if (data === "prayer_reminders_add") {
     const uid = String(query?.from?.id || chatId);
     await env.DB.prepare("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind("admin_state_" + uid, "awaiting_prayer_reminder_add").run();
     await answerCallback(env, query.id, "Isi data penerima");
-    await sendText(env, chatId, "Kirim 8 kolom: Nama | Nomor WA | Telegram Chat ID | Latitude | Longitude | Zona Waktu | Metode | Mazhab\nContoh: Budi | 081234567890 | 123456789 | -7.3274 | 108.2207 | Asia/Jakarta | 20 | 0\nKetik /cancel untuk batal."); return true;
+    await sendText(env, chatId, "Kirim 7 kolom: Nama | Nomor WA | Latitude | Longitude | Zona Waktu | Metode | Mazhab\nContoh: Budi | 081234567890 | -7.3274 | 108.2207 | Asia/Jakarta | 20 | 0\nKetik /cancel untuk batal."); return true;
   }
   if (data === "prayer_reminders_list") { await answerCallback(env, query.id, "Memuat daftar"); await listRecipients(env, chatId); return true; }
   const toggle = data.match(/^prayer_toggle_(pr_[a-z0-9]+)$/i), remove = data.match(/^prayer_delete_(pr_[a-z0-9]+)$/i);
@@ -273,8 +259,8 @@ export async function processWithConcurrency(items, limit, worker) {
   }));
 }
 
-export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs = Date.now() } = {}) {
-  if (!env?.DB || typeof sendWaFn !== "function" || typeof sendTelegramFn !== "function") return { checked: 0, attempted: 0, sent: 0, failed: 0 };
+export async function runPrayerRemindersCron(env, { sendWaFn, nowMs = Date.now() } = {}) {
+  if (!env?.DB || typeof sendWaFn !== "function") return { checked: 0, attempted: 0, sent: 0, failed: 0 };
   await ensureTable(env);
   const q = await env.DB.prepare("SELECT * FROM prayer_reminders WHERE is_active=1 ORDER BY COALESCE(last_processed_seq, 0) ASC, id ASC LIMIT " + MAX_RECIPIENTS_PER_CRON).all();
   let attempted = 0, sent = 0, failed = 0;
@@ -292,11 +278,8 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
         const previous = todayState[prayer.key] || {};
         // "unknown" means the gateway call may have succeeded but its response
         // was lost. Never resend automatically: that would create duplicates.
-        const current = {
-          wa: previous.wa === true ? true : (["unknown", "pending", "skipped", "rejected"].includes(previous.wa) ? previous.wa : (previous.wa === "retryable" ? "retryable" : false)),
-          telegram: previous.telegram === true ? true : (["unknown", "pending", "skipped", "rejected"].includes(previous.telegram) ? previous.telegram : (previous.telegram === "retryable" ? "retryable" : false))
-        };
-        if ([true, "skipped"].includes(current.wa) && [true, "skipped"].includes(current.telegram)) continue;
+        const current = { wa: previous.wa === true ? true : (["unknown", "pending", "skipped", "rejected"].includes(previous.wa) ? previous.wa : (previous.wa === "retryable" ? "retryable" : false)) };
+        if ([true, "skipped"].includes(current.wa)) continue;
         if (!isPrayerReminderDue(dateInfo.minute, timings[prayer.key])) {
           todayState[prayer.key] = getLatePrayerDeliveryState(current);
           delivery[dateInfo.date] = todayState;
@@ -313,7 +296,6 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
         const errors = [];
         const deliveries = [];
         if (current.wa === false || current.wa === "retryable") { current.wa = "pending"; deliveries.push(["WhatsApp", () => sendWaFn(row.phone, message)]); }
-        if (current.telegram === false || current.telegram === "retryable") { current.telegram = "pending"; deliveries.push(["Telegram", () => sendTelegramFn(row.telegram_chat_id, message)]); }
         // Persist the in-flight marker before contacting external gateways.
         // A Worker crash after gateway acceptance will remain "unknown"/pending
         // rather than being blindly resent on the next Cron execution.
@@ -327,7 +309,6 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
           const outcome = outcomes[i];
           if (outcome.status === "fulfilled" && outcome.value !== false && outcome.value != null && outcome.value?.status !== "retryable") {
             if (channel === "WhatsApp") current.wa = true;
-            if (channel === "Telegram") current.telegram = true;
           } else {
             const reason = outcome.status === "rejected" ? outcome.reason : new Error("Kanal menolak pengiriman");
             // Explicit HTTP 4xx rejection is safe to retry within the grace window.
@@ -335,20 +316,17 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
             const status = Number(reason?.status);
             const channelState = outcome.status === "fulfilled" && outcome.value?.status
               ? outcome.value.status
-              : channel === "Telegram"
-                ? classifyPrayerTelegramHttpStatus(status)
-                : (status >= 400 && status < 500 && ![408, 425].includes(status) ? "retryable" : "unknown");
+              : (status >= 400 && status < 500 && ![408, 425].includes(status) ? "retryable" : "unknown");
             const nextState = ["retryable", "rejected"].includes(channelState) ? channelState : "unknown";
             if (channel === "WhatsApp") current.wa = nextState;
-            if (channel === "Telegram") current.telegram = nextState;
             errors.push(channel + ": " + String(reason?.message || reason).slice(0, 180));
           }
         }
         todayState[prayer.key] = current;
         delivery[dateInfo.date] = todayState;
         await env.DB.prepare("UPDATE prayer_reminders SET sent_json=?,last_status=?,last_error=?,updated_at=datetime('now') WHERE id=?")
-          .bind(JSON.stringify(delivery), current.wa === true && current.telegram === true ? "sent " + prayer.label : "partial/unknown " + prayer.label, errors.join("; ").slice(0, 500) || null, row.id).run();
-        if (current.wa === true && current.telegram === true) sent++; else failed++;
+          .bind(JSON.stringify(delivery), current.wa === true ? "sent " + prayer.label : "partial/unknown " + prayer.label, errors.join("; ").slice(0, 500) || null, row.id).run();
+        if (current.wa === true) sent++; else failed++;
       }
       await env.DB.prepare("UPDATE prayer_reminders SET last_processed_at=strftime('%Y-%m-%d %H:%M:%f','now'), last_processed_seq=(SELECT COALESCE(MAX(last_processed_seq),0)+1 FROM prayer_reminders) WHERE id=?").bind(row.id).run();
     } catch (error) {

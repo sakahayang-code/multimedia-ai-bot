@@ -21750,8 +21750,7 @@ echo "=================================================="
     }
     try {
       await runPrayerRemindersCron(env, {
-        sendWaFn: (toPhone, txt) => sendWaText(env, toPhone, txt, { detailed: true }),
-        sendTelegramFn: (targetChatId, txt) => sendText(env, targetChatId, txt)
+        sendWaFn: (toPhone, txt) => sendWaText(env, toPhone, txt, { detailed: true })
       });
     } catch (e) {
       console.error("Scheduled prayer reminders error:", e);
