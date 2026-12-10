@@ -47,8 +47,8 @@ test("unresolved prayer delivery states are visible for manual reconciliation", 
     }
   })), [
     "2026-12-09 Subuh WhatsApp: unknown",
-    "2026-12-09 Dzuhur WhatsApp: retryable",
-      ]);
+    "2026-12-09 Dzuhur WhatsApp: retryable"
+  ]);
   assert.deepEqual(summarizeUnresolvedPrayerDeliveries("{broken"), []);
 });
 
