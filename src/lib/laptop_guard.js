@@ -91,64 +91,73 @@ function generateSecureToken() {
   return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
 }
 
+const laptopSchemaInitByEnv = new WeakMap();
+
 export async function ensureLaptopTables(env) {
   if (!env.DB) return;
-  try {
-    await env.DB.prepare(`
-      CREATE TABLE IF NOT EXISTS laptop_devices (
-        device_id TEXT PRIMARY KEY,
-        hostname TEXT NOT NULL,
-        username TEXT,
-        os_info TEXT,
-        battery_pct INTEGER,
-        is_charging INTEGER DEFAULT 0,
-        local_ip TEXT,
-        shield_locked INTEGER DEFAULT 0,
-        is_admin INTEGER DEFAULT 0,
-        last_seen INTEGER NOT NULL DEFAULT 0,
-        last_action TEXT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
-      )
-    `).run();
-    await env.DB.prepare(
-      "ALTER TABLE laptop_devices ADD COLUMN shield_locked INTEGER DEFAULT 0"
-    ).run().catch(() => {});
-    await env.DB.prepare(
-      "ALTER TABLE laptop_devices ADD COLUMN is_admin INTEGER DEFAULT 0"
-    ).run().catch(() => {});
-    await env.DB.prepare(`
-      CREATE TABLE IF NOT EXISTS laptop_commands (
-        id TEXT PRIMARY KEY,
-        device_id TEXT NOT NULL,
-        action TEXT NOT NULL,
-        payload TEXT,
-        status TEXT NOT NULL DEFAULT 'PENDING',
-        requested_by TEXT,
-        result_msg TEXT,
-        created_at_ms INTEGER NOT NULL,
-        expires_at_ms INTEGER NOT NULL,
-        executed_at_ms INTEGER
-      )
-    `).run();
-    await env.DB.prepare(
-      "ALTER TABLE laptop_commands ADD COLUMN payload TEXT"
-    ).run().catch(() => {});
-    await env.DB.prepare(
-      "CREATE INDEX IF NOT EXISTS idx_laptop_cmd_dev_status ON laptop_commands(device_id, status, expires_at_ms)"
-    ).run().catch(() => {});
-    await env.DB.prepare(`
-      CREATE TABLE IF NOT EXISTS laptop_search_cache (
-        code TEXT PRIMARY KEY,
-        device_id TEXT NOT NULL,
-        pkg_id TEXT NOT NULL,
-        pkg_name TEXT NOT NULL,
-        created_at_ms INTEGER NOT NULL
-      )
-    `).run().catch(() => {});
-    await ensureLaptopPathCacheTable(env);
-  } catch (e) {
-    console.warn("ensureLaptopTables warning:", e?.message || e);
-  }
+  const cached = laptopSchemaInitByEnv.get(env);
+  if (cached) return cached;
+
+  const init = (async () => {
+    try {
+      await env.DB.prepare(`
+        CREATE TABLE IF NOT EXISTS laptop_devices (
+          device_id TEXT PRIMARY KEY,
+          hostname TEXT NOT NULL,
+          username TEXT,
+          os_info TEXT,
+          battery_pct INTEGER,
+          is_charging INTEGER DEFAULT 0,
+          local_ip TEXT,
+          shield_locked INTEGER DEFAULT 0,
+          is_admin INTEGER DEFAULT 0,
+          last_seen INTEGER NOT NULL DEFAULT 0,
+          last_action TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+      `).run();
+      await env.DB.prepare(
+        "ALTER TABLE laptop_devices ADD COLUMN shield_locked INTEGER DEFAULT 0"
+      ).run().catch(() => {});
+      await env.DB.prepare(
+        "ALTER TABLE laptop_devices ADD COLUMN is_admin INTEGER DEFAULT 0"
+      ).run().catch(() => {});
+      await env.DB.prepare(`
+        CREATE TABLE IF NOT EXISTS laptop_commands (
+          id TEXT PRIMARY KEY,
+          device_id TEXT NOT NULL,
+          action TEXT NOT NULL,
+          payload TEXT,
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          requested_by TEXT,
+          result_msg TEXT,
+          created_at_ms INTEGER NOT NULL,
+          expires_at_ms INTEGER NOT NULL,
+          executed_at_ms INTEGER
+        )
+      `).run();
+      await env.DB.prepare(
+        "ALTER TABLE laptop_commands ADD COLUMN payload TEXT"
+      ).run().catch(() => {});
+      await env.DB.prepare(
+        "CREATE INDEX IF NOT EXISTS idx_laptop_cmd_dev_status ON laptop_commands(device_id, status, expires_at_ms)"
+      ).run().catch(() => {});
+      await env.DB.prepare(`
+        CREATE TABLE IF NOT EXISTS laptop_search_cache (
+          code TEXT PRIMARY KEY,
+          device_id TEXT NOT NULL,
+          pkg_id TEXT NOT NULL,
+          pkg_name TEXT NOT NULL,
+          created_at_ms INTEGER NOT NULL
+        )
+      `).run().catch(() => {});
+      await ensureLaptopPathCacheTable(env);
+    } catch (e) {
+      console.warn("ensureLaptopTables warning:", e?.message || e);
+    }
+  })();
+  laptopSchemaInitByEnv.set(env, init);
+  return init;
 }
 
 export async function getOrCreateLaptopToken(env) {
@@ -517,10 +526,13 @@ export async function handleLaptopPoll(request, env, notifyAdminFn) {
     }
   }
 
-  // Bersihkan perintah basi yang sudah melewati TTL 90 detik
-  await env.DB.prepare(
-    "UPDATE laptop_commands SET status = 'EXPIRED' WHERE device_id = ? AND status = 'PENDING' AND expires_at_ms < ?"
-  ).bind(deviceId, now).run().catch(() => {});
+  // Pembersihan antrean hanya pada heartbeat (sekitar 20 detik), bukan setiap polling.
+  // Query pengambilan perintah tetap menyaring expires_at_ms sehingga perintah kedaluwarsa tidak pernah dikirim.
+  if (isHeartbeat) {
+    await env.DB.prepare(
+      "UPDATE laptop_commands SET status = 'EXPIRED' WHERE device_id = ? AND status = 'PENDING' AND expires_at_ms < ?"
+    ).bind(deviceId, now).run().catch(() => {});
+  }
 
   // Ambil 1 perintah aktif tertua dan tandai DISPATCHED secara atomik (at-most-once agar Sleep/Shutdown tidak pernah jalan 2x)
   let dispatchedCmd = null;
@@ -930,7 +942,7 @@ export function renderWindowsAgentPs1() {
     "$WorkerOrigin = ([string]$cfg.workerOrigin).TrimEnd('/')",
     "$Token = [string]$cfg.token",
     "$DeviceId = [string]$cfg.deviceId",
-    "$PollSec = if ($cfg.pollIntervalSec -and [int]$cfg.pollIntervalSec -ge 3) { [int]$cfg.pollIntervalSec } else { 5 }",
+    "$PollSec = if ($cfg.pollIntervalSec -and [int]$cfg.pollIntervalSec -ge 3) { [Math]::Min(60, [int]$cfg.pollIntervalSec) } else { 15 }",
     "",
     "function Test-IsAdmin {",
     "  try {",
