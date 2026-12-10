@@ -154,6 +154,7 @@ export async function ensureLaptopTables(env) {
       await ensureLaptopPathCacheTable(env);
     } catch (e) {
       console.warn("ensureLaptopTables warning:", e?.message || e);
+      laptopSchemaInitByEnv.delete(env);
     }
   })();
   laptopSchemaInitByEnv.set(env, init);
