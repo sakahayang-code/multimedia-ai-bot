@@ -7,7 +7,7 @@ AGENT_TOKEN = os.environ.get("CLIPPER_AGENT_TOKEN", "")
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite"
+FALLBACK_GEMINI_MODELS = ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash-lite")
 POLL_SECONDS = max(3, int(os.environ.get("CLIPPER_POLL_SECONDS", "8")))
 MAX_CLIPS = 8
 MAX_CLIP_SECONDS = 60
@@ -93,35 +93,58 @@ def request_json(url, method="GET", data=None, headers=None, timeout=60):
 
 
 def gemini_generate_content(body, timeout=240):
-    """Call the configured model and recover from the known retired-model 404."""
+    """Call Gemini and fall back across current models when the configured model is unavailable."""
     global GEMINI_MODEL
+
     def endpoint(model):
         return (
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             f"?key={urllib.parse.quote(GEMINI_KEY)}"
         )
+
+    def is_model_unavailable(error):
+        message = str(error).lower()
+        if "http 404" not in message:
+            return False
+        return any(marker in message for marker in (
+            "no longer available", "not found", "not supported for generatecontent",
+            "model is not available", "model not available"
+        ))
+
     try:
         return request_json(
             endpoint(GEMINI_MODEL), "POST", body,
             {"Content-Type": "application/json"}, timeout=timeout
         )
     except RuntimeError as error:
-        message = str(error).lower()
-        if "http 404" not in message or "no longer available" not in message:
+        if not is_model_unavailable(error):
             raise
-        if GEMINI_MODEL == FALLBACK_GEMINI_MODEL:
-            raise
-        previous_model = GEMINI_MODEL
-        print(
-            f"Model Gemini {previous_model} sudah tidak tersedia; "
-            f"beralih otomatis ke {FALLBACK_GEMINI_MODEL}."
-        )
-        GEMINI_MODEL = FALLBACK_GEMINI_MODEL
-        return request_json(
-            endpoint(GEMINI_MODEL), "POST", body,
-            {"Content-Type": "application/json"}, timeout=timeout
-        )
 
+        previous_model = GEMINI_MODEL
+        failures = [f"{previous_model}: {error}"]
+        candidates = [model for model in FALLBACK_GEMINI_MODELS if model != previous_model]
+        for fallback_model in candidates:
+            print(
+                f"Model Gemini {GEMINI_MODEL} tidak tersedia; "
+                f"mencoba model cadangan {fallback_model}."
+            )
+            try:
+                result = request_json(
+                    endpoint(fallback_model), "POST", body,
+                    {"Content-Type": "application/json"}, timeout=timeout
+                )
+                GEMINI_MODEL = fallback_model
+                print(f"Gemini berhasil dialihkan ke {fallback_model}.")
+                return result
+            except RuntimeError as fallback_error:
+                if not is_model_unavailable(fallback_error):
+                    raise
+                failures.append(f"{fallback_model}: {fallback_error}")
+
+        raise RuntimeError(
+            "Semua model Gemini cadangan tidak tersedia. "
+            + " | ".join(failures)[:900]
+        ) from None
 
 def download_source(job, folder):
     target = os.path.join(folder, "source.mp4")
