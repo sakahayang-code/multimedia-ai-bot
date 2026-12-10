@@ -116,6 +116,28 @@ class GeminiModelFallbackTests(unittest.TestCase):
         finally:
             WORKER.GEMINI_MODEL = original_model
 
+    def test_gemini_falls_back_for_canonical_model_not_found_response(self):
+        original_model = WORKER.GEMINI_MODEL
+        WORKER.GEMINI_MODEL = "retired-model"
+        calls = []
+
+        def fake_request(url, method, data, headers, timeout):
+            calls.append(url)
+            if len(calls) == 1:
+                raise RuntimeError(
+                    "HTTP 404: models/retired-model is not found for API version v1beta"
+                )
+            return {"ok": True}
+
+        try:
+            with patch.object(WORKER, "request_json", side_effect=fake_request):
+                result = WORKER.gemini_generate_content(b"{}")
+            self.assertEqual(result, {"ok": True})
+            self.assertEqual(len(calls), 2)
+            self.assertIn("/models/gemini-3.8-flash:generateContent", calls[1])
+        finally:
+            WORKER.GEMINI_MODEL = original_model
+
 
 class SegmentedAnalysisTests(unittest.TestCase):
     def test_short_video_uses_one_segment(self):
