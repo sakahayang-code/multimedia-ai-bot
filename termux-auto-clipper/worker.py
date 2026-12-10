@@ -17,7 +17,18 @@ SEGMENT_OVERLAP_SECONDS = 5
 MIN_SEGMENT_TAIL_SECONDS = 15
 
 def run(args, timeout=3600):
-    return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout)
+    """Run a subprocess and preserve actionable stderr when a media command fails."""
+    try:
+        return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout, errors="replace")
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or error.stdout or "").strip()
+        if len(detail) > 1800:
+            detail = detail[-1800:]
+        command = os.path.basename(str(args[0])) if args else "proses"
+        raise RuntimeError(f"{command} gagal (exit {error.returncode}). Detail: {detail or 'tidak ada keluaran diagnostik'}") from None
+    except subprocess.TimeoutExpired:
+        command = os.path.basename(str(args[0])) if args else "proses"
+        raise RuntimeError(f"{command} melewati batas waktu {timeout} detik.") from None
 
 MAX_HTTP_RETRIES = 3
 RETRYABLE_HTTP_STATUS = {408, 429, 500, 502, 503, 504}
@@ -268,19 +279,64 @@ def srt_time(seconds):
 
 def render_clip(source, clip, index, folder):
     output = os.path.join(folder, f"clip-{index:02}.mp4")
+    partial = os.path.join(folder, f"clip-{index:02}.partial.mp4")
     subtitle = os.path.join(folder, f"clip-{index:02}.srt")
-    words = clip["subtitle"].strip()
+    words = str(clip.get("subtitle") or "").strip()
+    base_filter = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
+    duration = float(clip["end"]) - float(clip["start"])
+    if duration <= 0:
+        raise RuntimeError(f"Durasi klip {index} tidak valid.")
+
     if words:
         with open(subtitle, "w", encoding="utf-8") as f:
-            f.write(f"1\n{srt_time(0)} --> {srt_time(clip['end']-clip['start'])}\n{words}\n")
-        sub_filter = "subtitles=" + subtitle.replace("\\", "/").replace(":", "\\:")
-        vf = f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,{sub_filter}"
+            f.write(f"1\\n{srt_time(0)} --> {srt_time(duration)}\\n{words}\\n")
+        sub_path = os.path.abspath(subtitle).replace("\\\\", "/").replace(":", "\\\\:")
+        vf = f"{base_filter},subtitles='{sub_path}'"
     else:
-        vf = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
-    run(["ffmpeg","-y","-ss",str(clip["start"]),"-i",source,"-t",str(clip["end"]-clip["start"]),"-vf",vf,"-c:v","libx264","-preset","veryfast","-crf","23","-c:a","aac","-b:a","128k","-movflags","+faststart",output],timeout=900)
-    if os.path.getsize(output) > 48 * 1024 * 1024:
-        raise RuntimeError("Ukuran klip melebihi batas pengiriman 48 MB.")
-    return output
+        vf = base_filter
+
+    command = [
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-ss", str(clip["start"]), "-i", source, "-t", str(duration),
+        "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", partial
+    ]
+    try:
+        try:
+            run(command, timeout=900)
+        except RuntimeError as error:
+            if not words or "subtitle" not in str(error).lower():
+                raise
+            print(f"Subtitle klip {index} gagal; mencoba render tanpa subtitle: {error}")
+            if os.path.exists(partial):
+                os.remove(partial)
+            command[command.index("-vf") + 1] = base_filter
+            run(command, timeout=900)
+
+        if not os.path.isfile(partial) or os.path.getsize(partial) < 1024:
+            raise RuntimeError(f"Output klip {index} kosong atau terlalu kecil.")
+        probe = run([
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", partial
+        ], timeout=60)
+        try:
+            rendered_duration = float(probe.stdout.strip())
+        except (TypeError, ValueError):
+            raise RuntimeError(f"FFprobe tidak dapat membaca hasil klip {index}.") from None
+        if rendered_duration < 1:
+            raise RuntimeError(f"Durasi hasil klip {index} tidak valid.")
+        if os.path.getsize(partial) > 48 * 1024 * 1024:
+            raise RuntimeError("Ukuran klip melebihi batas pengiriman 48 MB.")
+        os.replace(partial, output)
+        return output
+    except Exception:
+        if os.path.exists(partial):
+            failed = os.path.join(folder, f"clip-{index:02}.failed.mp4")
+            try:
+                os.replace(partial, failed)
+            except OSError:
+                pass
+        raise
 
 def upload_clip(job_id, path, title, reason):
     boundary = "----AutoClipperBoundary7MA4YWxkTrZu0gW"
@@ -314,7 +370,10 @@ def report_failure(job_id, error):
     request_json(WORKER_URL + "/api/clipper/agent/fail","POST",payload,{"Authorization":"Bearer "+AGENT_TOKEN,"Content-Type":"application/json"},timeout=30)
 
 def process(job):
-    with tempfile.TemporaryDirectory(prefix="ai-clipper-") as folder:
+    # Preserve source, analysis and rendered files if a job fails.
+    folder = tempfile.mkdtemp(prefix=f"ai-clipper-{str(job['id'])[:8]}-")
+    print(f"Direktori kerja job: {folder}")
+    try:
         print("[TAHAP 1/5] Mengunduh video sumber...")
         source = download_source(job, folder)
         print("[TAHAP 2/5] Memeriksa durasi video...")
@@ -328,7 +387,11 @@ def process(job):
             upload_clip(job["id"], output, clip["title"], clip["reason"])
         print("[TAHAP 5/5] Menandai job selesai di Cloudflare...")
         finish_job(job["id"])
+        shutil.rmtree(folder, ignore_errors=True)
         print(f"Job {job['id']} selesai: {len(clips)} klip.")
+    except Exception:
+        print(f"RECOVERY: seluruh file job dipertahankan di {folder}")
+        raise
 
 def main():
     missing = [name for name, value in [("CLIPPER_WORKER_URL",WORKER_URL),("CLIPPER_AGENT_TOKEN",AGENT_TOKEN),("GEMINI_API_KEY",GEMINI_KEY)] if not value]
