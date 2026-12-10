@@ -14,8 +14,18 @@ const PRAYER_GRACE_MINUTES = 10;
 
 export function classifyPrayerWaHttpStatus(status) {
   const code = Number(status);
-  // Explicit 4xx rejection is safe to retry; timeout/early-data and 5xx are ambiguous.
+  // Preserve the WhatsApp gateway's explicit rejection policy.
   return code >= 400 && code < 500 && ![408, 425].includes(code) ? "retryable" : "unknown";
+}
+
+export function classifyPrayerTelegramHttpStatus(status) {
+  const code = Number(status);
+  // Telegram 429 explicitly rejects a rate-limited request; most other 4xx
+  // responses (400 chat not found, 401 token, 403 bot blocked) are permanent.
+  if (code === 429) return "retryable";
+  if (code >= 400 && code < 500 && ![408, 425].includes(code)) return "rejected";
+  // Timeouts, early-data errors and server errors may have an unknown outcome.
+  return "unknown";
 }
 
 export function isPrayerReminderDue(nowMinute, prayerMinute, graceMinutes = PRAYER_GRACE_MINUTES) {
@@ -36,7 +46,7 @@ export function isValidIndonesiaCoordinatesAndTimezone(latitude, longitude, time
 }
 
 export function getLatePrayerDeliveryState(previous = {}) {
-  const keep = value => value === true || value === "pending" || value === "unknown" || value === "skipped" ? value : "skipped";
+  const keep = value => value === true || ["pending", "unknown", "retryable", "rejected", "skipped"].includes(value) ? value : "skipped";
   return { wa: keep(previous.wa), telegram: keep(previous.telegram), skipped: true };
 }
 
@@ -82,7 +92,7 @@ export function summarizeUnresolvedPrayerDeliveries(raw) {
       const state = prayers?.[prayer.key];
       for (const channel of ["wa", "telegram"]) {
         const status = state?.[channel];
-        if (["pending", "unknown", "retryable"].includes(status)) {
+        if (["pending", "unknown", "retryable", "rejected"].includes(status)) {
           unresolved.push(date + " " + prayer.label + " " + (channel === "wa" ? "WhatsApp" : "Telegram") + ": " + status);
         }
       }
@@ -129,7 +139,8 @@ async function listRecipients(env, chatId) {
       "\nNama: " + row.name + "\nWhatsApp: +" + row.phone + "\nTelegram Chat ID: " + row.telegram_chat_id +
       "\nLokasi: " + row.latitude + ", " + row.longitude + "\nZona waktu: " + row.timezone +
       "\nMetode: " + row.method + " • Mazhab: " + (row.school === 1 ? "Hanafi" : "Syafi'i") +
-      "\nPengiriman terakhir: " + (row.last_status || "Belum ada pengiriman") + unresolvedText;
+      "\nPengiriman terakhir: " + (row.last_status || "Belum ada pengiriman") +
+      (row.last_error ? "\nDetail: " + String(row.last_error).slice(0, 240) : "") + unresolvedText;
     await sendText(env, chatId, body, { reply_markup: { inline_keyboard: [[
       { text: row.is_active ? "⏸ Jeda" : "▶️ Aktifkan", callback_data: "prayer_toggle_" + row.id },
       { text: "🗑 Hapus", callback_data: "prayer_delete_" + row.id }
@@ -282,8 +293,8 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
         // "unknown" means the gateway call may have succeeded but its response
         // was lost. Never resend automatically: that would create duplicates.
         const current = {
-          wa: previous.wa === true ? true : (previous.wa === "unknown" || previous.wa === "pending" || previous.wa === "skipped" ? previous.wa : (previous.wa === "retryable" ? "retryable" : false)),
-          telegram: previous.telegram === true ? true : (previous.telegram === "unknown" || previous.telegram === "pending" || previous.telegram === "skipped" ? previous.telegram : (previous.telegram === "retryable" ? "retryable" : false))
+          wa: previous.wa === true ? true : (["unknown", "pending", "skipped", "rejected"].includes(previous.wa) ? previous.wa : (previous.wa === "retryable" ? "retryable" : false)),
+          telegram: previous.telegram === true ? true : (["unknown", "pending", "skipped", "rejected"].includes(previous.telegram) ? previous.telegram : (previous.telegram === "retryable" ? "retryable" : false))
         };
         if ([true, "skipped"].includes(current.wa) && [true, "skipped"].includes(current.telegram)) continue;
         if (!isPrayerReminderDue(dateInfo.minute, timings[prayer.key])) {
@@ -322,9 +333,12 @@ export async function runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, no
             // Explicit HTTP 4xx rejection is safe to retry within the grace window.
             // Network errors and 5xx responses remain ambiguous to avoid duplicates.
             const status = Number(reason?.status);
-            const retryable = outcome.status === "fulfilled" && outcome.value?.status === "retryable"
-              || (status >= 400 && status < 500 && ![408, 425].includes(status));
-            const nextState = retryable ? "retryable" : "unknown";
+            const channelState = outcome.status === "fulfilled" && outcome.value?.status
+              ? outcome.value.status
+              : channel === "Telegram"
+                ? classifyPrayerTelegramHttpStatus(status)
+                : (status >= 400 && status < 500 && ![408, 425].includes(status) ? "retryable" : "unknown");
+            const nextState = ["retryable", "rejected"].includes(channelState) ? channelState : "unknown";
             if (channel === "WhatsApp") current.wa = nextState;
             if (channel === "Telegram") current.telegram = nextState;
             errors.push(channel + ": " + String(reason?.message || reason).slice(0, 180));
