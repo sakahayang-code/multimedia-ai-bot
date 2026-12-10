@@ -106,10 +106,19 @@ def gemini_generate_content(body, timeout=240):
         message = str(error).lower()
         if "http 404" not in message:
             return False
-        return any(marker in message for marker in (
-            "no longer available", "not found", "not supported for generatecontent",
-            "model is not available", "model not available"
-        ))
+        # Gemini's retired-model response is explicit. Do not treat a generic
+        # endpoint/resource 404 (for example, "endpoint not found") as a model error.
+        if "no longer available" in message and "model" in message:
+            return True
+        if "model is not available" in message or "model not available" in message:
+            return True
+        return (
+            "models/" in message
+            and (
+                "is not found for api version" in message
+                or "is not supported for generatecontent" in message
+            )
+        )
 
     try:
         return request_json(
