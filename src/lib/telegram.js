@@ -22,8 +22,9 @@ export async function telegram(env, method, payload) {
       const err = new Error(data?.description || `Telegram ${method} failed (${response.status})`);
       err.status = response.status;
       lastErr = err;
-      // Hanya retry otomatis jika Telegram mengembalikan error sementara (429 / 502 / 503 / 504)
-      if (attempt < maxAttempts && [429, 502, 503, 504].includes(response.status)) {
+      // Only HTTP 429 is an explicit Telegram rate-limit rejection and safe to retry.
+      // A 5xx response may follow an accepted send; leave it for reconciliation.
+      if (attempt < maxAttempts && response.status === 429) {
         const retryAfterMs = Math.min(2000, Math.max(400, Number(data?.parameters?.retry_after || 1) * 500));
         await new Promise(r => setTimeout(r, retryAfterMs));
         continue;
@@ -31,7 +32,7 @@ export async function telegram(env, method, payload) {
       throw err;
     } catch (err) {
       lastErr = err;
-      if (attempt < maxAttempts && err?.status && [429, 502, 503, 504].includes(err.status)) {
+      if (attempt < maxAttempts && err?.status === 429) {
         await new Promise(r => setTimeout(r, 500));
         continue;
       }
