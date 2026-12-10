@@ -345,7 +345,7 @@ export async function handleAutoClipperAgentRoute(request, env, url) {
   if (url.pathname === "/api/clipper/agent/cleanup-list" && request.method === "GET") {
     // Only return IDs; Termux removes local folders only for confirmed completed jobs.
     const [completed, protectedJobs] = await Promise.all([
-      env.DB.prepare("SELECT id FROM auto_clipper_jobs WHERE status='completed' ORDER BY updated_at DESC LIMIT 1000").all(),
+      env.DB.prepare("SELECT id FROM auto_clipper_jobs WHERE status='completed'").all(),
       env.DB.prepare("SELECT id FROM auto_clipper_jobs WHERE status!='completed'").all()
     ]);
     return json({
