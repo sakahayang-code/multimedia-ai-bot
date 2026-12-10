@@ -167,6 +167,17 @@ function makePrayerCronEnv() {
   return { DB: new FakePrayerD1(row) };
 }
 
+test("Telegram HTTP failures distinguish rate limits, permanent rejection and ambiguous outcomes", async () => {
+  const { classifyPrayerTelegramHttpStatus } = await import("../src/lib/prayer_reminders.js");
+  assert.equal(classifyPrayerTelegramHttpStatus(429), "retryable");
+  for (const status of [400, 401, 403, 404, 422]) {
+    assert.equal(classifyPrayerTelegramHttpStatus(status), "rejected", `HTTP ${status}`);
+  }
+  for (const status of [408, 425, 500, 502, 503, 504]) {
+    assert.equal(classifyPrayerTelegramHttpStatus(status), "unknown", `HTTP ${status}`);
+  }
+});
+
 test("WhatsApp gateway HTTP failures are classified safely for prayer reminders", async () => {
   const { classifyPrayerWaHttpStatus } = await import("../src/lib/prayer_reminders.js");
   for (const status of [400, 401, 403, 404, 422, 429]) {
@@ -215,6 +226,27 @@ test("Cron records ambiguous channel outcomes and does not retry them blindly", 
   assert.equal(saved["2026-12-09"].Fajr.telegram, true);
 });
 
+
+test("Cron preserves permanently rejected Telegram messages without retrying them", async () => {
+  const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
+  const env = makePrayerCronEnv();
+  const nowMs = Date.parse("2026-12-08T21:30:00.000Z");
+  let waCalls = 0, telegramCalls = 0;
+  const sendWaFn = async () => { waCalls++; return true; };
+  const sendTelegramFn = async () => {
+    telegramCalls++;
+    const error = new Error("Bad Request: chat not found");
+    error.status = 400;
+    throw error;
+  };
+  await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs });
+  await runPrayerRemindersCron(env, { sendWaFn, sendTelegramFn, nowMs: nowMs + 5 * 60 * 1000 });
+  assert.equal(waCalls, 1);
+  assert.equal(telegramCalls, 1);
+  const saved = JSON.parse(env.DB.row.sent_json);
+  assert.equal(saved["2026-12-09"].Fajr.wa, true);
+  assert.equal(saved["2026-12-09"].Fajr.telegram, "rejected");
+});
 
 test("Cron retries explicitly rejected channel while preserving successful and ambiguous channels", async () => {
   const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
