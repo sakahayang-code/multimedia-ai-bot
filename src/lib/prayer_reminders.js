@@ -79,11 +79,9 @@ export function summarizeUnresolvedPrayerDeliveries(raw) {
   const unresolved = [];
   for (const [date, prayers] of Object.entries(delivery)) {
     for (const prayer of PRAYERS) {
-      const state = prayers?.[prayer.key];
-      const status = state?.wa;
+      const status = prayers?.[prayer.key]?.wa;
       if (["pending", "unknown", "retryable", "rejected"].includes(status)) {
         unresolved.push(date + " " + prayer.label + " WhatsApp: " + status);
-      }
       }
     }
   }
@@ -125,7 +123,7 @@ async function listRecipients(env, chatId) {
     const unresolved = summarizeUnresolvedPrayerDeliveries(row.sent_json);
     const unresolvedText = unresolved.length ? "\n⚠️ Perlu pemeriksaan manual:\n" + unresolved.slice(0, 5).join("\n") : "";
     const body = "🕌 Penerima #" + row.id + "\n" + (row.is_active ? "🟢 Aktif" : "⏸ Dijeda") +
-      "\nNama: " + row.name + "\nWhatsApp: +" + row.phone + "\nTelegram Chat ID: " + row.telegram_chat_id +
+      "\nNama: " + row.name + "\nWhatsApp: +" + row.phone +
       "\nLokasi: " + row.latitude + ", " + row.longitude + "\nZona waktu: " + row.timezone +
       "\nMetode: " + row.method + " • Mazhab: " + (row.school === 1 ? "Hanafi" : "Syafi'i") +
       "\nPengiriman terakhir: " + (row.last_status || "Belum ada pengiriman") +
