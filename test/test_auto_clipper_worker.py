@@ -96,8 +96,8 @@ class GeminiModelFallbackTests(unittest.TestCase):
                 result = WORKER.gemini_generate_content(b"{}")
             self.assertEqual(result, {"ok": True})
             self.assertIn("/models/gemini-2.5-flash:generateContent", calls[0])
-            self.assertIn("/models/gemini-3.5-flash-lite:generateContent", calls[1])
-            self.assertEqual(WORKER.GEMINI_MODEL, "gemini-3.5-flash-lite")
+            self.assertIn("/models/gemini-3.8-flash:generateContent", calls[1])
+            self.assertEqual(WORKER.GEMINI_MODEL, "gemini-3.8-flash")
         finally:
             WORKER.GEMINI_MODEL = original_model
 
