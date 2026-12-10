@@ -91,11 +91,12 @@ function generateSecureToken() {
   return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
 }
 
-const laptopSchemaInitByEnv = new WeakMap();
+const laptopSchemaInitByDb = new WeakMap();
 
 export async function ensureLaptopTables(env) {
   if (!env.DB) return;
-  const cached = laptopSchemaInitByEnv.get(env);
+  const db = env.DB;
+  const cached = laptopSchemaInitByDb.get(db);
   if (cached) return cached;
 
   const init = (async () => {
@@ -154,10 +155,10 @@ export async function ensureLaptopTables(env) {
       await ensureLaptopPathCacheTable(env);
     } catch (e) {
       console.warn("ensureLaptopTables warning:", e?.message || e);
-      laptopSchemaInitByEnv.delete(env);
+      laptopSchemaInitByDb.delete(db);
     }
   })();
-  laptopSchemaInitByEnv.set(env, init);
+  laptopSchemaInitByDb.set(db, init);
   return init;
 }
 
@@ -418,7 +419,7 @@ export async function queueLaptopCommand(env, deviceId, action, requestedByChatI
 }
 
 /**
- * Endpoint HTTP POST /api/laptop/poll (dipanggil agen Windows 10 setiap ~5 detik)
+ * Endpoint HTTP POST /api/laptop/poll (agen Windows 10; default polling 15 detik).
  */
 export async function handleLaptopPoll(request, env, notifyAdminFn) {
   const token = request.headers.get("x-laptop-token") || "";
