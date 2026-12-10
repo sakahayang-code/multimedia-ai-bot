@@ -290,7 +290,7 @@ def render_clip(source, clip, index, folder):
     if words:
         with open(subtitle, "w", encoding="utf-8") as f:
             f.write(f"1\\n{srt_time(0)} --> {srt_time(duration)}\\n{words}\\n")
-        sub_path = os.path.abspath(subtitle).replace("\\\\", "/").replace(":", "\\\\:")
+        sub_path = os.path.abspath(subtitle).replace("\\", "/").replace(":", "\\:")
         vf = f"{base_filter},subtitles='{sub_path}'"
     else:
         vf = base_filter
