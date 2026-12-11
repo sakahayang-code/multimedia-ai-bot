@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getTelegramVideoMedia, handleAutoClipperTelegramWebhook, hasValidTelegramWebhookSecret, mergeAutoClipperCommands } from "../src/lib/auto_clipper.js";
+import { getTelegramVideoMedia, handleAutoClipperTelegramWebhook, handleAutoClipperAgentRoute, hasValidTelegramWebhookSecret, mergeAutoClipperCommands } from "../src/lib/auto_clipper.js";
 
 const SECRET = "test-webhook-secret-32-characters";
 
@@ -479,4 +479,96 @@ test("clipdelete deletes only the matching job in the requesting user's chat", a
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+
+function mockAgentEnv(job) {
+  const statements = [];
+  const DB = {
+    prepare(sql) {
+      statements.push(sql);
+      let values = [];
+      return {
+        bind(...args) { values = args; return this; },
+        async run() {
+          if (sql.includes("UPDATE auto_clipper_jobs SET updated_at=? WHERE id=? AND status='processing' AND updated_at>=?")) {
+            const live = job.status === "processing" && Number(job.updated_at) >= Number(values[2]);
+            if (live) job.updated_at = values[0];
+            return { meta: { changes: live ? 1 : 0 } };
+          }
+          if (sql.includes("SET status='failed'") && sql.includes("WHERE id=? AND status='processing' AND updated_at<?")) {
+            const stale = job.status === "processing" && Number(job.updated_at) < Number(values[3]);
+            if (stale) { job.status = "failed"; job.error = values[0]; job.updated_at = values[1]; }
+            return { meta: { changes: stale ? 1 : 0 } };
+          }
+          if (sql.includes("UPDATE auto_clipper_jobs SET updated_at=? WHERE id=? AND status='processing'")) {
+            const active = job.status === "processing";
+            if (active) job.updated_at = values[0];
+            return { meta: { changes: active ? 1 : 0 } };
+          }
+          if (sql.includes("UPDATE auto_clipper_jobs SET status='completed'")) {
+            const active = job.status === "processing";
+            if (active) job.status = "completed";
+            return { meta: { changes: active ? 1 : 0 } };
+          }
+          if (sql.includes("UPDATE auto_clipper_jobs SET status='failed'")) {
+            const active = job.status === "processing";
+            if (active) job.status = "failed";
+            return { meta: { changes: active ? 1 : 0 } };
+          }
+          return { meta: { changes: 1 } };
+        },
+        async first() {
+          if (sql.includes("SELECT chat_id,status,updated_at")) return job;
+          if (sql.includes("SELECT chat_id,status FROM auto_clipper_jobs")) return job;
+          if (sql.includes("SELECT chat_id FROM auto_clipper_jobs")) return job;
+          return null;
+        },
+        async all() { return { results: [] }; }
+      };
+    }
+  };
+  return { DB, CLIPPER_AGENT_TOKEN: "agent-test-token", statements };
+}
+
+function agentRequest(path, method = "POST", body) {
+  return new Request("https://example.workers.dev" + path, {
+    method,
+    headers: { authorization: "Bearer agent-test-token", ...(body instanceof FormData ? {} : { "content-type": "application/json" }) },
+    body: body instanceof FormData ? body : body === undefined ? undefined : JSON.stringify(body)
+  });
+}
+
+test("heartbeat refuses to renew a job that is no longer processing", async () => {
+  const job = { id: "12345678-aaaa-bbbb-cccc-123456789abc", status: "failed", updated_at: Date.now() };
+  const env = mockAgentEnv(job);
+  const response = await handleAutoClipperAgentRoute(
+    agentRequest("/api/clipper/agent/heartbeat", "POST", { jobId: job.id }),
+    env,
+    new URL("https://example.workers.dev/api/clipper/agent/heartbeat")
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { ok: true, renewed: false });
+});
+
+test("complete rejects and fails a stale lease before sending any Telegram video", async () => {
+  const job = {
+    id: "12345678-aaaa-bbbb-cccc-123456789abc",
+    chat_id: "123",
+    status: "processing",
+    updated_at: Date.now() - 3 * 60 * 1000
+  };
+  const env = mockAgentEnv(job);
+  const form = new FormData();
+  form.append("jobId", job.id);
+  form.append("video", new Blob(["video-data"], { type: "video/mp4" }), "clip.mp4");
+  const response = await handleAutoClipperAgentRoute(
+    agentRequest("/api/clipper/agent/complete", "POST", form),
+    env,
+    new URL("https://example.workers.dev/api/clipper/agent/complete")
+  );
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error, /Lease pekerjaan sudah kedaluwarsa/);
+  assert.equal(job.status, "failed");
+  assert.ok(env.statements.some(sql => sql.includes("updated_at>=?")));
 });
