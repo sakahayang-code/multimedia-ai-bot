@@ -223,7 +223,7 @@ def select_non_overlapping_clips(clips, limit=MAX_CLIPS):
 def parse_gemini_json(response_text, segment_index):
     """Parse Gemini JSON robustly, including fenced or prose-wrapped JSON."""
     if not isinstance(response_text, str) or not response_text.strip():
-        raise RuntimeError(f"Gemini mengembalikan respons kosong pada segmen {segment_index}.")
+        raise ValueError(f"Gemini mengembalikan respons kosong pada segmen {segment_index}.")
 
     cleaned = response_text.strip()
     cleaned = re.sub(r"^\s*```(?:json)?\s*", "", cleaned, flags=re.I)
@@ -342,8 +342,12 @@ def analyze_with_gemini(video, duration, folder):
             try:
                 response_text = result["candidates"][0]["content"]["parts"][0]["text"]
             except (KeyError, IndexError, TypeError):
-                message = result.get("promptFeedback", {}).get("blockReason") or "Gemini tidak mengembalikan kandidat analisis."
-                raise RuntimeError(f"Analisis Gemini pada segmen {segment_index} gagal: {message}")
+                feedback = result.get("promptFeedback", {})
+                message = feedback.get("blockReason") or "Gemini tidak mengembalikan kandidat analisis."
+                last_parse_error = ValueError(
+                    f"Respons Gemini tidak lengkap pada segmen {segment_index}: {message}"
+                )
+                continue
 
             try:
                 parsed = parse_gemini_json(response_text, segment_index)
