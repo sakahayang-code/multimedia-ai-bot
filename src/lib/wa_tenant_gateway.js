@@ -25,7 +25,7 @@ async function getGatewayConfig(env) {
     for (const r of results || []) map[r.key] = r.value;
     return {
       url: String(map.wa_gateway_url || "").trim().replace(/\/+$/, ""),
-      secret: String(map.wa_gateway_secret || "").trim() || "multimedia-wa-secret-2026"
+      secret: String(map.wa_gateway_secret || env.WA_GATEWAY_SECRET || "").trim()
     };
   } catch {
     return { url: "", secret: "" };
@@ -34,7 +34,7 @@ async function getGatewayConfig(env) {
 
 async function gatewayFetch(env, path, { method = "GET", body, timeoutMs = 15000 } = {}) {
   const cfg = await getGatewayConfig(env);
-  if (!cfg.url) {
+  if (!cfg.url || !cfg.secret) {
     return { ok: false, status: 0, error: "Gateway WhatsApp belum dikonfigurasi oleh admin." };
   }
   try {

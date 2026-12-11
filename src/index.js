@@ -1251,7 +1251,7 @@ async function getActiveAdminPassword(env) {
       if (custom?.value && String(custom.value).trim()) return String(custom.value).trim();
     }
   } catch {}
-  return String(env.ADMIN_PASSWORD || "Muhdir@1200723476").trim();
+  return String(env.ADMIN_PASSWORD || "").trim();
 }
 
 async function hasCustomAdminPassword(env) {
@@ -1266,45 +1266,23 @@ async function hasCustomAdminPassword(env) {
 
 async function getAdminDashboardUrls(env) {
   const baseUrl = (env.ADMIN_DASHBOARD_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/admin").trim();
-  const pass = await getActiveAdminPassword(env);
-  let oneClickUrl = baseUrl;
-  try {
-    const rawToken = btoa(unescape(encodeURIComponent("Multimediatama Ai Bot:" + pass)));
-    oneClickUrl = `${baseUrl}?auth=${encodeURIComponent("Basic " + rawToken)}`;
-  } catch {
-    try {
-      const rawToken = btoa("Multimediatama Ai Bot:" + pass);
-      oneClickUrl = `${baseUrl}?auth=${encodeURIComponent("Basic " + rawToken)}`;
-    } catch {}
-  }
-  return { baseUrl, oneClickUrl, pass };
+  return { baseUrl };
 }
 
 function checkPassMatch(candidate, expected, env) {
   if (!candidate) return false;
   const c = String(candidate).trim();
   if (expected && (c === expected || candidate === expected)) return true;
-  if (c === "Muhdir@1200723476") return true;
   if (env && env.ADMIN_PASSWORD && (c === String(env.ADMIN_PASSWORD).trim() || candidate === env.ADMIN_PASSWORD)) return true;
   return false;
 }
 
 async function adminAuthorized(request, env, url) {
   const expectedRaw = await getActiveAdminPassword(env);
-  const expected = expectedRaw ? String(expectedRaw).trim() : "Muhdir@1200723476";
+  const expected = expectedRaw ? String(expectedRaw).trim() : "";
+  if (!expected) return false;
 
   let h = (request.headers.get("authorization") || "").trim();
-  if (!h && url) {
-    const qAuth = url.searchParams?.get("auth") || url.searchParams?.get("token");
-    if (qAuth) {
-      h = qAuth.trim();
-    } else {
-      const qPwd = url.searchParams?.get("pwd") || url.searchParams?.get("password") || url.searchParams?.get("pass");
-      if (qPwd && checkPassMatch(qPwd, expected, env)) {
-        return true;
-      }
-    }
-  }
 
   if (!h) return false;
 
@@ -1339,7 +1317,7 @@ async function adminAuthorized(request, env, url) {
 // --- WHATSAPP GATEWAY (BAILEYS) HELPERS ---
 async function getWaGatewayConfig(env) {
   let url = env.WA_GATEWAY_URL || "";
-  let secret = env.WA_GATEWAY_SECRET || "multimedia-wa-secret-2026";
+  let secret = String(env.WA_GATEWAY_SECRET || "").trim();
   try {
     if (env.DB) {
       const uRow = await env.DB.prepare("SELECT value FROM settings WHERE key='wa_gateway_url'").first();
@@ -1488,7 +1466,7 @@ async function sendWaText(env, toPhone, text, { detailed = false } = {}) {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "x-gateway-secret": waConfig.secret || "multimedia-wa-secret-2026"
+        "x-gateway-secret": waConfig.secret
       },
       body: JSON.stringify({ to: clean, text: String(text), ...(detailed ? { noRetry: true } : {}) }),
       signal: AbortSignal.timeout(18000)
@@ -1545,7 +1523,7 @@ async function sendWaFile(env, toPhone, { url, base64, fileName, mimeType, capti
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "x-gateway-secret": waConfig.secret || "multimedia-wa-secret-2026"
+        "x-gateway-secret": waConfig.secret
       },
       body: JSON.stringify({
         to: clean,
@@ -3924,7 +3902,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
     const waConfig = await getWaGatewayConfig(env);
     const isDocPermitted = await isWaUserAllowedForDocs(env, fromPhone, incomingLid);
     const workerOrigin = origin || "https://multimedia-ai-bot.info-sakahayang.workers.dev";
-    const secretKey = waConfig.secret || "multimedia-wa-secret-2026";
+    const secretKey = waConfig.secret;
 
     // Helper untuk pesan penolakan akses dokumen jika tidak diizinkan
     const getAccessDeniedReply = async () => {
@@ -5912,7 +5890,7 @@ async function handleWhatsAppWebhook(env, payload, origin, ctx = null) {
     };
     if (waConfig?.url) {
       const base = waConfig.url.replace(/\/+$/, "");
-      const headers = { "x-gateway-secret": waConfig.secret || "multimedia-wa-secret-2026" };
+      const headers = { "x-gateway-secret": waConfig.secret };
       try {
         const [dRes, lRes] = await Promise.all([
           fetch(`${base}/diag`, { headers, signal: AbortSignal.timeout(8000) }),
@@ -9006,7 +8984,7 @@ async function handleCallbackQuery(env, query) {
       (url ? `• URL saat ini: \`${url}\`\n• Secret saat ini: \`${secret ? maskKey(secret) : "(default)"}\`\n\n` : "• URL saat ini: _Belum diatur_\n\n") +
       "Silakan kirimkan URL server WhatsApp Gateway Anda (dan secret token jika berbeda).\n\n" +
       "• Format: `<URL_GATEWAY>` atau `<URL_GATEWAY> <SECRET>`\n" +
-      "• Contoh: `https://my-wa.up.railway.app multimedia-wa-secret-2026`\n\n" +
+      "• Contoh: `https://my-wa.up.railway.app REPLACE_WITH_RANDOM_SECRET_AT_LEAST_32_CHARS`\n\n" +
       "Ketik /cancel untuk membatalkan."
     );
     return;
@@ -9489,7 +9467,7 @@ async function handleCallbackQuery(env, query) {
     try {
       const resp = await fetch(`${config.url.replace(/\/$/, "")}/update`, {
         method: "POST",
-        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" },
+        headers: { "x-gateway-secret": config.secret },
         signal: AbortSignal.timeout(15000)
       });
       const resJson = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
@@ -9535,7 +9513,7 @@ async function handleCallbackQuery(env, query) {
     try {
       const resp = await fetch(`${config.url.replace(/\/$/, "")}/repair`, {
         method: "POST",
-        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" },
+        headers: { "x-gateway-secret": config.secret },
         signal: AbortSignal.timeout(15000)
       });
       const resJson = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
@@ -9574,7 +9552,7 @@ async function handleCallbackQuery(env, query) {
     try {
       const resp = await fetch(`${config.url.replace(/\/$/, "")}/restart`, {
         method: "POST",
-        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" },
+        headers: { "x-gateway-secret": config.secret },
         signal: AbortSignal.timeout(10000)
       });
       const resJson = await resp.json().catch(() => ({}));
@@ -9619,7 +9597,7 @@ async function handleCallbackQuery(env, query) {
       return;
     }
     const baseUrl = config.url.replace(/\/+$/, "");
-    const headers = { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" };
+    const headers = { "x-gateway-secret": config.secret };
     try {
       const [diagRes, logsRes] = await Promise.all([
         fetch(`${baseUrl}/diag`, { headers, signal: AbortSignal.timeout(10000) }),
@@ -9717,8 +9695,8 @@ async function handleCallbackQuery(env, query) {
       "🔐 *Kredensial Login Dashboard Web Admin*\n\n" +
       `🌐 *URL Dashboard:* ${urls.baseUrl}\n` +
       "👤 *Nama Pengguna:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
-      `🔑 *Sandi Aktif:* \`${urls.pass}\`\n` +
-      `📌 *Sumber Sandi:* ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret/Fallback)"}\n\n` +
+      "• Sandi tidak ditampilkan di chat demi keamanan.\n" +
+      `📌 *Sumber Sandi:* ${isCustom ? "Kustom (Database D1)" : "Cloudflare Secret"}\n\n` +
       "Perintah Pengaturan Sandi:\n" +
       "• /setpass <sandi_baru> : Ubah sandi dashboard langsung\n" +
       "• /resetpass : Reset sandi ke default Cloudflare",
@@ -12725,8 +12703,8 @@ async function handleMessage(env, message) {
       } else {
         await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
         const newPass = text.trim();
-        if (newPass.length < 4) {
-          await sendText(env, chatId, "❌ Sandi minimal 4 karakter.\nKetik /setpass lagi untuk mencoba.");
+        if (newPass.length < 12) {
+          await sendText(env, chatId, "❌ Sandi minimal 12 karakter.\nKetik /setpass lagi untuk mencoba.");
           return;
         }
         await env.DB.prepare(`
@@ -12738,7 +12716,7 @@ async function handleMessage(env, message) {
           "✅ *Sandi Administrator Berhasil Diperbarui!*\n\n" +
           `🌐 *Dashboard:* ${urls.baseUrl}\n` +
           "👤 *Username:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
-          `🔑 *Sandi Baru:* \`${newPass}\`\n\n` +
+          "🔐 Sandi baru tersimpan. Nilainya tidak ditampilkan kembali demi keamanan.\n\n" +
           "Gunakan kredensial ini untuk login ke dashboard web:",
           {
             reply_markup: {
@@ -15080,8 +15058,8 @@ async function handleMessage(env, message) {
     const parts = text.split(/\s+/);
     if (parts.length > 1) {
       const newPass = parts.slice(1).join(" ").trim();
-      if (newPass.length < 4) {
-        await sendText(env, chatId, "❌ Sandi minimal 4 karakter. Contoh: /setpass rahasia123");
+      if (newPass.length < 12) {
+        await sendText(env, chatId, "❌ Sandi minimal 12 karakter. Gunakan kombinasi huruf besar, huruf kecil, angka, dan simbol.");
         return;
       }
       await env.DB.prepare(`
@@ -15093,7 +15071,7 @@ async function handleMessage(env, message) {
         "✅ *Sandi Administrator Berhasil Disimpan!*\n\n" +
         `🌐 *Dashboard:* ${urls.baseUrl}\n` +
         "👤 *Username:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
-        `🔑 *Sandi Baru:* \`${newPass}\`\n\n` +
+        "🔐 Sandi baru tersimpan. Nilainya tidak ditampilkan kembali demi keamanan.\n\n" +
         "Gunakan kredensial ini untuk login ke dashboard web:",
         {
           reply_markup: {
@@ -15113,14 +15091,12 @@ async function handleMessage(env, message) {
       ON CONFLICT(key) DO UPDATE SET value='awaiting_admin_password'
     `).bind(`admin_state_${userId}`).run();
 
-    const currentPass = await getActiveAdminPassword(env);
     const isCustom = await hasCustomAdminPassword(env);
 
     await sendText(env, chatId,
       "🔐 *Pengaturan Sandi Dashboard Admin*\n\n" +
-      `• Sandi saat ini: \`${currentPass}\`\n` +
-      `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret/Fallback)"}\n\n` +
-      "Silakan kirimkan sandi baru untuk akun administrator (minimal 4 karakter).\n\n" +
+      `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Cloudflare Secret"}\n\n` +
+      "Silakan kirimkan sandi baru untuk akun administrator (minimal 12 karakter).\n\n" +
       "Tips:\n" +
       "• Ketik /cancel untuk membatalkan.\n" +
       "• Ketik /resetpass untuk kembali ke default Cloudflare.\n" +
@@ -15145,8 +15121,8 @@ async function handleMessage(env, message) {
       "🔑 *Kredensial Login Dashboard Web Admin*\n\n" +
       `🌐 *URL Dashboard:* ${urls.baseUrl}\n` +
       "👤 *Nama Pengguna:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
-      `🔑 *Sandi Aktif:* \`${urls.pass}\`\n` +
-      `📌 *Sumber Sandi:* ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret/Fallback)"}\n\n` +
+      "• Sandi tidak ditampilkan di chat demi keamanan.\n" +
+      `📌 *Sumber Sandi:* ${isCustom ? "Kustom (Database D1)" : "Cloudflare Secret"}\n\n` +
       "Perintah bantuan:\n" +
       "• /setpass <sandi> : Ubah sandi dashboard web\n" +
       "• /resetpass : Reset sandi ke default Cloudflare",
@@ -15170,7 +15146,7 @@ async function handleMessage(env, message) {
       await sendText(env, chatId,
         "👑 *Klaim Hak Akses Administrator*\n\n" +
         "Format perintah:\n`/claimadmin <sandi_administrator>`\n\n" +
-        "Contoh:\n`/claimadmin Muhdir@1200723476`"
+        "Masukkan sandi admin yang telah dikonfigurasi oleh pemilik sistem."
       );
       return;
     }
@@ -15214,12 +15190,16 @@ async function handleMessage(env, message) {
       await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
       return;
     }
+    if (!String(env.ADMIN_PASSWORD || "").trim()) {
+      await sendText(env, chatId, "ADMIN_PASSWORD Cloudflare Secret belum dikonfigurasi. Sandi kustom tidak dihapus.");
+      return;
+    }
     await env.DB.prepare("DELETE FROM settings WHERE key='admin_password'").run();
     await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
     const urls = await getAdminDashboardUrls(env);
     await sendText(env, chatId,
       "✅ Sandi administrator kustom telah dihapus dari database D1.\n\n" +
-      `Bot kembali menggunakan sandi default: \`${urls.pass}\``,
+      "• Sandi tidak ditampilkan di chat demi keamanan.\n" +
       {
         reply_markup: {
           inline_keyboard: [
@@ -15274,8 +15254,8 @@ async function handleMessage(env, message) {
         `🌐 *Tautan Dashboard Web Admin:*\n${urls.baseUrl}\n\n` +
         "🔑 *Kredensial Login Dashboard:*\n" +
         "• *Nama Pengguna:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
-        `• *Sandi:* \`${urls.pass}\`\n` +
-        `• *Sumber Sandi:* ${isCustomPass ? "Kustom (Database D1)" : "Default (Cloudflare/Fallback)"}\n\n` +
+      "• Sandi tidak ditampilkan di chat demi keamanan.\n" +
+        `• *Sumber Sandi:* ${isCustomPass ? "Kustom (Database D1)" : "Cloudflare Secret"}\n\n` +
         "Perintah Pengaturan Bot:\n" +
         "• /getpass : Cek kredensial login dashboard web\n" +
         "• /setpass <SANDI> : Ubah sandi administrator\n" +
@@ -15316,7 +15296,7 @@ async function handleMessage(env, message) {
         `⚠️ Perintah ini khusus administrator.\n\n` +
         "🆔 ID Telegram Anda: `" + userId + "`\n\n" +
         "💡 *Cara Mengaktifkan Akses Admin:*\n" +
-        "• *Cara Cepat:* Ketik `/claimadmin <sandi_admin>` langsung di sini (contoh: `/claimadmin Muhdir@1200723476`)\n" +
+        "• *Cara Cepat:* Ketik `/claimadmin <sandi_admin>` menggunakan sandi yang telah dikonfigurasi.\n" +
         "• *Cara Manual:* Tambahkan ID Telegram Anda di atas (`" + userId + "`) ke variabel `ADMIN_TELEGRAM_IDS` di Cloudflare Dashboard.\n\n" +
         `Setelah itu, ketik /admin untuk membuka dashboard (${urls.baseUrl}).`
       );
@@ -15555,7 +15535,7 @@ async function handleMessage(env, message) {
       await sendText(env, chatId,
         "⚙️ *Format Pengaturan URL WhatsApp Gateway:*\n" +
         "`/setwaurl <URL_GATEWAY> [SECRET]`\n\n" +
-        "Contoh:\n`/setwaurl https://my-wa.up.railway.app multimedia-wa-secret-2026`"
+        "Contoh:\n`/setwaurl https://my-wa.up.railway.app REPLACE_WITH_RANDOM_SECRET_AT_LEAST_32_CHARS`"
       );
       return;
     }
@@ -15921,7 +15901,7 @@ async function handleMessage(env, message) {
     try {
       const resp = await fetch(`${config.url.replace(/\/$/, "")}/update`, {
         method: "POST",
-        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" },
+        headers: { "x-gateway-secret": config.secret },
         signal: AbortSignal.timeout(15000)
       });
       const resJson = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
@@ -15954,7 +15934,7 @@ async function handleMessage(env, message) {
     try {
       const resp = await fetch(`${config.url.replace(/\/$/, "")}/repair`, {
         method: "POST",
-        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" },
+        headers: { "x-gateway-secret": config.secret },
         signal: AbortSignal.timeout(15000)
       });
       const resJson = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
@@ -16593,7 +16573,7 @@ html{scroll-behavior:smooth}
     <label style="display:block;margin-bottom:6px;font-size:13px;font-weight:600">URL WhatsApp Gateway (Railway / Render / VPS):</label>
     <input id="waGatewayUrl" type="text" placeholder="https://my-wa-gateway.up.railway.app" style="margin-bottom:8px" />
     <label style="display:block;margin-bottom:6px;font-size:13px;font-weight:600">Secret Token Gateway (Opsional jika default):</label>
-    <input id="waGatewaySecret" type="password" placeholder="multimedia-wa-secret-2026" style="margin-bottom:8px" />
+    <input id="waGatewaySecret" type="password" placeholder="Masukkan secret acak minimal 32 karakter" style="margin-bottom:8px" />
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button onclick="saveWaConfig()" style="flex:1">Simpan Pengaturan Gateway</button>
       <button onclick="checkWaStatus()" style="flex:1;background:#334155">Cek Status Gateway</button>
@@ -17695,14 +17675,14 @@ async function resetKey() {
 async function loadPassword() {
   try {
     const p = await api("/admin/api/password");
-    document.getElementById("passStatus").textContent = p.isCustom ? "Kustom (Database D1)" : (p.hasSecret ? "Default (Cloudflare Secret)" : "Default (Muhdir@1200723476)");
+    document.getElementById("passStatus").textContent = p.isCustom ? "Kustom (Database D1)" : (p.hasSecret ? "Default (Cloudflare Secret)" : "Belum dikonfigurasi");
   } catch(e) {}
 }
 
 async function savePassword() {
   const p = document.getElementById("newPassword").value.trim();
   const msg = document.getElementById("passMsg");
-  if (!p || p.length < 4) { msg.textContent = "Sandi minimal 4 karakter."; return; }
+  if (!p || p.length < 12) { msg.textContent = "Sandi minimal 12 karakter."; return; }
   msg.textContent = "Menyimpan sandi baru...";
   try {
     await api("/admin/api/password", { method: "POST", body: JSON.stringify({ password: p }) });
@@ -20509,6 +20489,7 @@ async function adminApi(request, env, pathname, url) {
   if (pathname === "/admin/api/quota" && request.method === "POST") {
     const body = await request.json();
     if (body.reset) {
+      if (!String(env.ADMIN_PASSWORD || "").trim()) return json({ ok: false, error: "ADMIN_PASSWORD Cloudflare Secret belum dikonfigurasi." }, 409);
       await env.DB.prepare("DELETE FROM settings WHERE key='daily_limit'").run();
       const defaultLimit = Math.max(1, Number(env.DAILY_FREE_LIMIT || 30));
       return json({ ok: true, reset: true, limit: defaultLimit, isCustom: false });
@@ -20601,12 +20582,15 @@ async function adminApi(request, env, pathname, url) {
   if (pathname === "/admin/api/password" && request.method === "POST") {
     const body = await request.json();
     if (body.reset) {
+      if (!String(env.ADMIN_PASSWORD || "").trim()) {
+        return json({ ok: false, error: "ADMIN_PASSWORD Cloudflare Secret belum dikonfigurasi." }, 409);
+      }
       await env.DB.prepare("DELETE FROM settings WHERE key='admin_password'").run();
       return json({ ok: true, reset: true, isCustom: false });
     }
     const newPass = String(body.password || "").trim();
-    if (!newPass || newPass.length < 4) {
-      return json({ ok: false, error: "Sandi minimal 4 karakter." }, 400);
+    if (!newPass || newPass.length < 12) {
+      return json({ ok: false, error: "Sandi minimal 12 karakter." }, 400);
     }
     await env.DB.prepare(`
       INSERT INTO settings(key, value) VALUES('admin_password', ?)
@@ -21486,7 +21470,7 @@ export default {
         if (!waConfig.url) {
           return json({ ok: false, error: "URL WhatsApp Gateway belum dikonfigurasi di bot." }, 400);
         }
-        const secretKey = waConfig.secret || "multimedia-wa-secret-2026";
+        const secretKey = waConfig.secret;
         const updateUrl = `${waConfig.url.replace(/\/+$/, "")}/update`;
         const resp = await fetch(updateUrl, {
           method: "POST",
@@ -21633,7 +21617,7 @@ if [ -n "$LAST_URL" ]; then
   echo "🌐 URL: $LAST_URL"
   curl -s -X POST "${url.origin}/whatsapp/webhook" \\
     -H "Content-Type: application/json" \\
-    -H "x-gateway-secret: multimedia-wa-secret-2026" \\
+    -H "x-gateway-secret: REPLACE_WITH_RANDOM_SECRET_AT_LEAST_32_CHARS" \\
     -d "{\\"event\\":\\"register_gateway\\",\\"url\\":\\"$LAST_URL\\"}"
   echo "✅ Terhubung otomatis ke Bot Telegram!"
 fi
@@ -21675,7 +21659,7 @@ while true; do
     TUNNEL_FAILS=0
     curl -s --max-time 10 -X POST "${url.origin}/whatsapp/webhook" \\
       -H "Content-Type: application/json" \\
-      -H "x-gateway-secret: multimedia-wa-secret-2026" \\
+      -H "x-gateway-secret: REPLACE_WITH_RANDOM_SECRET_AT_LEAST_32_CHARS" \\
       -d "{\\"event\\":\\"register_gateway\\",\\"url\\":\\"$CURR_URL\\"}" > /dev/null 2>&1 || true
   fi
 

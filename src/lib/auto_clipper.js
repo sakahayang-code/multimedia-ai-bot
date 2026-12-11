@@ -102,7 +102,7 @@ function safeJobError(value) {
     .replace(/([?&]key=)[^&\s]+/gi, "$1[disamarkan]")
     .replace(/Bearer\s+[^\s]+/gi, "Bearer [disamarkan]")
     .replace(/https?:\/\/[^\s]+/g, "[alamat layanan]")
-    .slice(0, 180);
+    .slice(0, 500);
 }
 export async function handleAutoClipperTelegramWebhook(request, env) {
   if (!env.DB || !env.TELEGRAM_BOT_TOKEN) return null;
@@ -455,7 +455,7 @@ export async function handleAutoClipperAgentRoute(request, env, url) {
     if (!/^[0-9a-f-]{36}$/i.test(id)) return json({ ok: false, error: "jobId tidak valid." }, 400);
     const row = await env.DB.prepare("SELECT chat_id FROM auto_clipper_jobs WHERE id=? AND status='processing'").bind(id).first();
     const result = await env.DB.prepare("UPDATE auto_clipper_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND status='processing'")
-      .bind(String(body?.error || "Pemrosesan gagal").slice(0, 500), Date.now(), id).run();
+      .bind(String(body?.error || "Pemrosesan gagal").slice(0, 900), Date.now(), id).run();
     if (result.meta?.changes && row?.chat_id) {
       await sendText(env, row.chat_id, "⚠️ AI Auto Clipper gagal memproses video. Silakan coba lagi atau periksa koneksi mesin Termux.");
     }

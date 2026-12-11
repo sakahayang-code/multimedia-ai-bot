@@ -175,7 +175,8 @@ function csCorsJson(data, status = 200, extraHeaders = {}) {
  * ========================================================================== */
 
 async function signCsPinCookie(env, tenant) {
-  const secret = String(env.TELEGRAM_WEBHOOK_SECRET || env.TELEGRAM_BOT_TOKEN || "cs-saas-fallback-secret");
+  const secret = String(env.TELEGRAM_WEBHOOK_SECRET || env.TELEGRAM_BOT_TOKEN || "").trim();
+  if (!secret) throw new Error("Secret penandatanganan sesi portal belum dikonfigurasi.");
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(secret),

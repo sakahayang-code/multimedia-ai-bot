@@ -282,7 +282,7 @@ const WIDGET_SCRIPT_TEMPLATE = `(function() {
     '    <div class="mma-header-left">',
     '      <div class="mma-avatar">🤖</div>',
     '      <div class="mma-title-wrap">',
-    '        <span class="mma-bot-title" id="mmaBotTitle">' + botConfig.botTitle + '</span>',
+    '        <span class="mma-bot-title" id="mmaBotTitle"></span>',
     '        <div class="mma-status-indicator">',
     '          <span class="mma-dot"></span>',
     '          <span>Aktif Melayani 24 Jam</span>',
@@ -335,6 +335,7 @@ const WIDGET_SCRIPT_TEMPLATE = `(function() {
   var iconChat = document.getElementById('mmaIconChat');
   var iconClose = document.getElementById('mmaIconClose');
   var titleEl = document.getElementById('mmaBotTitle');
+  titleEl.textContent = botConfig.botTitle;
 
   fetch(configUrl).then(function(r) { return r.json(); }).then(function(res) {
     if (res && res.ok) {

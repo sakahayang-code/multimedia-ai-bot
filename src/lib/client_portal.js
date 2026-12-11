@@ -78,7 +78,8 @@ function getCookieValue(request, name) {
 }
 
 async function signPortalCookie(env, tenant) {
-  const secret = String(env.TELEGRAM_WEBHOOK_SECRET || env.TELEGRAM_BOT_TOKEN || "cs-portal-fallback-secret");
+  const secret = String(env.TELEGRAM_WEBHOOK_SECRET || env.TELEGRAM_BOT_TOKEN || "").trim();
+  if (!secret) throw new Error("Secret penandatanganan sesi portal belum dikonfigurasi.");
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(secret),

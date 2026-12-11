@@ -8,6 +8,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from worker import FALLBACK_GEMINI_MODELS, available_gemini_models
 
 checks = []
 
@@ -99,10 +100,16 @@ if gemini_key:
         url = "https://generativelanguage.googleapis.com/v1beta/models?key=" + urllib.parse.quote(gemini_key)
         status, body = http_json(url)
         models = body.get("models", []) if isinstance(body, dict) else []
-        target = "models/" + model
-        available = any(item.get("name") == target for item in models)
-        if status == 200:
-            report("Gemini API", True, "API key diterima; model " + model + (" tersedia" if available else " tidak ditemukan dalam daftar model yang dikembalikan"))
+        candidates = [model, *FALLBACK_GEMINI_MODELS]
+        available = available_gemini_models(models, candidates)
+        if status == 200 and available:
+            if model in available:
+                detail = "API key diterima; model " + model + " mendukung generateContent"
+            else:
+                detail = "API key diterima; model utama " + model + " tidak tersedia, tetapi fallback tersedia: " + ", ".join(available)
+            report("Gemini API", True, detail)
+        elif status == 200:
+            report("Gemini API", False, "API key diterima, tetapi model utama dan seluruh model fallback tidak mendukung generateContent")
         else:
             report("Gemini API", False, "HTTP " + str(status) + "; periksa API key, akses, kuota, atau billing")
     except Exception as error:

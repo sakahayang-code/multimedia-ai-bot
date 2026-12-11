@@ -123,6 +123,22 @@ def request_json(url, method="GET", data=None, headers=None, timeout=60):
     raise RuntimeError("Permintaan jaringan gagal setelah seluruh percobaan ulang.")
 
 
+def available_gemini_models(models, candidates):
+    """Return candidate model names that explicitly support generateContent."""
+    by_name = {
+        str(item.get("name", "")): item
+        for item in models
+        if isinstance(item, dict)
+    }
+    available = []
+    for candidate in dict.fromkeys(str(name).removeprefix("models/") for name in candidates):
+        item = by_name.get("models/" + candidate) or by_name.get(candidate)
+        methods = item.get("supportedGenerationMethods", []) if item else []
+        if isinstance(methods, list) and "generateContent" in methods:
+            available.append(candidate)
+    return available
+
+
 def gemini_generate_content(body, timeout=240):
     """Call Gemini and fall back across current models when the configured model is unavailable."""
     global GEMINI_MODEL
@@ -547,7 +563,7 @@ def assert_lease_active():
 
 
 def report_failure(job_id, error):
-    payload = json.dumps({"jobId":job_id,"error":str(error)[:450]}).encode()
+    payload = json.dumps({"jobId":job_id,"error":str(error)[:900]}).encode()
     request_json(WORKER_URL + "/api/clipper/agent/fail","POST",payload,{"Authorization":"Bearer "+AGENT_TOKEN,"Content-Type":"application/json"},timeout=30)
 
 def process(job):

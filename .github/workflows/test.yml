@@ -37,6 +37,10 @@ jobs:
       - name: Run test suite
         run: npm test
 
+      - name: Check JavaScript syntax across repository
+        run: |
+          find src local-agent whatsapp-gateway test -type f -name '*.js' -print0 | xargs -0 -r -n1 node --check
+
       - name: Validate Termux shell installer syntax
         run: bash -n termux-auto-clipper/install.sh
 

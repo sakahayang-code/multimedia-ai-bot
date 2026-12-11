@@ -1,3 +1,3 @@
--- Reset admin password in settings to 'admin123' to guarantee administrator access
-INSERT INTO settings(key, value) VALUES ('admin_password', 'admin123')
-ON CONFLICT(key) DO UPDATE SET value='admin123';
+-- Deprecated: never store a built-in administrator password in a migration.
+-- Configure ADMIN_PASSWORD as a Cloudflare Worker secret instead.
+SELECT 1;

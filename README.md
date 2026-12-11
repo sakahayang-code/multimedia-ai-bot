@@ -95,7 +95,7 @@ Jangan bagikan URL yang berisi token Telegram kepada orang lain. Lebih aman jala
 - Buka bot Telegram, kirim `/start`
 - Kirim pertanyaan teks
 - Coba kirim foto, PDF kecil, dan voice note
-- Buka `https://<WORKER>.<SUBDOMAIN>.workers.dev/admin` untuk dashboard admin (Username: `Multimediatama Ai Bot` otomatis terisi, Sandi dapat dicek via `/getpass` atau diubah via `/setpass <sandi>`)
+- Buka `https://<WORKER>.<SUBDOMAIN>.workers.dev/admin` untuk dashboard admin (Username: `Multimediatama Ai Bot` otomatis terisi, Sandi tidak ditampilkan kembali melalui bot; atur sandi kuat via `/setpass <sandi>` atau Cloudflare Secret `ADMIN_PASSWORD`)
 
 ## J. Instalasi Termux Local Recovery Agent
 
