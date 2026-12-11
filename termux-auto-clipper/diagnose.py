@@ -2,6 +2,7 @@
 """Read-only diagnostics for the Termux AI Auto Clipper worker."""
 import json
 import os
+import importlib.metadata
 import shutil
 import sys
 import urllib.error
@@ -33,9 +34,21 @@ def http_json(url, headers=None, timeout=15):
         raise RuntimeError(type(error).__name__) from None
 
 print("\n=== DIAGNOSTIK AI AUTO CLIPPER ===")
-for binary in ("python", "ffmpeg", "ffprobe", "yt-dlp"):
+for binary in ("python", "ffmpeg", "ffprobe", "yt-dlp", "deno"):
     path = shutil.which(binary)
     report(binary, bool(path), path or "belum terpasang; pasang melalui pkg/pip")
+
+try:
+    yt_dlp_version = importlib.metadata.version("yt-dlp")
+    report("yt-dlp Python package", True, "versi " + yt_dlp_version)
+except importlib.metadata.PackageNotFoundError:
+    report("yt-dlp Python package", False, "paket Python yt-dlp tidak ditemukan")
+
+try:
+    ejs_version = importlib.metadata.version("yt-dlp-ejs")
+    report("yt-dlp-ejs", True, "solver YouTube tersedia, versi " + ejs_version)
+except importlib.metadata.PackageNotFoundError:
+    report("yt-dlp-ejs", False, "solver YouTube tidak ditemukan; pasang yt-dlp[default]")
 
 worker_url = os.environ.get("CLIPPER_WORKER_URL", "").rstrip("/")
 agent_token = os.environ.get("CLIPPER_AGENT_TOKEN", "")
