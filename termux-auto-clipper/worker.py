@@ -244,7 +244,7 @@ def parse_gemini_json(response_text, segment_index):
                 if in_string:
                     if escaped:
                         escaped = False
-                    elif char == "\\\\":
+                    elif char == "\\":
                         escaped = True
                     elif char == '"':
                         in_string = False
