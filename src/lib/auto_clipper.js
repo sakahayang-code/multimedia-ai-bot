@@ -1,13 +1,14 @@
 import { telegram, sendText, sendVideo } from "./telegram.js";
 
 const MAX_TELEGRAM_UPLOAD = 20 * 1024 * 1024;
-const JOB_TTL_MS = 6 * 60 * 60 * 1000;
+const JOB_HEARTBEAT_TIMEOUT_MS = 2 * 60 * 1000;
 
 const AUTO_CLIPPER_COMMANDS = [
   { command: "clip", description: "Buat klip otomatis dari video atau YouTube" },
   { command: "clipstatus", description: "Lihat status pekerjaan Auto Clipper" },
   { command: "clipcancel", description: "Batalkan pekerjaan yang masih menunggu" },
   { command: "clipretry", description: "Ulangi pekerjaan Auto Clipper yang gagal" },
+  { command: "clipdelete", description: "Hapus riwayat pekerjaan Auto Clipper" },
   { command: "cliphelp", description: "Panduan penggunaan AI Auto Clipper" }
 ];
 
@@ -229,6 +230,31 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
     return json({ ok: true, autoClipper: true, command: "clipretry" });
   }
 
+  if (/^\/clipdelete(?:@\\w+)?(?:\\s|$)/i.test(text)) {
+    const requestedId = text.replace(/^\\/clipdelete(?:@\\w+)?\\s*/i, "").trim().toLowerCase();
+    if (!/^[0-9a-f-]{8,36}$/.test(requestedId)) {
+      await sendText(env, chatId, "Gunakan /clipdelete diikuti ID pekerjaan minimal 8 karakter dari /clipstatus.");
+      return json({ ok: true, autoClipper: true, command: "clipdelete" });
+    }
+    const matches = await env.DB.prepare(
+      "SELECT id FROM auto_clipper_jobs WHERE id LIKE ? AND user_id=? AND chat_id=? LIMIT 2"
+    ).bind(requestedId + "%", String(userId), String(chatId)).all();
+    const jobs = Array.isArray(matches?.results) ? matches.results : [];
+    if (!jobs.length) {
+      await sendText(env, chatId, "Pekerjaan tidak ditemukan pada akun/chat ini.");
+    } else if (jobs.length > 1) {
+      await sendText(env, chatId, "ID cocok dengan beberapa pekerjaan. Gunakan lebih banyak karakter ID.");
+    } else {
+      const result = await env.DB.prepare(
+        "DELETE FROM auto_clipper_jobs WHERE id=? AND user_id=? AND chat_id=?"
+      ).bind(jobs[0].id, String(userId), String(chatId)).run();
+      await sendText(env, chatId, result.meta?.changes
+        ? `Pekerjaan ${jobs[0].id.slice(0, 8)} berhasil dihapus dari riwayat.`
+        : "Pekerjaan tidak ditemukan atau sudah berubah.");
+    }
+    return json({ ok: true, autoClipper: true, command: "clipdelete" });
+  }
+
   if (/^\/clipcancel(?:@\w+)?(?:\s|$)/i.test(text)) {
     const requestedId = text.replace(/^\/clipcancel(?:@\w+)?\s*/i, "").trim().toLowerCase();
     if (!/^[0-9a-f-]{8,36}$/.test(requestedId)) {
@@ -332,14 +358,27 @@ export async function handleAutoClipperAgentRoute(request, env, url) {
 
   if (url.pathname === "/api/clipper/agent/jobs" && request.method === "GET") {
     const now = Date.now();
-    await env.DB.prepare("UPDATE auto_clipper_jobs SET status='queued',updated_at=? WHERE status='processing' AND updated_at<?")
-      .bind(now, now - JOB_TTL_MS).run();
+    // A worker must renew its lease while processing. Expired leases become failed,
+    // not queued, to avoid silently sending duplicate clips after an interrupted run.
+    await env.DB.prepare(
+      "UPDATE auto_clipper_jobs SET status='failed',error=?,updated_at=? WHERE status='processing' AND updated_at<?"
+    ).bind("Worker Termux tidak mengirim heartbeat selama lebih dari 2 menit. Periksa Termux, lalu gunakan /clipretry jika ingin mencoba ulang.", now, now - JOB_HEARTBEAT_TIMEOUT_MS).run();
     const row = await env.DB.prepare("SELECT * FROM auto_clipper_jobs WHERE status='queued' ORDER BY created_at LIMIT 1").first();
     if (!row) return json({ ok: true, job: null });
     const claim = await env.DB.prepare("UPDATE auto_clipper_jobs SET status='processing',updated_at=? WHERE id=? AND status='queued'")
       .bind(now, row.id).run();
     if (!claim.meta?.changes) return json({ ok: true, job: null });
     return json({ ok: true, job: { id: row.id, chatId: row.chat_id, userId: row.user_id, sourceType: row.source_type, sourceValue: row.source_value } });
+  }
+
+  if (url.pathname === "/api/clipper/agent/heartbeat" && request.method === "POST") {
+    const body = await request.json().catch(() => null);
+    const id = String(body?.jobId || "");
+    if (!/^[0-9a-f-]{36}$/i.test(id)) return json({ ok: false, error: "jobId tidak valid." }, 400);
+    const result = await env.DB.prepare(
+      "UPDATE auto_clipper_jobs SET updated_at=? WHERE id=? AND status='processing'"
+    ).bind(Date.now(), id).run();
+    return json({ ok: true, renewed: Boolean(result.meta?.changes) });
   }
 
   if (url.pathname === "/api/clipper/agent/cleanup-list" && request.method === "GET") {
