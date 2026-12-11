@@ -1,0 +1,30 @@
+name: Auto Clipper Python Tests
+
+on:
+  pull_request:
+    paths:
+      - 'termux-auto-clipper/**'
+      - '.github/workflows/auto-clipper-python-tests.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'termux-auto-clipper/**'
+
+permissions:
+  contents: read
+
+jobs:
+  auto-clipper-python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Compile worker and tests
+        run: python -m py_compile termux-auto-clipper/worker.py termux-auto-clipper/tests/test_worker_json.py
+      - name: Run Auto Clipper regression tests
+        run: python -m unittest discover -s termux-auto-clipper/tests -p 'test_*.py' -v
