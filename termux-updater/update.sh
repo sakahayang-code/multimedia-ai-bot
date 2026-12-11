@@ -15,7 +15,16 @@ trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
 ORIGIN="$(git -C "$APP_DIR" remote get-url origin 2>/dev/null)" || die "Remote origin tidak tersedia."
 case "$ORIGIN" in "$REPO_URL"|git@github.com:sakahayang-code/multimedia-ai-bot.git) ;; *) die "Remote origin bukan repository resmi; dibatalkan." ;; esac
 [[ "$(git -C "$APP_DIR" branch --show-current)" == "$BRANCH" ]] || die "Branch aktif bukan $BRANCH."
-[[ -z "$(git -C "$APP_DIR" status --porcelain)" ]] || die "Ada perubahan lokal; tidak akan menimpa file."
+# Installer lama membuat dua helper lokal yang memang tidak dilacak Git.
+DIRTY=0
+while IFS= read -r entry; do
+  path="${entry:3}"
+  case "$path" in
+    termux-auto-clipper/run.sh|termux-auto-clipper/diagnose.sh) ;;
+    *) log "Perubahan lokal terdeteksi: $path"; DIRTY=1 ;;
+  esac
+done < <(git -C "$APP_DIR" status --porcelain)
+(( DIRTY == 0 )) || die "Working tree memiliki perubahan lokal; tidak akan menimpa file."
 if pgrep -f "$APP_DIR/termux-auto-clipper/worker.py" >/dev/null 2>&1; then
   log "Auto Clipper sedang aktif; update ditunda."
   exit 0
@@ -30,19 +39,17 @@ printf '%s\n' "$OLD_SHA" > "$STATE_DIR/last-good"
 git -C "$APP_DIR" merge --ff-only "$NEW_SHA" || die "Fast-forward gagal."
 rollback(){ log "Validasi gagal ($1); rollback ke $OLD_SHA."; git -C "$APP_DIR" reset --hard "$OLD_SHA" || log "ERROR: rollback git gagal."; exit 1; }
 if ! git -C "$APP_DIR" diff --quiet "$OLD_SHA" "$NEW_SHA" -- whatsapp-gateway/package.json whatsapp-gateway/package-lock.json; then
-  if [[ -f "$APP_DIR/whatsapp-gateway/package-lock.json" ]]; then (cd "$APP_DIR/whatsapp-gateway" && npm ci --omit=dev) || rollback "npm ci Gateway"
-  else (cd "$APP_DIR/whatsapp-gateway" && npm install --omit=dev) || rollback "npm install Gateway"; fi
+  (cd "$APP_DIR/whatsapp-gateway" && npm install --omit=dev --no-package-lock) || rollback "npm install Gateway"
 fi
 if ! git -C "$APP_DIR" diff --quiet "$OLD_SHA" "$NEW_SHA" -- local-agent/package.json local-agent/package-lock.json; then
-  if [[ -f "$APP_DIR/local-agent/package-lock.json" ]]; then (cd "$APP_DIR/local-agent" && npm ci --omit=dev) || rollback "npm ci Local Agent"
-  else (cd "$APP_DIR/local-agent" && npm install --omit=dev) || rollback "npm install Local Agent"; fi
+  (cd "$APP_DIR/local-agent" && npm install --omit=dev --no-package-lock) || rollback "npm install Local Agent"
 fi
 if ! git -C "$APP_DIR" diff --quiet "$OLD_SHA" "$NEW_SHA" -- termux-auto-clipper/requirements.txt && [[ -f "$APP_DIR/termux-auto-clipper/requirements.txt" ]]; then
   python -m pip install -r "$APP_DIR/termux-auto-clipper/requirements.txt" || rollback "pip Auto Clipper"
 fi
 [[ ! -f "$APP_DIR/whatsapp-gateway/index.js" ]] || node --check "$APP_DIR/whatsapp-gateway/index.js" || rollback "syntax Gateway"
 [[ ! -f "$APP_DIR/local-agent/src/agent.js" ]] || node --check "$APP_DIR/local-agent/src/agent.js" || rollback "syntax Local Agent"
-[[ ! -f "$APP_DIR/termux-auto-clipper/worker.py" ]] || python -m py_compile "$APP_DIR/termux-auto-clipper/worker.py" || rollback "syntax Auto Clipper"
+[[ ! -f "$APP_DIR/termux-auto-clipper/worker.py" ]] || python -c 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$APP_DIR/termux-auto-clipper/worker.py" || rollback "syntax Auto Clipper"
 printf '%s\n' "$NEW_SHA" > "$STATE_DIR/last-good"
 log "Source berhasil diperbarui; pemeriksaan sintaks lulus."
 # Restart hanya aplikasi yang memang terdaftar sebagai service runit.
