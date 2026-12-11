@@ -1,0 +1,7 @@
+#!/data/data/com.termux/files/usr/bin/sh
+set -eu
+APP_DIR="${MULTIMEDIA_AI_HOME:-$HOME/multimedia-ai-bot}"
+while :; do
+  bash "$APP_DIR/termux-updater/update.sh" || true
+  sleep "${MULTIMEDIA_AI_UPDATE_INTERVAL:-300}"
+done
