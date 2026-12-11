@@ -36,7 +36,11 @@ const {
 } = require("@whiskeysockets/baileys");
 
 const PORT = process.env.PORT || 7860;
-const GATEWAY_SECRET = process.env.GATEWAY_SECRET || "multimedia-wa-secret-2026";
+const GATEWAY_SECRET = String(process.env.GATEWAY_SECRET || "").trim();
+if (GATEWAY_SECRET.length < 32 || /^REPLACE_/i.test(GATEWAY_SECRET)) {
+  console.error("GATEWAY_SECRET wajib diatur dengan secret acak minimal 32 karakter. Gateway tidak dijalankan.");
+  process.exit(1);
+}
 const WORKER_WEBHOOK_URL = process.env.WORKER_WEBHOOK_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/whatsapp/webhook";
 
 const logger = pino({ level: process.env.LOG_LEVEL || "info" });
@@ -2047,8 +2051,9 @@ app.use(express.json({ limit: "15mb" }));
 
 // Middleware validasi secret token untuk keamanan
 function requireSecret(req, res, next) {
-  const secret = req.headers["x-gateway-secret"] || req.query.secret;
-  if (!GATEWAY_SECRET || secret !== GATEWAY_SECRET) {
+  const supplied = Buffer.from(String(req.headers["x-gateway-secret"] || ""));
+  const expected = Buffer.from(GATEWAY_SECRET);
+  if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
     return res.status(401).json({ ok: false, error: "Unauthorized: Invalid x-gateway-secret" });
   }
   next();
