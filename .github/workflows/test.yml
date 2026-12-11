@@ -61,3 +61,38 @@ jobs:
 
       - name: Run shared Python worker regression tests
         run: python -m unittest discover -s test -p 'test_auto_clipper_worker.py' -v
+
+
+  local-agent:
+    name: Validate Local Agent package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Validate Local Agent syntax and package scripts
+        working-directory: local-agent
+        run: |
+          node --check src/agent.js
+          node -e 'const p=require("./package.json"); if (!p.scripts?.check || !p.scripts?.once) process.exit(1)'
+
+  whatsapp-gateway:
+    name: Install and validate WhatsApp Gateway
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Gateway dependencies
+        working-directory: whatsapp-gateway
+        run: npm install --ignore-scripts --no-audit --no-fund
+      - name: Validate Gateway source and Docker build definition
+        working-directory: whatsapp-gateway
+        run: |
+          node --check index.js
+          node -e 'const p=require("./package.json"); if (!p.scripts?.start || !p.dependencies?.["@whiskeysockets/baileys"]) process.exit(1)'
+          test -s Dockerfile
