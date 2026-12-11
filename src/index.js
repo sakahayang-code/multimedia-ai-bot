@@ -1268,8 +1268,6 @@ async function getAdminDashboardUrls(env) {
   const baseUrl = (env.ADMIN_DASHBOARD_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/admin").trim();
   return { baseUrl };
 }
-  return { baseUrl, oneClickUrl, pass };
-}
 
 function checkPassMatch(candidate, expected, env) {
   if (!candidate) return false;
