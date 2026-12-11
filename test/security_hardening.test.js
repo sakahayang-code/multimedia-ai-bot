@@ -34,3 +34,17 @@ test("legacy admin-password migrations no longer seed credentials", () => {
     assert.doesNotMatch(source, /INSERT\s+INTO\s+settings[\s\S]*admin_password/i);
   }
 });
+
+test("all Worker and gateway configuration paths have no shared default secret", () => {
+  const files = [
+    "../src/index.js",
+    "../src/lib/wa_tenant_gateway.js",
+    "../whatsapp-gateway/index.js",
+    "../whatsapp-gateway/.env.example",
+    "../whatsapp-gateway/docker-compose.yml"
+  ];
+  for (const path of files) {
+    const source = read(path);
+    assert.doesNotMatch(source, /multimedia-wa-secret-2026/);
+  }
+});
