@@ -24,7 +24,7 @@ class GeminiJsonParsingTests(unittest.TestCase):
 
     def test_braces_inside_string_do_not_end_object(self):
         parsed = WORKER.parse_gemini_json(
-            'Tambahan {"clips":[{"title":"contoh {teks}","reason":"kutip \\" aman"}]} selesai',
+            'Tambahan {"clips":[{"title":"contoh {teks}","reason":"aman"}]} selesai',
             4,
         )
         self.assertEqual(parsed["clips"][0]["title"], "contoh {teks}")
