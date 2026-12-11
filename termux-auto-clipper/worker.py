@@ -14,7 +14,8 @@ MAX_CLIP_SECONDS = 60
 MAX_AUDIO_BYTES = 14 * 1024 * 1024
 SEGMENT_SECONDS = 8 * 60
 SEGMENT_OVERLAP_SECONDS = 5
-MIN_SEGMENT_TAIL_SECONDS = 15\nHEARTBEAT_SECONDS = 20
+MIN_SEGMENT_TAIL_SECONDS = 15
+HEARTBEAT_SECONDS = 20
 
 def run(args, timeout=3600):
     """Run a subprocess and preserve actionable stderr when a media command fails."""
