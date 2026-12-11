@@ -20582,12 +20582,15 @@ async function adminApi(request, env, pathname, url) {
   if (pathname === "/admin/api/password" && request.method === "POST") {
     const body = await request.json();
     if (body.reset) {
+      if (!String(env.ADMIN_PASSWORD || "").trim()) {
+        return json({ ok: false, error: "ADMIN_PASSWORD Cloudflare Secret belum dikonfigurasi." }, 409);
+      }
       await env.DB.prepare("DELETE FROM settings WHERE key='admin_password'").run();
       return json({ ok: true, reset: true, isCustom: false });
     }
     const newPass = String(body.password || "").trim();
     if (!newPass || newPass.length < 12) {
-      return json({ ok: false, error: "Sandi minimal 4 karakter." }, 400);
+      return json({ ok: false, error: "Sandi minimal 12 karakter." }, 400);
     }
     await env.DB.prepare(`
       INSERT INTO settings(key, value) VALUES('admin_password', ?)
