@@ -196,3 +196,22 @@ class LeaseSafetyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_gemini_diagnostics_only_accept_models_supporting_generate_content(self):
+        models = [
+            {"name": "models/gemini-main", "supportedGenerationMethods": ["embedContent"]},
+            {"name": "models/gemini-fallback", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-chat", "supportedGenerationMethods": ["generateContent"]},
+        ]
+        available = WORKER.available_gemini_models(
+            models, ["gemini-main", "gemini-fallback", "gemini-chat", "gemini-fallback"]
+        )
+        self.assertEqual(available, ["gemini-fallback", "gemini-chat"])
+
+    def test_report_failure_preserves_useful_ytdlp_diagnostic_detail(self):
+        message = "yt-dlp failed: " + ("extractor diagnostic " * 100)
+        with patch.object(WORKER, "request_json") as request:
+            WORKER.report_failure("12345678-job", message)
+        payload = __import__("json").loads(request.call_args.args[2].decode())
+        self.assertEqual(len(payload["error"]), 900)
+        self.assertTrue(payload["error"].startswith("yt-dlp failed: "))
