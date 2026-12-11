@@ -50,3 +50,14 @@ test("all Worker and gateway configuration paths have no shared default secret",
     assert.doesNotMatch(source, /multimedia-wa-secret-2026|cs-saas-fallback-secret|cs-portal-fallback-secret/);
   }
 });
+
+test("admin password reset requires Cloudflare Secret before deleting the custom password", () => {
+  const source = read("../src/index.js");
+  const start = source.indexOf('if (pathname === "/admin/api/password" && request.method === "POST")');
+  const end = source.indexOf('if (pathname === "/admin/api/broadcast"', start);
+  assert.ok(start >= 0 && end > start, "admin password route must exist");
+  const route = source.slice(start, end);
+  assert.match(route, /if \(body\.reset\) \{\s*if \(!String\(env\.ADMIN_PASSWORD \|\| ""\)\.trim\(\)\)/);
+  assert.match(route, /ADMIN_PASSWORD Cloudflare Secret belum dikonfigurasi/);
+  assert.match(route, /newPass\.length < 12[\s\S]*Sandi minimal 12 karakter/);
+});
