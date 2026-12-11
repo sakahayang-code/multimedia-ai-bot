@@ -278,7 +278,23 @@ export async function runPrayerRemindersCron(env, { sendWaFn, nowMs = Date.now()
         const previous = todayState[prayer.key] || {};
         // "unknown" means the gateway call may have succeeded but its response
         // was lost. Never resend automatically: that would create duplicates.
-        const current = { wa: previous.wa === true ? true : (["unknown", "pending", "skipped", "rejected"].includes(previous.wa) ? previous.wa : (previous.wa === "retryable" ? "retryable" : false)) };
+        const rowAttemptAt = row.last_attempt_key === key && row.last_attempt_at
+          ? Date.parse(String(row.last_attempt_at).replace(" ", "T") + (String(row.last_attempt_at).endsWith("Z") ? "" : "Z"))
+          : NaN;
+        const attemptAt = previous.pendingAt ? Date.parse(previous.pendingAt) : rowAttemptAt;
+        const stalePending = previous.wa === "pending" && Number.isFinite(attemptAt) && nowMs - attemptAt >= 4 * 60 * 1000;
+        // A pending send is already claimed. Never claim or send it a second
+        // time; once its claim window expires, persist unknown for manual review.
+        if (previous.wa === "pending") {
+          if (stalePending) {
+            todayState[prayer.key] = { ...previous, wa: "unknown" };
+            delivery[dateInfo.date] = todayState;
+            await env.DB.prepare("UPDATE prayer_reminders SET sent_json=?,last_status=?,last_error=?,updated_at=datetime('now') WHERE id=?")
+              .bind(JSON.stringify(delivery), "partial/unknown " + prayer.label, "WhatsApp: pending melewati batas 4 menit; perlu pemeriksaan manual", row.id).run();
+          }
+          continue;
+        }
+        const current = { ...previous, wa: previous.wa === true ? true : (["unknown", "skipped", "rejected"].includes(previous.wa) ? previous.wa : (previous.wa === "retryable" ? "retryable" : false)) };
         if ([true, "skipped"].includes(current.wa)) continue;
         if (!isPrayerReminderDue(dateInfo.minute, timings[prayer.key])) {
           todayState[prayer.key] = getLatePrayerDeliveryState(current);
@@ -295,7 +311,11 @@ export async function runPrayerRemindersCron(env, { sendWaFn, nowMs = Date.now()
         const message = prayer.icon + " Waktu Sholat " + prayer.label + "\n\nAssalamu'alaikum " + row.name + ". Waktu " + prayer.label + " telah tiba.\n\n📍 Lokasi: " + row.latitude + ", " + row.longitude + "\n🕒 Jadwal: " + hour + ":" + minute + " (" + row.timezone.replace("Asia/", "") + ")\n\nMari tunaikan sholat tepat waktu. Semoga Allah menerima ibadah kita.";
         const errors = [];
         const deliveries = [];
-        if (current.wa === false || current.wa === "retryable") { current.wa = "pending"; deliveries.push(["WhatsApp", () => sendWaFn(row.phone, message)]); }
+        if (current.wa === false || current.wa === "retryable") {
+          current.wa = "pending";
+          current.pendingAt = new Date(nowMs).toISOString();
+          deliveries.push(["WhatsApp", () => sendWaFn(row.phone, message)]);
+        }
         // Persist the in-flight marker before contacting external gateways.
         // A Worker crash after gateway acceptance will remain "unknown"/pending
         // rather than being blindly resent on the next Cron execution.
@@ -308,7 +328,16 @@ export async function runPrayerRemindersCron(env, { sendWaFn, nowMs = Date.now()
           const channel = deliveries[i][0];
           const outcome = outcomes[i];
           if (outcome.status === "fulfilled" && outcome.value !== false && outcome.value != null && outcome.value?.status !== "retryable") {
-            if (channel === "WhatsApp") current.wa = true;
+            if (channel === "WhatsApp") {
+              current.wa = true;
+              if (outcome.value && typeof outcome.value === "object") {
+                if (outcome.value.messageId) current.gatewayMessageId = String(outcome.value.messageId);
+                if (outcome.value.session) current.gatewaySession = String(outcome.value.session);
+                if (outcome.value.to) current.gatewayRecipient = String(outcome.value.to);
+                current.gatewayStatus = "accepted";
+                current.gatewayAcceptedAt = new Date(nowMs).toISOString();
+              }
+            }
           } else {
             const reason = outcome.status === "rejected" ? outcome.reason : new Error("Kanal menolak pengiriman");
             // Explicit HTTP 4xx rejection is safe to retry within the grace window.
@@ -322,10 +351,11 @@ export async function runPrayerRemindersCron(env, { sendWaFn, nowMs = Date.now()
             errors.push(channel + ": " + String(reason?.message || reason).slice(0, 180));
           }
         }
+        delete current.pendingAt;
         todayState[prayer.key] = current;
         delivery[dateInfo.date] = todayState;
         await env.DB.prepare("UPDATE prayer_reminders SET sent_json=?,last_status=?,last_error=?,updated_at=datetime('now') WHERE id=?")
-          .bind(JSON.stringify(delivery), current.wa === true ? "sent " + prayer.label : "partial/unknown " + prayer.label, errors.join("; ").slice(0, 500) || null, row.id).run();
+          .bind(JSON.stringify(delivery), current.wa === true ? "gateway accepted " + prayer.label : "partial/unknown " + prayer.label, errors.join("; ").slice(0, 500) || null, row.id).run();
         if (current.wa === true) sent++; else failed++;
       }
       await env.DB.prepare("UPDATE prayer_reminders SET last_processed_at=strftime('%Y-%m-%d %H:%M:%f','now'), last_processed_seq=(SELECT COALESCE(MAX(last_processed_seq),0)+1 FROM prayer_reminders) WHERE id=?").bind(row.id).run();

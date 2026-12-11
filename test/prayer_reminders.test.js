@@ -207,3 +207,67 @@ test("Cron retries only WhatsApp when the gateway explicitly marks a message ret
   assert.equal(saved["2026-12-09"].Fajr.wa, true);
   assert.equal(Object.hasOwn(saved["2026-12-09"].Fajr, "telegram"), false);
 });
+
+
+test("Cron persists the WhatsApp gateway message ID without claiming handset delivery", async () => {
+  const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
+  const env = makePrayerCronEnv();
+  const nowMs = Date.parse("2026-12-08T21:30:00.000Z");
+  const sendWaFn = async () => ({
+    status: "sent", messageId: "BAE5ABC123", session: "default",
+    to: "6281234567890@s.whatsapp.net"
+  });
+
+  const result = await runPrayerRemindersCron(env, { sendWaFn, nowMs });
+  const saved = JSON.parse(env.DB.row.sent_json)["2026-12-09"].Fajr;
+  assert.equal(result.sent, 1);
+  assert.equal(saved.wa, true);
+  assert.equal(saved.gatewayMessageId, "BAE5ABC123");
+  assert.equal(saved.gatewaySession, "default");
+  assert.equal(saved.gatewayRecipient, "6281234567890@s.whatsapp.net");
+  assert.equal(saved.gatewayStatus, "accepted");
+  assert.equal(saved.gatewayAcceptedAt, new Date(nowMs).toISOString());
+  assert.match(env.DB.row.last_status, /^gateway accepted Subuh$/);
+});
+
+test("Cron converts stale pending sends to unknown and does not resend them", async () => {
+  const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
+  const env = makePrayerCronEnv();
+  env.DB.row.sent_json = JSON.stringify({
+    "2026-12-09": { Fajr: { wa: "pending", pendingAt: "2026-12-08T21:25:00.000Z" } }
+  });
+  // The row-level claim now belongs to another prayer; pendingAt is per-prayer.
+  env.DB.row.last_attempt_key = "2026-12-09:Dhuhr";
+  env.DB.row.last_attempt_at = "2026-12-08 21:29:00";
+  const nowMs = Date.parse("2026-12-08T21:30:00.000Z");
+  let waCalls = 0;
+  const result = await runPrayerRemindersCron(env, {
+    sendWaFn: async () => { waCalls++; return true; }, nowMs
+  });
+  const saved = JSON.parse(env.DB.row.sent_json)["2026-12-09"].Fajr;
+  assert.equal(waCalls, 0);
+  assert.equal(result.attempted, 0);
+  assert.equal(result.sent, 0);
+  assert.equal(result.failed, 0);
+  assert.equal(saved.wa, "unknown");
+  assert.equal(env.DB.row.last_status, "partial/unknown Subuh");
+});
+
+test("Cron leaves a recent pending WhatsApp send untouched and never reclaims it", async () => {
+  const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
+  const env = makePrayerCronEnv();
+  env.DB.row.sent_json = JSON.stringify({
+    "2026-12-09": { Fajr: { wa: "pending", pendingAt: "2026-12-08T21:29:00.000Z" } }
+  });
+  env.DB.row.last_attempt_key = "2026-12-09:Fajr";
+  env.DB.row.last_attempt_at = "2026-12-08 21:29:00";
+  const nowMs = Date.parse("2026-12-08T21:30:00.000Z");
+  let waCalls = 0;
+  const result = await runPrayerRemindersCron(env, {
+    sendWaFn: async () => { waCalls++; return true; }, nowMs
+  });
+  const saved = JSON.parse(env.DB.row.sent_json)["2026-12-09"].Fajr;
+  assert.equal(waCalls, 0);
+  assert.equal(result.attempted, 0);
+  assert.equal(saved.wa, "pending");
+});
