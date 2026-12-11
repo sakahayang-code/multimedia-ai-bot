@@ -1282,9 +1282,7 @@ async function adminAuthorized(request, env, url) {
   const expected = expectedRaw ? String(expectedRaw).trim() : "";
   if (!expected) return false;
 
-  const h = (request.headers.get("authorization") || "").trim();
-    }
-  }
+  let h = (request.headers.get("authorization") || "").trim();
 
   if (!h) return false;
 
