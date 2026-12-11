@@ -298,7 +298,7 @@ test("clipmenu merges existing Telegram commands before registering Auto Clipper
       assert.deepEqual(registration.payload.scope, { type: "all_private_chats" });
       assert.ok(registration.payload.commands.some(item => item.command === "start"));
       assert.ok(registration.payload.commands.some(item => item.command === "help"));
-      for (const command of ["clip", "clipstatus", "clipcancel", "clipretry", "cliphelp"]) {
+      for (const command of ["clip", "clipstatus", "clipcancel", "clipretry", "clipdelete", "cliphelp"]) {
         assert.ok(registration.payload.commands.some(item => item.command === command));
       }
     }
@@ -326,6 +326,7 @@ test("cliphelp returns the supported Auto Clipper commands", async () => {
     assert.equal(response.status, 200);
     assert.match(sentText, /\/clipstatus/);
     assert.match(sentText, /\/clipcancel ID/);
+    assert.match(sentText, /\/clipdelete ID/);
     assert.match(sentText, /Worker Termux harus aktif/);
   } finally {
     globalThis.fetch = originalFetch;
@@ -453,6 +454,28 @@ test("clipstatus redacts credentials and URLs from stored failure details", asyn
     assert.match(sentText, /Penyebab:/);
     assert.doesNotMatch(sentText, /AIza012345678901234567890123456789012345/);
     assert.doesNotMatch(sentText, /example\.test/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("clipdelete deletes only the matching job in the requesting user's chat", async () => {
+  const rows = [{ id: "bbeeccf4-aaaa-bbbb-cccc-123456789abc", status: "processing" }];
+  const { env, calls } = mockEnv(rows);
+  const originalFetch = globalThis.fetch;
+  let sentText = "";
+  globalThis.fetch = async (_url, options) => {
+    sentText = JSON.parse(options.body).text;
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 110 } }), {
+      status: 200, headers: { "content-type": "application/json" }
+    });
+  };
+  try {
+    const update = { message: { chat: { id: 123 }, from: { id: 456 }, text: "/clipdelete bbeeccf4" } };
+    const response = await handleAutoClipperTelegramWebhook(request(SECRET, "/webhook", "POST", update), env);
+    assert.equal(response.status, 200);
+    assert.match(sentText, /berhasil dihapus dari riwayat/);
+    assert.ok(calls.some(sql => sql.includes("DELETE FROM auto_clipper_jobs WHERE id=? AND user_id=? AND chat_id=?")));
   } finally {
     globalThis.fetch = originalFetch;
   }
