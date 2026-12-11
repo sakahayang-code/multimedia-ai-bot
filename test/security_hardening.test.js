@@ -1,0 +1,36 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
+
+test("admin authentication has no built-in password fallback or URL credential support", () => {
+  const source = read("../src/index.js");
+  assert.doesNotMatch(source, /Muhdir@/);
+  assert.doesNotMatch(source, /urls\.pass/);
+  assert.doesNotMatch(source, /ADMIN_PASSWORD\s*\|\|\s*["'][^"']+["']/);
+  assert.doesNotMatch(source, /searchParams\?\.get\(["'](?:auth|token|pwd|password|pass)["']\)/);
+  assert.match(source, /if \(!expected\) return false;/);
+});
+
+test("admin password reset requires a configured Cloudflare secret and strong passwords", () => {
+  const source = read("../src/index.js");
+  assert.match(source, /ADMIN_PASSWORD Cloudflare Secret belum dikonfigurasi/);
+  assert.match(source, /newPass\.length < 12/);
+  assert.match(source, /p\.length < 12/);
+});
+
+test("WhatsApp gateway refuses a missing/default secret and compares credentials safely", () => {
+  const source = read("../whatsapp-gateway/index.js");
+  assert.match(source, /const GATEWAY_SECRET = String\(process\.env\.GATEWAY_SECRET \|\| ""\)\.trim\(\)/);
+  assert.match(source, /GATEWAY_SECRET\.length < 32/);
+  assert.match(source, /crypto\.timingSafeEqual/);
+  assert.doesNotMatch(source, /GATEWAY_SECRET\s*=\s*process\.env\.GATEWAY_SECRET\s*\|\|\s*["'][^"']+["']/);
+});
+
+test("legacy admin-password migrations no longer seed credentials", () => {
+  for (const path of ["../migrations/0004_reset_admin_password.sql", "../migrations/0005_set_admin_password.sql"]) {
+    const source = read(path);
+    assert.doesNotMatch(source, /INSERT\s+INTO\s+settings[\s\S]*admin_password/i);
+  }
+});
