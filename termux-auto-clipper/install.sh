@@ -17,7 +17,7 @@ if ! command -v pkg >/dev/null 2>&1; then
 fi
 
 pkg update -y
-pkg install -y python git ffmpeg curl
+pkg install -y python git ffmpeg curl deno
 
 if [ -d "$APP_DIR/.git" ]; then
   echo "[1/5] Memperbarui repository..."
@@ -34,7 +34,7 @@ if [ ! -f "$CLIPPER_DIR/worker.py" ]; then
 fi
 
 echo "[2/5] Memasang yt-dlp..."
-python -m pip install --upgrade yt-dlp
+python -m pip install --upgrade "yt-dlp[default]"
 
 mkdir -p "$CONFIG_DIR"
 chmod 700 "$CONFIG_DIR"
@@ -110,6 +110,8 @@ python --version
 ffmpeg -version | head -n 1
 ffprobe -version | head -n 1
 yt-dlp --version
+deno --version
+python -c 'import importlib.metadata as m; print("yt-dlp-ejs", m.version("yt-dlp-ejs"))'
 
 echo "[4/5] Installer dan konfigurasi selesai."
 echo "File rahasia disimpan lokal di: $CONFIG_FILE"
