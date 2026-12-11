@@ -298,6 +298,7 @@ def analyze_with_gemini(video, duration, folder):
     os.makedirs(segment_dir, exist_ok=True)
 
     for segment_index, offset in enumerate(segment_window_starts(duration), 1):
+        assert_lease_active()
         audio = os.path.join(segment_dir, f"segment-{segment_index:03}.mp3")
         requested_duration = min(SEGMENT_SECONDS, duration - offset)
         run([
