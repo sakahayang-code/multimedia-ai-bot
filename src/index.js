@@ -1466,7 +1466,7 @@ async function sendWaText(env, toPhone, text, { detailed = false } = {}) {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "x-gateway-secret": waConfig.secret || "multimedia-wa-secret-2026"
+        "x-gateway-secret": waConfig.secret
       },
       body: JSON.stringify({ to: clean, text: String(text), ...(detailed ? { noRetry: true } : {}) }),
       signal: AbortSignal.timeout(18000)
@@ -1523,7 +1523,7 @@ async function sendWaFile(env, toPhone, { url, base64, fileName, mimeType, capti
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "x-gateway-secret": waConfig.secret || "multimedia-wa-secret-2026"
+        "x-gateway-secret": waConfig.secret
       },
       body: JSON.stringify({
         to: clean,
@@ -3902,7 +3902,7 @@ async function handleWhatsAppMessage(env, payload, origin) {
     const waConfig = await getWaGatewayConfig(env);
     const isDocPermitted = await isWaUserAllowedForDocs(env, fromPhone, incomingLid);
     const workerOrigin = origin || "https://multimedia-ai-bot.info-sakahayang.workers.dev";
-    const secretKey = waConfig.secret || "multimedia-wa-secret-2026";
+    const secretKey = waConfig.secret;
 
     // Helper untuk pesan penolakan akses dokumen jika tidak diizinkan
     const getAccessDeniedReply = async () => {
@@ -5890,7 +5890,7 @@ async function handleWhatsAppWebhook(env, payload, origin, ctx = null) {
     };
     if (waConfig?.url) {
       const base = waConfig.url.replace(/\/+$/, "");
-      const headers = { "x-gateway-secret": waConfig.secret || "multimedia-wa-secret-2026" };
+      const headers = { "x-gateway-secret": waConfig.secret };
       try {
         const [dRes, lRes] = await Promise.all([
           fetch(`${base}/diag`, { headers, signal: AbortSignal.timeout(8000) }),
@@ -8984,7 +8984,7 @@ async function handleCallbackQuery(env, query) {
       (url ? `• URL saat ini: \`${url}\`\n• Secret saat ini: \`${secret ? maskKey(secret) : "(default)"}\`\n\n` : "• URL saat ini: _Belum diatur_\n\n") +
       "Silakan kirimkan URL server WhatsApp Gateway Anda (dan secret token jika berbeda).\n\n" +
       "• Format: `<URL_GATEWAY>` atau `<URL_GATEWAY> <SECRET>`\n" +
-      "• Contoh: `https://my-wa.up.railway.app multimedia-wa-secret-2026`\n\n" +
+      "• Contoh: `https://my-wa.up.railway.app REPLACE_WITH_RANDOM_SECRET_AT_LEAST_32_CHARS`\n\n" +
       "Ketik /cancel untuk membatalkan."
     );
     return;
@@ -9467,7 +9467,7 @@ async function handleCallbackQuery(env, query) {
     try {
       const resp = await fetch(`${config.url.replace(/\/$/, "")}/update`, {
         method: "POST",
-        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" },
+        headers: { "x-gateway-secret": config.secret },
         signal: AbortSignal.timeout(15000)
       });
       const resJson = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
@@ -9513,7 +9513,7 @@ async function handleCallbackQuery(env, query) {
     try {
       const resp = await fetch(`${config.url.replace(/\/$/, "")}/repair`, {
         method: "POST",
-        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" },
+        headers: { "x-gateway-secret": config.secret },
         signal: AbortSignal.timeout(15000)
       });
       const resJson = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
@@ -9552,7 +9552,7 @@ async function handleCallbackQuery(env, query) {
     try {
       const resp = await fetch(`${config.url.replace(/\/$/, "")}/restart`, {
         method: "POST",
-        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" },
+        headers: { "x-gateway-secret": config.secret },
         signal: AbortSignal.timeout(10000)
       });
       const resJson = await resp.json().catch(() => ({}));
@@ -9597,7 +9597,7 @@ async function handleCallbackQuery(env, query) {
       return;
     }
     const baseUrl = config.url.replace(/\/+$/, "");
-    const headers = { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" };
+    const headers = { "x-gateway-secret": config.secret };
     try {
       const [diagRes, logsRes] = await Promise.all([
         fetch(`${baseUrl}/diag`, { headers, signal: AbortSignal.timeout(10000) }),
@@ -15535,7 +15535,7 @@ async function handleMessage(env, message) {
       await sendText(env, chatId,
         "⚙️ *Format Pengaturan URL WhatsApp Gateway:*\n" +
         "`/setwaurl <URL_GATEWAY> [SECRET]`\n\n" +
-        "Contoh:\n`/setwaurl https://my-wa.up.railway.app multimedia-wa-secret-2026`"
+        "Contoh:\n`/setwaurl https://my-wa.up.railway.app REPLACE_WITH_RANDOM_SECRET_AT_LEAST_32_CHARS`"
       );
       return;
     }
@@ -15901,7 +15901,7 @@ async function handleMessage(env, message) {
     try {
       const resp = await fetch(`${config.url.replace(/\/$/, "")}/update`, {
         method: "POST",
-        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" },
+        headers: { "x-gateway-secret": config.secret },
         signal: AbortSignal.timeout(15000)
       });
       const resJson = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
@@ -15934,7 +15934,7 @@ async function handleMessage(env, message) {
     try {
       const resp = await fetch(`${config.url.replace(/\/$/, "")}/repair`, {
         method: "POST",
-        headers: { "x-gateway-secret": config.secret || "multimedia-wa-secret-2026" },
+        headers: { "x-gateway-secret": config.secret },
         signal: AbortSignal.timeout(15000)
       });
       const resJson = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
@@ -16573,7 +16573,7 @@ html{scroll-behavior:smooth}
     <label style="display:block;margin-bottom:6px;font-size:13px;font-weight:600">URL WhatsApp Gateway (Railway / Render / VPS):</label>
     <input id="waGatewayUrl" type="text" placeholder="https://my-wa-gateway.up.railway.app" style="margin-bottom:8px" />
     <label style="display:block;margin-bottom:6px;font-size:13px;font-weight:600">Secret Token Gateway (Opsional jika default):</label>
-    <input id="waGatewaySecret" type="password" placeholder="multimedia-wa-secret-2026" style="margin-bottom:8px" />
+    <input id="waGatewaySecret" type="password" placeholder="Masukkan secret acak minimal 32 karakter" style="margin-bottom:8px" />
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button onclick="saveWaConfig()" style="flex:1">Simpan Pengaturan Gateway</button>
       <button onclick="checkWaStatus()" style="flex:1;background:#334155">Cek Status Gateway</button>
@@ -21467,7 +21467,7 @@ export default {
         if (!waConfig.url) {
           return json({ ok: false, error: "URL WhatsApp Gateway belum dikonfigurasi di bot." }, 400);
         }
-        const secretKey = waConfig.secret || "multimedia-wa-secret-2026";
+        const secretKey = waConfig.secret;
         const updateUrl = `${waConfig.url.replace(/\/+$/, "")}/update`;
         const resp = await fetch(updateUrl, {
           method: "POST",
@@ -21614,7 +21614,7 @@ if [ -n "$LAST_URL" ]; then
   echo "🌐 URL: $LAST_URL"
   curl -s -X POST "${url.origin}/whatsapp/webhook" \\
     -H "Content-Type: application/json" \\
-    -H "x-gateway-secret: multimedia-wa-secret-2026" \\
+    -H "x-gateway-secret: REPLACE_WITH_RANDOM_SECRET_AT_LEAST_32_CHARS" \\
     -d "{\\"event\\":\\"register_gateway\\",\\"url\\":\\"$LAST_URL\\"}"
   echo "✅ Terhubung otomatis ke Bot Telegram!"
 fi
@@ -21656,7 +21656,7 @@ while true; do
     TUNNEL_FAILS=0
     curl -s --max-time 10 -X POST "${url.origin}/whatsapp/webhook" \\
       -H "Content-Type: application/json" \\
-      -H "x-gateway-secret: multimedia-wa-secret-2026" \\
+      -H "x-gateway-secret: REPLACE_WITH_RANDOM_SECRET_AT_LEAST_32_CHARS" \\
       -d "{\\"event\\":\\"register_gateway\\",\\"url\\":\\"$CURR_URL\\"}" > /dev/null 2>&1 || true
   fi
 
