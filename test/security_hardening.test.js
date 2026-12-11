@@ -41,10 +41,12 @@ test("all Worker and gateway configuration paths have no shared default secret",
     "../src/lib/wa_tenant_gateway.js",
     "../whatsapp-gateway/index.js",
     "../whatsapp-gateway/.env.example",
-    "../whatsapp-gateway/docker-compose.yml"
+    "../whatsapp-gateway/docker-compose.yml",
+    "../src/lib/cs_ai_saas.js",
+    "../src/lib/client_portal.js"
   ];
   for (const path of files) {
     const source = read(path);
-    assert.doesNotMatch(source, /multimedia-wa-secret-2026/);
+    assert.doesNotMatch(source, /multimedia-wa-secret-2026|cs-saas-fallback-secret|cs-portal-fallback-secret/);
   }
 });
