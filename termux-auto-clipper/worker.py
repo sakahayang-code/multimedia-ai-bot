@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Termux worker for Multimedia AI Bot Auto Clipper. Uses Gemini audio understanding + FFmpeg."""
-import base64, json, os, re, shutil, subprocess, tempfile, time, urllib.error, urllib.parse, urllib.request
+import base64, json, os, re, shutil, subprocess, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
 WORKER_URL = os.environ.get("CLIPPER_WORKER_URL", "").rstrip("/")
 AGENT_TOKEN = os.environ.get("CLIPPER_AGENT_TOKEN", "")
@@ -14,7 +14,7 @@ MAX_CLIP_SECONDS = 60
 MAX_AUDIO_BYTES = 14 * 1024 * 1024
 SEGMENT_SECONDS = 8 * 60
 SEGMENT_OVERLAP_SECONDS = 5
-MIN_SEGMENT_TAIL_SECONDS = 15
+MIN_SEGMENT_TAIL_SECONDS = 15\nHEARTBEAT_SECONDS = 20
 
 def run(args, timeout=3600):
     """Run a subprocess and preserve actionable stderr when a media command fails."""
@@ -481,6 +481,29 @@ def finish_job(job_id):
     if not result.get("completed"):
         raise RuntimeError("Worker tidak dapat menandai pekerjaan selesai.")
 
+def heartbeat_job(job_id):
+    payload = json.dumps({"jobId": job_id}).encode()
+    result = request_json(
+        WORKER_URL + "/api/clipper/agent/heartbeat",
+        "POST",
+        payload,
+        {"Authorization": "Bearer " + AGENT_TOKEN, "Content-Type": "application/json"},
+        timeout=30,
+    )
+    if not result.get("renewed"):
+        raise RuntimeError("Lease pekerjaan tidak dapat diperpanjang; status mungkin sudah berubah.")
+
+
+def heartbeat_loop(job_id, stop_event):
+    """Renew the processing lease independently of long Gemini/FFmpeg operations."""
+    while not stop_event.is_set():
+        try:
+            heartbeat_job(job_id)
+        except Exception as error:
+            print(f"Heartbeat job {str(job_id)[:8]} gagal: {error}")
+        stop_event.wait(HEARTBEAT_SECONDS)
+
+
 def report_failure(job_id, error):
     payload = json.dumps({"jobId":job_id,"error":str(error)[:450]}).encode()
     request_json(WORKER_URL + "/api/clipper/agent/fail","POST",payload,{"Authorization":"Bearer "+AGENT_TOKEN,"Content-Type":"application/json"},timeout=30)
@@ -567,12 +590,23 @@ def main():
             job = data.get("job")
             if job:
                 print("Memproses job", job["id"], job["sourceType"])
+                stop_heartbeat = threading.Event()
+                heartbeat = threading.Thread(
+                    target=heartbeat_loop,
+                    args=(job["id"], stop_heartbeat),
+                    name=f"clipper-heartbeat-{str(job['id'])[:8]}",
+                    daemon=True,
+                )
+                heartbeat.start()
                 try:
                     process(job)
                 except Exception as error:
                     print("Job gagal:", error)
                     try: report_failure(job["id"], error)
                     except Exception as report_error: print("Gagal melaporkan error:", report_error)
+                finally:
+                    stop_heartbeat.set()
+                    heartbeat.join(timeout=2)
             else:
                 time.sleep(POLL_SECONDS)
         except KeyboardInterrupt:
