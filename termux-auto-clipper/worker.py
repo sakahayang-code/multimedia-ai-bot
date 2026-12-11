@@ -189,7 +189,7 @@ def gemini_generate_content(body, timeout=240):
 def download_source(job, folder):
     target = os.path.join(folder, "source.mp4")
     if job["sourceType"] == "youtube":
-        run(["yt-dlp", "--no-playlist", "--max-filesize", "1G", "-f", "bv*[height<=1080]+ba/b[height<=1080]", "--merge-output-format", "mp4", "-o", target, job["sourceValue"]], timeout=1800)
+        run(["yt-dlp", "--no-playlist", "--js-runtimes", "deno", "--retries", "10", "--fragment-retries", "10", "--extractor-retries", "3", "--socket-timeout", "30", "--max-filesize", "1G", "-f", "bv*[height<=1080]+ba/b[height<=1080]", "--merge-output-format", "mp4", "-o", target, job["sourceValue"]], timeout=1800)
     elif job["sourceType"] == "telegram_file":
         if not TELEGRAM_TOKEN:
             raise RuntimeError("TELEGRAM_BOT_TOKEN belum dikonfigurasi pada Termux.")

@@ -17,7 +17,7 @@ bash install.sh
 Saat Git meminta autentikasi untuk repository privat, masukkan username GitHub dan gunakan Personal Access Token dengan akses baca repository sebagai password. Jangan bagikan token tersebut. Jika repository sudah ada di HP, cukup jalankan bash install.sh dari folder worker.
 
 Installer akan:
-- Memasang Python, FFmpeg, FFprobe, Git, curl, dan yt-dlp.
+- Memasang Python, FFmpeg, FFprobe, Git, curl, Deno (runtime JavaScript), yt-dlp, dan solver YouTube `yt-dlp-ejs`.
 - Meminta URL Worker Cloudflare, CLIPPER_AGENT_TOKEN, GEMINI_API_KEY, dan TELEGRAM_BOT_TOKEN secara interaktif (token tidak ditampilkan saat diketik).
 - Menyimpan konfigurasi hanya di ~/.config/multimedia-ai-bot/clipper.env dengan izin direktori 700 dan file 600.
 - Membuat perintah lokal untuk diagnostik dan menjalankan worker.
@@ -42,8 +42,8 @@ Diagnostik memeriksa binary lokal, variabel konfigurasi, konektivitas dan autent
 
 ~~~bash
 pkg update -y
-pkg install python ffmpeg git curl -y
-python -m pip install --upgrade yt-dlp
+pkg install python ffmpeg git curl deno -y
+python -m pip install --upgrade "yt-dlp[default]"
 ~~~
 
 Atur variabel lingkungan pada sesi shell:
@@ -126,6 +126,7 @@ Worker otomatis mencoba ulang hingga 3 kali untuk gangguan jaringan sementara da
 - D1 tidak tersedia: pastikan binding D1 DB dikonfigurasi pada Worker.
 - Tidak ada job diproses: pastikan webhook Telegram menuju Worker dan kirim perintah /clip.
 - ffmpeg/ffprobe tidak ditemukan: jalankan pkg install ffmpeg.
-- yt-dlp tidak ditemukan: jalankan python -m pip install -U yt-dlp.
+- YouTube gagal diekstrak: pastikan `deno --version` menunjukkan Deno 2.3.0 atau lebih baru dan `yt-dlp-ejs` terpasang. Jalankan `pkg install deno -y` lalu `python -m pip install -U "yt-dlp[default]"`. Worker secara eksplisit mengaktifkan Deno dan mengulang kegagalan jaringan/fragmen yang bersifat sementara. Jika pesan YouTube menyebut 403, bot-check, atau perlu login, runtime JavaScript bukan penyebabnya; gunakan sumber video yang dapat diakses publik atau sumber Telegram yang Anda miliki izin untuk diproses.
+- yt-dlp tidak ditemukan: jalankan `python -m pip install -U "yt-dlp[default]"`.
 - Gemini gagal: periksa API key, kuota, billing, dan ketersediaan model.
 - Konfigurasi lokal tersimpan di ~/.config/multimedia-ai-bot/clipper.env; jangan unggah atau kirim file tersebut.
