@@ -507,8 +507,9 @@ function mockAgentEnv(job) {
             return { meta: { changes: active ? 1 : 0 } };
           }
           if (sql.includes("UPDATE auto_clipper_jobs SET status='completed'")) {
-            const active = job.status === "processing";
-            if (active) job.status = "completed";
+            const active = job.status === "processing" &&
+              (!sql.includes("updated_at>=?") || Number(job.updated_at) >= Number(values[2]));
+            if (active) { job.status = "completed"; job.updated_at = values[0]; }
             return { meta: { changes: active ? 1 : 0 } };
           }
           if (sql.includes("UPDATE auto_clipper_jobs SET status='failed'")) {
@@ -571,4 +572,37 @@ test("complete rejects and fails a stale lease before sending any Telegram video
   assert.match((await response.json()).error, /Lease pekerjaan sudah kedaluwarsa/);
   assert.equal(job.status, "failed");
   assert.ok(env.statements.some(sql => sql.includes("updated_at>=?")));
+});
+
+
+test("heartbeat cannot revive an expired processing lease", async () => {
+  const job = {
+    id: "22345678-aaaa-bbbb-cccc-123456789abc",
+    status: "processing",
+    updated_at: Date.now() - 3 * 60 * 1000
+  };
+  const env = mockAgentEnv(job);
+  const response = await handleAutoClipperAgentRoute(
+    agentRequest("/api/clipper/agent/heartbeat", "POST", { jobId: job.id }),
+    env,
+    new URL("https://example.workers.dev/api/clipper/agent/heartbeat")
+  );
+  assert.deepEqual(await response.json(), { ok: true, renewed: false });
+  assert.equal(job.status, "failed");
+});
+
+test("finish cannot mark an expired processing lease as completed", async () => {
+  const job = {
+    id: "32345678-aaaa-bbbb-cccc-123456789abc",
+    status: "processing",
+    updated_at: Date.now() - 3 * 60 * 1000
+  };
+  const env = mockAgentEnv(job);
+  const response = await handleAutoClipperAgentRoute(
+    agentRequest("/api/clipper/agent/finish", "POST", { jobId: job.id }),
+    env,
+    new URL("https://example.workers.dev/api/clipper/agent/finish")
+  );
+  assert.deepEqual(await response.json(), { ok: true, completed: false });
+  assert.equal(job.status, "failed");
 });
