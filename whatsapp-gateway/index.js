@@ -850,13 +850,14 @@ class WhatsAppSession {
   /**
    * Kirim pesan WhatsApp dengan batas waktu & 1x retry otomatis agar tidak macet di socket setengah-terputus
    */
-  async sendMessageSafe(targetJid, content, timeoutMs = 25000) {
+  async sendMessageSafe(targetJid, content, timeoutMs = 25000, maxAttempts = 2) {
     let lastErr = null;
     // Hindari dynamic import('link-preview-js') pada pesan teks yang memuat URL (paket opsional tidak dipasang di Termux)
     const safeContent = (content && typeof content === "object" && "text" in content && typeof content.linkPreview === "undefined")
       ? { ...content, linkPreview: null }
       : content;
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    const attempts = Math.max(1, Math.min(2, Number(maxAttempts) || 1));
+    for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
         if (!this.sock) throw new Error("Socket WhatsApp belum aktif");
         const sent = await withTimeout(this.sock.sendMessage(targetJid, safeContent), timeoutMs, "sendMessage");
@@ -870,7 +871,7 @@ class WhatsAppSession {
       } catch (err) {
         lastErr = err;
         logger.warn({ session: this.id, to: targetJid, attempt, err: err.message }, `[${this.name}] sendMessage percobaan ${attempt} gagal`);
-        if (attempt < 2) {
+        if (attempt < attempts) {
           await new Promise(r => setTimeout(r, 2500));
         }
       }
@@ -2396,7 +2397,7 @@ app.post("/send", requireSecret, async (req, res) => {
     return res.status(503).json({ ok: false, error: `${sess.name} belum terhubung` });
   }
 
-  const { to, text, jid: explicitJid } = req.body;
+  const { to, text, jid: explicitJid, noRetry } = req.body;
   if ((!to && !explicitJid) || !text) {
     return res.status(400).json({ ok: false, error: "Parameter 'to' atau 'jid', dan 'text' wajib diisi" });
   }
@@ -2413,7 +2414,7 @@ app.post("/send", requireSecret, async (req, res) => {
   }
 
   try {
-    const result = await sess.sendMessageSafe(targetJid, { text: String(text) }, 25000);
+    const result = await sess.sendMessageSafe(targetJid, { text: String(text) }, 25000, noRetry ? 1 : 2);
     if (result?.key?.id && result.message) saveMessageToCache(result.key.id, result.message);
     res.json({ ok: true, session: sess.id, messageId: result?.key?.id, to: targetJid });
   } catch (err) {
