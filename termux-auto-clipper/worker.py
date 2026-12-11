@@ -220,6 +220,55 @@ def select_non_overlapping_clips(clips, limit=MAX_CLIPS):
     return sorted(selected, key=lambda item: float(item.get("score", 50)), reverse=True)
 
 
+def parse_gemini_json(response_text, segment_index):
+    """Parse Gemini JSON robustly, including fenced or prose-wrapped JSON."""
+    if not isinstance(response_text, str) or not response_text.strip():
+        raise ValueError(f"Gemini mengembalikan respons kosong pada segmen {segment_index}.")
+
+    cleaned = response_text.strip()
+    cleaned = re.sub(r"^\s*```(?:json)?\s*", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\s*```\s*$", "", cleaned)
+
+    try:
+        parsed = json.loads(cleaned)
+    except (TypeError, ValueError):
+        # Recover the first complete JSON object while respecting quoted braces.
+        start = cleaned.find("{")
+        parsed = None
+        if start >= 0:
+            depth = 0
+            in_string = False
+            escaped = False
+            for index in range(start, len(cleaned)):
+                char = cleaned[index]
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == '"':
+                        in_string = False
+                    continue
+                if char == '"':
+                    in_string = True
+                elif char == "{":
+                    depth += 1
+                elif char == "}":
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            parsed = json.loads(cleaned[start:index + 1])
+                        except (TypeError, ValueError):
+                            parsed = None
+                        break
+        if parsed is None:
+            raise ValueError("Respons bukan JSON lengkap yang valid.")
+
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("clips"), list):
+        raise ValueError("Struktur JSON harus berupa objek dengan properti clips berupa array.")
+    return parsed
+
+
 def analyze_with_gemini(video, duration, folder):
     """Analyze a long video's audio in bounded segments and restore global timestamps."""
     candidates = []
@@ -266,16 +315,51 @@ def analyze_with_gemini(video, duration, folder):
             ]}],
             "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"}
         }).encode()
-        result = gemini_generate_content(body, timeout=240)
-        try:
-            response_text = result["candidates"][0]["content"]["parts"][0]["text"]
-        except (KeyError, IndexError, TypeError):
-            message = result.get("promptFeedback", {}).get("blockReason") or "Gemini tidak mengembalikan kandidat analisis."
-            raise RuntimeError(f"Analisis Gemini pada segmen {segment_index} gagal: {message}")
-        try:
-            parsed = json.loads(response_text)
-        except (TypeError, ValueError):
-            raise RuntimeError(f"Gemini mengembalikan JSON tidak valid pada segmen {segment_index}.") from None
+        parsed = None
+        last_parse_error = None
+        for attempt in range(3):
+            request_body = body
+            if attempt:
+                retry_prompt = (
+                    prompt
+                    + " PENTING: respons sebelumnya tidak dapat diparse. "
+                    + "Kembalikan tepat satu objek JSON valid, tanpa Markdown, "
+                    + "tanpa teks pembuka/penutup, dengan properti clips berupa array."
+                )
+                request_body = json.dumps({
+                    "contents": [{"parts": [
+                        {"text": retry_prompt},
+                        {"inline_data": {"mime_type": "audio/mpeg", "data": encoded}}
+                    ]}],
+                    "generationConfig": {
+                        "temperature": 0.1,
+                        "responseMimeType": "application/json"
+                    }
+                }).encode()
+                print(f"JSON Gemini segmen {segment_index} tidak valid; mengulang analisis ({attempt}/2).")
+
+            result = gemini_generate_content(request_body, timeout=240)
+            try:
+                response_text = result["candidates"][0]["content"]["parts"][0]["text"]
+            except (KeyError, IndexError, TypeError):
+                feedback = result.get("promptFeedback", {})
+                message = feedback.get("blockReason") or "Gemini tidak mengembalikan kandidat analisis."
+                last_parse_error = ValueError(
+                    f"Respons Gemini tidak lengkap pada segmen {segment_index}: {message}"
+                )
+                continue
+
+            try:
+                parsed = parse_gemini_json(response_text, segment_index)
+                break
+            except ValueError as error:
+                last_parse_error = error
+
+        if parsed is None:
+            raise RuntimeError(
+                f"Gemini gagal menghasilkan JSON valid pada segmen {segment_index} "
+                f"setelah 3 percobaan: {last_parse_error}"
+            )
 
         for item in parsed.get("clips", []):
             try:
