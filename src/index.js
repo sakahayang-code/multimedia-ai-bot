@@ -1266,17 +1266,8 @@ async function hasCustomAdminPassword(env) {
 
 async function getAdminDashboardUrls(env) {
   const baseUrl = (env.ADMIN_DASHBOARD_URL || "https://multimedia-ai-bot.info-sakahayang.workers.dev/admin").trim();
-  const pass = await getActiveAdminPassword(env);
-  let oneClickUrl = baseUrl;
-  try {
-    const rawToken = btoa(unescape(encodeURIComponent("Multimediatama Ai Bot:" + pass)));
-    oneClickUrl = `${baseUrl}?auth=${encodeURIComponent("Basic " + rawToken)}`;
-  } catch {
-    try {
-      const rawToken = btoa("Multimediatama Ai Bot:" + pass);
-      oneClickUrl = `${baseUrl}?auth=${encodeURIComponent("Basic " + rawToken)}`;
-    } catch {}
-  }
+  return { baseUrl };
+}
   return { baseUrl, oneClickUrl, pass };
 }
 
@@ -1293,16 +1284,7 @@ async function adminAuthorized(request, env, url) {
   const expected = expectedRaw ? String(expectedRaw).trim() : "";
   if (!expected) return false;
 
-  let h = (request.headers.get("authorization") || "").trim();
-  if (!h && url) {
-    const qAuth = url.searchParams?.get("auth") || url.searchParams?.get("token");
-    if (qAuth) {
-      h = qAuth.trim();
-    } else {
-      const qPwd = url.searchParams?.get("pwd") || url.searchParams?.get("password") || url.searchParams?.get("pass");
-      if (qPwd && checkPassMatch(qPwd, expected, env)) {
-        return true;
-      }
+  const h = (request.headers.get("authorization") || "").trim();
     }
   }
 
@@ -9718,7 +9700,7 @@ async function handleCallbackQuery(env, query) {
       `🌐 *URL Dashboard:* ${urls.baseUrl}\n` +
       "👤 *Nama Pengguna:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
       "• Sandi tidak ditampilkan di chat demi keamanan.\n" +
-      `📌 *Sumber Sandi:* ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret/Fallback)"}\n\n` +
+      `📌 *Sumber Sandi:* ${isCustom ? "Kustom (Database D1)" : "Cloudflare Secret"}\n\n` +
       "Perintah Pengaturan Sandi:\n" +
       "• /setpass <sandi_baru> : Ubah sandi dashboard langsung\n" +
       "• /resetpass : Reset sandi ke default Cloudflare",
@@ -15117,7 +15099,7 @@ async function handleMessage(env, message) {
 
     await sendText(env, chatId,
       "🔐 *Pengaturan Sandi Dashboard Admin*\n\n" +
-      `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret/Fallback)"}\n\n` +
+      `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Cloudflare Secret"}\n\n` +
       "Silakan kirimkan sandi baru untuk akun administrator (minimal 12 karakter).\n\n" +
       "Tips:\n" +
       "• Ketik /cancel untuk membatalkan.\n" +
@@ -15144,7 +15126,7 @@ async function handleMessage(env, message) {
       `🌐 *URL Dashboard:* ${urls.baseUrl}\n` +
       "👤 *Nama Pengguna:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
       "• Sandi tidak ditampilkan di chat demi keamanan.\n" +
-      `📌 *Sumber Sandi:* ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret/Fallback)"}\n\n` +
+      `📌 *Sumber Sandi:* ${isCustom ? "Kustom (Database D1)" : "Cloudflare Secret"}\n\n` +
       "Perintah bantuan:\n" +
       "• /setpass <sandi> : Ubah sandi dashboard web\n" +
       "• /resetpass : Reset sandi ke default Cloudflare",
@@ -15212,6 +15194,10 @@ async function handleMessage(env, message) {
       await sendText(env, chatId, `Perintah ini khusus administrator.\nID Telegram Anda: ${userId}`);
       return;
     }
+    if (!String(env.ADMIN_PASSWORD || "").trim()) {
+      await sendText(env, chatId, "ADMIN_PASSWORD Cloudflare Secret belum dikonfigurasi. Sandi kustom tidak dihapus.");
+      return;
+    }
     await env.DB.prepare("DELETE FROM settings WHERE key='admin_password'").run();
     await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
     const urls = await getAdminDashboardUrls(env);
@@ -15273,7 +15259,7 @@ async function handleMessage(env, message) {
         "🔑 *Kredensial Login Dashboard:*\n" +
         "• *Nama Pengguna:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
       "• Sandi tidak ditampilkan di chat demi keamanan.\n" +
-        `• *Sumber Sandi:* ${isCustomPass ? "Kustom (Database D1)" : "Default (Cloudflare/Fallback)"}\n\n` +
+        `• *Sumber Sandi:* ${isCustomPass ? "Kustom (Database D1)" : "Cloudflare Secret"}\n\n` +
         "Perintah Pengaturan Bot:\n" +
         "• /getpass : Cek kredensial login dashboard web\n" +
         "• /setpass <SANDI> : Ubah sandi administrator\n" +
@@ -20507,6 +20493,7 @@ async function adminApi(request, env, pathname, url) {
   if (pathname === "/admin/api/quota" && request.method === "POST") {
     const body = await request.json();
     if (body.reset) {
+      if (!String(env.ADMIN_PASSWORD || "").trim()) return json({ ok: false, error: "ADMIN_PASSWORD Cloudflare Secret belum dikonfigurasi." }, 409);
       await env.DB.prepare("DELETE FROM settings WHERE key='daily_limit'").run();
       const defaultLimit = Math.max(1, Number(env.DAILY_FREE_LIMIT || 30));
       return json({ ok: true, reset: true, limit: defaultLimit, isCustom: false });
