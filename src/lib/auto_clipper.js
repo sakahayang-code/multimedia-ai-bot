@@ -230,8 +230,8 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
     return json({ ok: true, autoClipper: true, command: "clipretry" });
   }
 
-  if (/^\/clipdelete(?:@\\w+)?(?:\\s|$)/i.test(text)) {
-    const requestedId = text.replace(/^\\/clipdelete(?:@\\w+)?\\s*/i, "").trim().toLowerCase();
+  if (/^\/clipdelete(?:@\w+)?(?:\s|$)/i.test(text)) {
+    const requestedId = text.replace(/^\/clipdelete(?:@\w+)?\s*/i, "").trim().toLowerCase();
     if (!/^[0-9a-f-]{8,36}$/.test(requestedId)) {
       await sendText(env, chatId, "Gunakan /clipdelete diikuti ID pekerjaan minimal 8 karakter dari /clipstatus.");
       return json({ ok: true, autoClipper: true, command: "clipdelete" });
