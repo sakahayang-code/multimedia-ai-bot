@@ -1251,7 +1251,7 @@ async function getActiveAdminPassword(env) {
       if (custom?.value && String(custom.value).trim()) return String(custom.value).trim();
     }
   } catch {}
-  return String(env.ADMIN_PASSWORD || "Muhdir@1200723476").trim();
+  return String(env.ADMIN_PASSWORD || "").trim();
 }
 
 async function hasCustomAdminPassword(env) {
@@ -1284,14 +1284,14 @@ function checkPassMatch(candidate, expected, env) {
   if (!candidate) return false;
   const c = String(candidate).trim();
   if (expected && (c === expected || candidate === expected)) return true;
-  if (c === "Muhdir@1200723476") return true;
   if (env && env.ADMIN_PASSWORD && (c === String(env.ADMIN_PASSWORD).trim() || candidate === env.ADMIN_PASSWORD)) return true;
   return false;
 }
 
 async function adminAuthorized(request, env, url) {
   const expectedRaw = await getActiveAdminPassword(env);
-  const expected = expectedRaw ? String(expectedRaw).trim() : "Muhdir@1200723476";
+  const expected = expectedRaw ? String(expectedRaw).trim() : "";
+  if (!expected) return false;
 
   let h = (request.headers.get("authorization") || "").trim();
   if (!h && url) {
@@ -1339,7 +1339,7 @@ async function adminAuthorized(request, env, url) {
 // --- WHATSAPP GATEWAY (BAILEYS) HELPERS ---
 async function getWaGatewayConfig(env) {
   let url = env.WA_GATEWAY_URL || "";
-  let secret = env.WA_GATEWAY_SECRET || "multimedia-wa-secret-2026";
+  let secret = String(env.WA_GATEWAY_SECRET || "").trim();
   try {
     if (env.DB) {
       const uRow = await env.DB.prepare("SELECT value FROM settings WHERE key='wa_gateway_url'").first();
@@ -12725,8 +12725,8 @@ async function handleMessage(env, message) {
       } else {
         await env.DB.prepare("DELETE FROM settings WHERE key=?").bind(`admin_state_${userId}`).run();
         const newPass = text.trim();
-        if (newPass.length < 4) {
-          await sendText(env, chatId, "❌ Sandi minimal 4 karakter.\nKetik /setpass lagi untuk mencoba.");
+        if (newPass.length < 12) {
+          await sendText(env, chatId, "❌ Sandi minimal 12 karakter.\nKetik /setpass lagi untuk mencoba.");
           return;
         }
         await env.DB.prepare(`
@@ -12738,7 +12738,7 @@ async function handleMessage(env, message) {
           "✅ *Sandi Administrator Berhasil Diperbarui!*\n\n" +
           `🌐 *Dashboard:* ${urls.baseUrl}\n` +
           "👤 *Username:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
-          `🔑 *Sandi Baru:* \`${newPass}\`\n\n` +
+          "🔐 Sandi baru tersimpan. Nilainya tidak ditampilkan kembali demi keamanan.\n\n" +
           "Gunakan kredensial ini untuk login ke dashboard web:",
           {
             reply_markup: {
@@ -15080,8 +15080,8 @@ async function handleMessage(env, message) {
     const parts = text.split(/\s+/);
     if (parts.length > 1) {
       const newPass = parts.slice(1).join(" ").trim();
-      if (newPass.length < 4) {
-        await sendText(env, chatId, "❌ Sandi minimal 4 karakter. Contoh: /setpass rahasia123");
+      if (newPass.length < 12) {
+        await sendText(env, chatId, "❌ Sandi minimal 12 karakter. Gunakan kombinasi huruf besar, huruf kecil, angka, dan simbol.");
         return;
       }
       await env.DB.prepare(`
@@ -15093,7 +15093,7 @@ async function handleMessage(env, message) {
         "✅ *Sandi Administrator Berhasil Disimpan!*\n\n" +
         `🌐 *Dashboard:* ${urls.baseUrl}\n` +
         "👤 *Username:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
-        `🔑 *Sandi Baru:* \`${newPass}\`\n\n` +
+        "🔐 Sandi baru tersimpan. Nilainya tidak ditampilkan kembali demi keamanan.\n\n" +
         "Gunakan kredensial ini untuk login ke dashboard web:",
         {
           reply_markup: {
@@ -15120,7 +15120,7 @@ async function handleMessage(env, message) {
       "🔐 *Pengaturan Sandi Dashboard Admin*\n\n" +
       `• Sandi saat ini: \`${currentPass}\`\n` +
       `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret/Fallback)"}\n\n` +
-      "Silakan kirimkan sandi baru untuk akun administrator (minimal 4 karakter).\n\n" +
+      "Silakan kirimkan sandi baru untuk akun administrator (minimal 12 karakter).\n\n" +
       "Tips:\n" +
       "• Ketik /cancel untuk membatalkan.\n" +
       "• Ketik /resetpass untuk kembali ke default Cloudflare.\n" +
@@ -15170,7 +15170,7 @@ async function handleMessage(env, message) {
       await sendText(env, chatId,
         "👑 *Klaim Hak Akses Administrator*\n\n" +
         "Format perintah:\n`/claimadmin <sandi_administrator>`\n\n" +
-        "Contoh:\n`/claimadmin Muhdir@1200723476`"
+        "Masukkan sandi admin yang telah dikonfigurasi oleh pemilik sistem."
       );
       return;
     }
@@ -15316,7 +15316,7 @@ async function handleMessage(env, message) {
         `⚠️ Perintah ini khusus administrator.\n\n` +
         "🆔 ID Telegram Anda: `" + userId + "`\n\n" +
         "💡 *Cara Mengaktifkan Akses Admin:*\n" +
-        "• *Cara Cepat:* Ketik `/claimadmin <sandi_admin>` langsung di sini (contoh: `/claimadmin Muhdir@1200723476`)\n" +
+        "• *Cara Cepat:* Ketik `/claimadmin <sandi_admin>` menggunakan sandi yang telah dikonfigurasi.\n" +
         "• *Cara Manual:* Tambahkan ID Telegram Anda di atas (`" + userId + "`) ke variabel `ADMIN_TELEGRAM_IDS` di Cloudflare Dashboard.\n\n" +
         `Setelah itu, ketik /admin untuk membuka dashboard (${urls.baseUrl}).`
       );
@@ -20605,7 +20605,7 @@ async function adminApi(request, env, pathname, url) {
       return json({ ok: true, reset: true, isCustom: false });
     }
     const newPass = String(body.password || "").trim();
-    if (!newPass || newPass.length < 4) {
+    if (!newPass || newPass.length < 12) {
       return json({ ok: false, error: "Sandi minimal 4 karakter." }, 400);
     }
     await env.DB.prepare(`
