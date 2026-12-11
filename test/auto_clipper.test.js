@@ -326,6 +326,7 @@ test("cliphelp returns the supported Auto Clipper commands", async () => {
     assert.equal(response.status, 200);
     assert.match(sentText, /\/clipstatus/);
     assert.match(sentText, /\/clipcancel ID/);
+    assert.match(sentText, /\/clipdelete ID/);
     assert.match(sentText, /Worker Termux harus aktif/);
   } finally {
     globalThis.fetch = originalFetch;
