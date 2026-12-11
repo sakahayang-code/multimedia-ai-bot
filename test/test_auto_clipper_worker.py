@@ -172,5 +172,27 @@ class SegmentedAnalysisTests(unittest.TestCase):
         self.assertEqual(selected[0]["score"], 88.0)
 
 
+class LeaseSafetyTests(unittest.TestCase):
+    def test_heartbeat_failure_marks_lease_lost_and_stops_heartbeat_loop(self):
+        stop_event = WORKER.threading.Event()
+        lease_lost_event = WORKER.threading.Event()
+        with patch.object(WORKER, "heartbeat_job", side_effect=RuntimeError("lease expired")):
+            WORKER.heartbeat_loop("12345678-job", stop_event, lease_lost_event)
+        self.assertTrue(lease_lost_event.is_set())
+
+    def test_run_does_not_start_subprocess_after_lease_is_lost(self):
+        lost_event = WORKER.threading.Event()
+        lost_event.set()
+        previous_event = WORKER.ACTIVE_LEASE_LOST_EVENT
+        WORKER.ACTIVE_LEASE_LOST_EVENT = lost_event
+        try:
+            with patch.object(WORKER.subprocess, "Popen") as popen:
+                with self.assertRaisesRegex(RuntimeError, "Lease pekerjaan hilang"):
+                    WORKER.run(["ffmpeg", "-version"], timeout=5)
+                popen.assert_not_called()
+        finally:
+            WORKER.ACTIVE_LEASE_LOST_EVENT = previous_event
+
+
 if __name__ == "__main__":
     unittest.main()
