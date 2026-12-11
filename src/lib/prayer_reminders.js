@@ -278,9 +278,10 @@ export async function runPrayerRemindersCron(env, { sendWaFn, nowMs = Date.now()
         const previous = todayState[prayer.key] || {};
         // "unknown" means the gateway call may have succeeded but its response
         // was lost. Never resend automatically: that would create duplicates.
-        const attemptAt = row.last_attempt_key === key && row.last_attempt_at
+        const rowAttemptAt = row.last_attempt_key === key && row.last_attempt_at
           ? Date.parse(String(row.last_attempt_at).replace(" ", "T") + (String(row.last_attempt_at).endsWith("Z") ? "" : "Z"))
           : NaN;
+        const attemptAt = previous.pendingAt ? Date.parse(previous.pendingAt) : rowAttemptAt;
         const stalePending = previous.wa === "pending" && Number.isFinite(attemptAt) && nowMs - attemptAt >= 4 * 60 * 1000;
         // A pending send is already claimed. Never claim or send it a second
         // time; once its claim window expires, persist unknown for manual review.
@@ -310,7 +311,11 @@ export async function runPrayerRemindersCron(env, { sendWaFn, nowMs = Date.now()
         const message = prayer.icon + " Waktu Sholat " + prayer.label + "\n\nAssalamu'alaikum " + row.name + ". Waktu " + prayer.label + " telah tiba.\n\n📍 Lokasi: " + row.latitude + ", " + row.longitude + "\n🕒 Jadwal: " + hour + ":" + minute + " (" + row.timezone.replace("Asia/", "") + ")\n\nMari tunaikan sholat tepat waktu. Semoga Allah menerima ibadah kita.";
         const errors = [];
         const deliveries = [];
-        if (current.wa === false || current.wa === "retryable") { current.wa = "pending"; deliveries.push(["WhatsApp", () => sendWaFn(row.phone, message)]); }
+        if (current.wa === false || current.wa === "retryable") {
+          current.wa = "pending";
+          current.pendingAt = new Date(nowMs).toISOString();
+          deliveries.push(["WhatsApp", () => sendWaFn(row.phone, message)]);
+        }
         // Persist the in-flight marker before contacting external gateways.
         // A Worker crash after gateway acceptance will remain "unknown"/pending
         // rather than being blindly resent on the next Cron execution.
@@ -346,6 +351,7 @@ export async function runPrayerRemindersCron(env, { sendWaFn, nowMs = Date.now()
             errors.push(channel + ": " + String(reason?.message || reason).slice(0, 180));
           }
         }
+        delete current.pendingAt;
         todayState[prayer.key] = current;
         delivery[dateInfo.date] = todayState;
         await env.DB.prepare("UPDATE prayer_reminders SET sent_json=?,last_status=?,last_error=?,updated_at=datetime('now') WHERE id=?")
