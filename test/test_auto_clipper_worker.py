@@ -194,9 +194,6 @@ class LeaseSafetyTests(unittest.TestCase):
             WORKER.ACTIVE_LEASE_LOST_EVENT = previous_event
 
 
-if __name__ == "__main__":
-    unittest.main()
-
     def test_gemini_diagnostics_only_accept_models_supporting_generate_content(self):
         models = [
             {"name": "models/gemini-main", "supportedGenerationMethods": ["embedContent"]},
@@ -215,3 +212,7 @@ if __name__ == "__main__":
         payload = __import__("json").loads(request.call_args.args[2].decode())
         self.assertEqual(len(payload["error"]), 900)
         self.assertTrue(payload["error"].startswith("yt-dlp failed: "))
+
+
+if __name__ == "__main__":
+    unittest.main()
