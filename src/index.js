@@ -1490,10 +1490,20 @@ async function sendWaText(env, toPhone, text, { detailed = false } = {}) {
         "Content-Type": "application/json",
         "x-gateway-secret": waConfig.secret || "multimedia-wa-secret-2026"
       },
-      body: JSON.stringify({ to: clean, text: String(text) }),
+      body: JSON.stringify({ to: clean, text: String(text), ...(detailed ? { noRetry: true } : {}) }),
       signal: AbortSignal.timeout(18000)
     });
-    if (res.ok) return detailed ? { status: "sent" } : true;
+    if (res.ok) {
+      if (!detailed) return true;
+      let payload = null;
+      try { payload = await res.json(); } catch {}
+      return {
+        status: "sent",
+        messageId: payload?.messageId || null,
+        session: payload?.session || null,
+        to: payload?.to || null
+      };
+    }
     const message = `WhatsApp Gateway HTTP ${res.status}`;
     return detailed ? { status: classifyPrayerWaHttpStatus(res.status), message } : false;
   } catch (e) {
