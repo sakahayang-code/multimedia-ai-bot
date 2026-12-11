@@ -379,9 +379,15 @@ export async function handleAutoClipperAgentRoute(request, env, url) {
     const body = await request.json().catch(() => null);
     const id = String(body?.jobId || "");
     if (!/^[0-9a-f-]{36}$/i.test(id)) return json({ ok: false, error: "jobId tidak valid." }, 400);
+    const now = Date.now();
     const result = await env.DB.prepare(
-      "UPDATE auto_clipper_jobs SET updated_at=? WHERE id=? AND status='processing'"
-    ).bind(Date.now(), id).run();
+      "UPDATE auto_clipper_jobs SET updated_at=? WHERE id=? AND status='processing' AND updated_at>=?"
+    ).bind(now, id, now - JOB_HEARTBEAT_TIMEOUT_MS).run();
+    if (!result.meta?.changes) {
+      await env.DB.prepare(
+        "UPDATE auto_clipper_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND status='processing' AND updated_at<?"
+      ).bind("Worker Termux tidak mengirim heartbeat selama lebih dari 2 menit. Pekerjaan dihentikan untuk mencegah upload hasil kedaluwarsa.", now, id, now - JOB_HEARTBEAT_TIMEOUT_MS).run();
+    }
     return json({ ok: true, renewed: Boolean(result.meta?.changes) });
   }
 
@@ -405,11 +411,22 @@ export async function handleAutoClipperAgentRoute(request, env, url) {
     const file = form.get("video");
     if (!/^[0-9a-f-]{36}$/i.test(jobId) || !(file instanceof File)) return json({ ok: false, error: "jobId atau file video tidak valid." }, 400);
     if (file.size < 1 || file.size > 48 * 1024 * 1024) return json({ ok: false, error: "Ukuran klip harus 1–48 MB." }, 413);
-    const row = await env.DB.prepare("SELECT chat_id,status FROM auto_clipper_jobs WHERE id=?").bind(jobId).first();
+    const now = Date.now();
+    const row = await env.DB.prepare("SELECT chat_id,status,updated_at FROM auto_clipper_jobs WHERE id=?").bind(jobId).first();
     if (!row || row.status !== "processing") return json({ ok: false, error: "Pekerjaan tidak ditemukan atau tidak sedang diproses." }, 404);
+    // Atomically renew only a still-live lease before sending. A stale worker cannot
+    // revive an expired job or deliver a clip after /clipstatus has marked it failed.
+    const lease = await env.DB.prepare(
+      "UPDATE auto_clipper_jobs SET updated_at=? WHERE id=? AND status='processing' AND updated_at>=?"
+    ).bind(now, jobId, now - JOB_HEARTBEAT_TIMEOUT_MS).run();
+    if (!lease.meta?.changes) {
+      await env.DB.prepare(
+        "UPDATE auto_clipper_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND status='processing' AND updated_at<?"
+      ).bind("Lease pekerjaan kedaluwarsa sebelum klip dikirim. Silakan gunakan /clipretry.", now, jobId, now - JOB_HEARTBEAT_TIMEOUT_MS).run();
+      return json({ ok: false, error: "Lease pekerjaan sudah kedaluwarsa; klip tidak dikirim." }, 409);
+    }
     try {
       await sendVideo(env, row.chat_id, { bytes: await file.arrayBuffer(), filename: String(file.name || "auto-clip.mp4"), mimeType: "video/mp4" }, caption);
-      await env.DB.prepare("UPDATE auto_clipper_jobs SET updated_at=? WHERE id=?").bind(Date.now(), jobId).run();
       return json({ ok: true, sent: true });
     } catch (error) {
       return json({ ok: false, error: "Gagal mengirim video ke Telegram: " + String(error?.message || error).slice(0, 180) }, 502);
@@ -420,8 +437,15 @@ export async function handleAutoClipperAgentRoute(request, env, url) {
     const body = await request.json().catch(() => null);
     const id = String(body?.jobId || "");
     if (!/^[0-9a-f-]{36}$/i.test(id)) return json({ ok: false, error: "jobId tidak valid." }, 400);
-    const result = await env.DB.prepare("UPDATE auto_clipper_jobs SET status='completed',updated_at=? WHERE id=? AND status='processing'")
-      .bind(Date.now(), id).run();
+    const now = Date.now();
+    const result = await env.DB.prepare(
+      "UPDATE auto_clipper_jobs SET status='completed',updated_at=? WHERE id=? AND status='processing' AND updated_at>=?"
+    ).bind(now, id, now - JOB_HEARTBEAT_TIMEOUT_MS).run();
+    if (!result.meta?.changes) {
+      await env.DB.prepare(
+        "UPDATE auto_clipper_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND status='processing' AND updated_at<?"
+      ).bind("Lease pekerjaan kedaluwarsa sebelum proses selesai. Silakan gunakan /clipretry.", now, id, now - JOB_HEARTBEAT_TIMEOUT_MS).run();
+    }
     return json({ ok: true, completed: Boolean(result.meta?.changes) });
   }
 
@@ -429,11 +453,13 @@ export async function handleAutoClipperAgentRoute(request, env, url) {
     const body = await request.json().catch(() => null);
     const id = String(body?.jobId || "");
     if (!/^[0-9a-f-]{36}$/i.test(id)) return json({ ok: false, error: "jobId tidak valid." }, 400);
-    await env.DB.prepare("UPDATE auto_clipper_jobs SET status='failed',error=?,updated_at=? WHERE id=?")
+    const row = await env.DB.prepare("SELECT chat_id FROM auto_clipper_jobs WHERE id=? AND status='processing'").bind(id).first();
+    const result = await env.DB.prepare("UPDATE auto_clipper_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND status='processing'")
       .bind(String(body?.error || "Pemrosesan gagal").slice(0, 500), Date.now(), id).run();
-    const row = await env.DB.prepare("SELECT chat_id FROM auto_clipper_jobs WHERE id=?").bind(id).first();
-    if (row?.chat_id) await sendText(env, row.chat_id, "⚠️ AI Auto Clipper gagal memproses video. Silakan coba lagi atau periksa koneksi mesin Termux.");
-    return json({ ok: true });
+    if (result.meta?.changes && row?.chat_id) {
+      await sendText(env, row.chat_id, "⚠️ AI Auto Clipper gagal memproses video. Silakan coba lagi atau periksa koneksi mesin Termux.");
+    }
+    return json({ ok: true, failed: Boolean(result.meta?.changes) });
   }
   return json({ ok: false, error: "Not found" }, 404);
 }

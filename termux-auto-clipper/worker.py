@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Termux worker for Multimedia AI Bot Auto Clipper. Uses Gemini audio understanding + FFmpeg."""
-import base64, json, os, re, shutil, subprocess, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import base64, json, os, re, shutil, signal, subprocess, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
 WORKER_URL = os.environ.get("CLIPPER_WORKER_URL", "").rstrip("/")
 AGENT_TOKEN = os.environ.get("CLIPPER_AGENT_TOKEN", "")
@@ -16,20 +16,50 @@ SEGMENT_SECONDS = 8 * 60
 SEGMENT_OVERLAP_SECONDS = 5
 MIN_SEGMENT_TAIL_SECONDS = 15
 HEARTBEAT_SECONDS = 20
+# Set while a job is active; subprocesses poll it so lost leases stop expensive work.
+ACTIVE_LEASE_LOST_EVENT = None
 
 def run(args, timeout=3600):
-    """Run a subprocess and preserve actionable stderr when a media command fails."""
-    try:
-        return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout, errors="replace")
-    except subprocess.CalledProcessError as error:
-        detail = (error.stderr or error.stdout or "").strip()
+    """Run a subprocess, stopping promptly if the Cloudflare processing lease is lost."""
+    command = os.path.basename(str(args[0])) if args else "proses"
+    if ACTIVE_LEASE_LOST_EVENT is not None and ACTIVE_LEASE_LOST_EVENT.is_set():
+        raise RuntimeError("Lease pekerjaan hilang; proses dihentikan agar tidak mengunggah hasil kedaluwarsa.")
+    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+    started = time.monotonic()
+    while True:
+        if ACTIVE_LEASE_LOST_EVENT is not None and ACTIVE_LEASE_LOST_EVENT.is_set():
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate()
+            raise RuntimeError("Lease pekerjaan hilang; proses dihentikan agar tidak mengunggah hasil kedaluwarsa.")
+        remaining = timeout - (time.monotonic() - started)
+        if remaining <= 0:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate()
+            raise RuntimeError(f"{command} melewati batas waktu {timeout} detik.")
+        try:
+            stdout, stderr = process.communicate(timeout=min(1, remaining))
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    if process.returncode:
+        detail = (stderr or stdout or "").strip()
         if len(detail) > 1800:
             detail = detail[-1800:]
-        command = os.path.basename(str(args[0])) if args else "proses"
-        raise RuntimeError(f"{command} gagal (exit {error.returncode}). Detail: {detail or 'tidak ada keluaran diagnostik'}") from None
-    except subprocess.TimeoutExpired:
-        command = os.path.basename(str(args[0])) if args else "proses"
-        raise RuntimeError(f"{command} melewati batas waktu {timeout} detik.") from None
+        raise RuntimeError(f"{command} gagal (exit {process.returncode}). Detail: {detail or 'tidak ada keluaran diagnostik'}")
+    return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
 
 MAX_HTTP_RETRIES = 3
 RETRYABLE_HTTP_STATUS = {408, 429, 500, 502, 503, 504}
@@ -277,6 +307,7 @@ def analyze_with_gemini(video, duration, folder):
     os.makedirs(segment_dir, exist_ok=True)
 
     for segment_index, offset in enumerate(segment_window_starts(duration), 1):
+        assert_lease_active()
         audio = os.path.join(segment_dir, f"segment-{segment_index:03}.mp3")
         requested_duration = min(SEGMENT_SECONDS, duration - offset)
         run([
@@ -489,20 +520,30 @@ def heartbeat_job(job_id):
         "POST",
         payload,
         {"Authorization": "Bearer " + AGENT_TOKEN, "Content-Type": "application/json"},
-        timeout=30,
+        timeout=10,
     )
     if not result.get("renewed"):
-        raise RuntimeError("Lease pekerjaan tidak dapat diperpanjang; status mungkin sudah berubah.")
+        raise RuntimeError("Server memastikan lease pekerjaan sudah tidak aktif.")
 
 
-def heartbeat_loop(job_id, stop_event):
-    """Renew the processing lease independently of long Gemini/FFmpeg operations."""
+def heartbeat_loop(job_id, stop_event, lease_lost_event):
+    """Renew the lease; fail closed if renewal cannot be confirmed."""
     while not stop_event.is_set():
         try:
             heartbeat_job(job_id)
         except Exception as error:
-            print(f"Heartbeat job {str(job_id)[:8]} gagal: {error}")
+            lease_lost_event.set()
+            print(
+                f"Lease job {str(job_id)[:8]} tidak dapat dipastikan; "
+                f"proses akan dihentikan dan file recovery dipertahankan: {error}"
+            )
+            return
         stop_event.wait(HEARTBEAT_SECONDS)
+
+
+def assert_lease_active():
+    if ACTIVE_LEASE_LOST_EVENT is not None and ACTIVE_LEASE_LOST_EVENT.is_set():
+        raise RuntimeError("Lease pekerjaan hilang atau heartbeat gagal; hasil tidak akan diunggah.")
 
 
 def report_failure(job_id, error):
@@ -523,8 +564,10 @@ def process(job):
         for index, clip in enumerate(clips, 1):
             print(f"[TAHAP 4/5] Merender klip {index}/{len(clips)}...")
             output = render_clip(source, clip, index, folder)
+            assert_lease_active()
             print(f"[TAHAP 4/5] Mengunggah klip {index}/{len(clips)} ke Cloudflare...")
             upload_clip(job["id"], output, clip["title"], clip["reason"])
+        assert_lease_active()
         print("[TAHAP 5/5] Menandai job selesai di Cloudflare...")
         finish_job(job["id"])
         shutil.rmtree(folder, ignore_errors=True)
@@ -577,6 +620,7 @@ def cleanup_completed_job_folders():
 
 
 def main():
+    global ACTIVE_LEASE_LOST_EVENT
     missing = [name for name, value in [("CLIPPER_WORKER_URL",WORKER_URL),("CLIPPER_AGENT_TOKEN",AGENT_TOKEN),("GEMINI_API_KEY",GEMINI_KEY)] if not value]
     if missing:
         raise SystemExit("Konfigurasi belum lengkap: " + ", ".join(missing))
@@ -592,9 +636,11 @@ def main():
             if job:
                 print("Memproses job", job["id"], job["sourceType"])
                 stop_heartbeat = threading.Event()
+                lease_lost = threading.Event()
+                ACTIVE_LEASE_LOST_EVENT = lease_lost
                 heartbeat = threading.Thread(
                     target=heartbeat_loop,
-                    args=(job["id"], stop_heartbeat),
+                    args=(job["id"], stop_heartbeat, lease_lost),
                     name=f"clipper-heartbeat-{str(job['id'])[:8]}",
                     daemon=True,
                 )
@@ -607,7 +653,8 @@ def main():
                     except Exception as report_error: print("Gagal melaporkan error:", report_error)
                 finally:
                     stop_heartbeat.set()
-                    heartbeat.join(timeout=2)
+                    heartbeat.join(timeout=12)
+                    ACTIVE_LEASE_LOST_EVENT = None
             else:
                 time.sleep(POLL_SECONDS)
         except KeyboardInterrupt:
