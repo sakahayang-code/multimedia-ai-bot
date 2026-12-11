@@ -25,7 +25,7 @@ async function getGatewayConfig(env) {
     for (const r of results || []) map[r.key] = r.value;
     return {
       url: String(map.wa_gateway_url || "").trim().replace(/\/+$/, ""),
-      secret: String(map.wa_gateway_secret || "").trim()
+      secret: String(map.wa_gateway_secret || env.WA_GATEWAY_SECRET || "").trim()
     };
   } catch {
     return { url: "", secret: "" };
