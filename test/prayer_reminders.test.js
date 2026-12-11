@@ -234,10 +234,11 @@ test("Cron converts stale pending sends to unknown and does not resend them", as
   const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
   const env = makePrayerCronEnv();
   env.DB.row.sent_json = JSON.stringify({
-    "2026-12-09": { Fajr: { wa: "pending" } }
+    "2026-12-09": { Fajr: { wa: "pending", pendingAt: "2026-12-08T21:25:00.000Z" } }
   });
-  env.DB.row.last_attempt_key = "2026-12-09:Fajr";
-  env.DB.row.last_attempt_at = "2026-12-08 21:25:00";
+  // The row-level claim now belongs to another prayer; pendingAt is per-prayer.
+  env.DB.row.last_attempt_key = "2026-12-09:Dhuhr";
+  env.DB.row.last_attempt_at = "2026-12-08 21:29:00";
   const nowMs = Date.parse("2026-12-08T21:30:00.000Z");
   let waCalls = 0;
   const result = await runPrayerRemindersCron(env, {
@@ -256,7 +257,7 @@ test("Cron leaves a recent pending WhatsApp send untouched and never reclaims it
   const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
   const env = makePrayerCronEnv();
   env.DB.row.sent_json = JSON.stringify({
-    "2026-12-09": { Fajr: { wa: "pending" } }
+    "2026-12-09": { Fajr: { wa: "pending", pendingAt: "2026-12-08T21:29:00.000Z" } }
   });
   env.DB.row.last_attempt_key = "2026-12-09:Fajr";
   env.DB.row.last_attempt_at = "2026-12-08 21:29:00";
