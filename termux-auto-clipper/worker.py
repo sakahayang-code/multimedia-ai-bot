@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Termux worker for Multimedia AI Bot Auto Clipper. Uses Gemini audio understanding + FFmpeg."""
-import base64, json, os, re, shutil, subprocess, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import base64, json, os, re, shutil, signal, subprocess, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
 WORKER_URL = os.environ.get("CLIPPER_WORKER_URL", "").rstrip("/")
 AGENT_TOKEN = os.environ.get("CLIPPER_AGENT_TOKEN", "")
@@ -24,20 +24,29 @@ def run(args, timeout=3600):
     command = os.path.basename(str(args[0])) if args else "proses"
     if ACTIVE_LEASE_LOST_EVENT is not None and ACTIVE_LEASE_LOST_EVENT.is_set():
         raise RuntimeError("Lease pekerjaan hilang; proses dihentikan agar tidak mengunggah hasil kedaluwarsa.")
-    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
     started = time.monotonic()
     while True:
         if ACTIVE_LEASE_LOST_EVENT is not None and ACTIVE_LEASE_LOST_EVENT.is_set():
-            process.terminate()
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
             try:
                 process.communicate(timeout=5)
             except subprocess.TimeoutExpired:
-                process.kill()
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 process.communicate()
             raise RuntimeError("Lease pekerjaan hilang; proses dihentikan agar tidak mengunggah hasil kedaluwarsa.")
         remaining = timeout - (time.monotonic() - started)
         if remaining <= 0:
-            process.kill()
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             process.communicate()
             raise RuntimeError(f"{command} melewati batas waktu {timeout} detik.")
         try:
