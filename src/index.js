@@ -9717,7 +9717,7 @@ async function handleCallbackQuery(env, query) {
       "🔐 *Kredensial Login Dashboard Web Admin*\n\n" +
       `🌐 *URL Dashboard:* ${urls.baseUrl}\n` +
       "👤 *Nama Pengguna:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
-      `🔑 *Sandi Aktif:* \`${urls.pass}\`\n` +
+      "• Sandi tidak ditampilkan di chat demi keamanan.\n" +
       `📌 *Sumber Sandi:* ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret/Fallback)"}\n\n` +
       "Perintah Pengaturan Sandi:\n" +
       "• /setpass <sandi_baru> : Ubah sandi dashboard langsung\n" +
@@ -15113,12 +15113,10 @@ async function handleMessage(env, message) {
       ON CONFLICT(key) DO UPDATE SET value='awaiting_admin_password'
     `).bind(`admin_state_${userId}`).run();
 
-    const currentPass = await getActiveAdminPassword(env);
     const isCustom = await hasCustomAdminPassword(env);
 
     await sendText(env, chatId,
       "🔐 *Pengaturan Sandi Dashboard Admin*\n\n" +
-      `• Sandi saat ini: \`${currentPass}\`\n` +
       `• Sumber: ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret/Fallback)"}\n\n` +
       "Silakan kirimkan sandi baru untuk akun administrator (minimal 12 karakter).\n\n" +
       "Tips:\n" +
@@ -15145,7 +15143,7 @@ async function handleMessage(env, message) {
       "🔑 *Kredensial Login Dashboard Web Admin*\n\n" +
       `🌐 *URL Dashboard:* ${urls.baseUrl}\n` +
       "👤 *Nama Pengguna:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
-      `🔑 *Sandi Aktif:* \`${urls.pass}\`\n` +
+      "• Sandi tidak ditampilkan di chat demi keamanan.\n" +
       `📌 *Sumber Sandi:* ${isCustom ? "Kustom (Database D1)" : "Default (Cloudflare Secret/Fallback)"}\n\n` +
       "Perintah bantuan:\n" +
       "• /setpass <sandi> : Ubah sandi dashboard web\n" +
@@ -15219,7 +15217,7 @@ async function handleMessage(env, message) {
     const urls = await getAdminDashboardUrls(env);
     await sendText(env, chatId,
       "✅ Sandi administrator kustom telah dihapus dari database D1.\n\n" +
-      `Bot kembali menggunakan sandi default: \`${urls.pass}\``,
+      "• Sandi tidak ditampilkan di chat demi keamanan.\n" +
       {
         reply_markup: {
           inline_keyboard: [
@@ -15274,7 +15272,7 @@ async function handleMessage(env, message) {
         `🌐 *Tautan Dashboard Web Admin:*\n${urls.baseUrl}\n\n` +
         "🔑 *Kredensial Login Dashboard:*\n" +
         "• *Nama Pengguna:* `Multimediatama Ai Bot` (Otomatis terisi)\n" +
-        `• *Sandi:* \`${urls.pass}\`\n` +
+      "• Sandi tidak ditampilkan di chat demi keamanan.\n" +
         `• *Sumber Sandi:* ${isCustomPass ? "Kustom (Database D1)" : "Default (Cloudflare/Fallback)"}\n\n` +
         "Perintah Pengaturan Bot:\n" +
         "• /getpass : Cek kredensial login dashboard web\n" +
@@ -17695,14 +17693,14 @@ async function resetKey() {
 async function loadPassword() {
   try {
     const p = await api("/admin/api/password");
-    document.getElementById("passStatus").textContent = p.isCustom ? "Kustom (Database D1)" : (p.hasSecret ? "Default (Cloudflare Secret)" : "Default (Muhdir@1200723476)");
+    document.getElementById("passStatus").textContent = p.isCustom ? "Kustom (Database D1)" : (p.hasSecret ? "Default (Cloudflare Secret)" : "Belum dikonfigurasi");
   } catch(e) {}
 }
 
 async function savePassword() {
   const p = document.getElementById("newPassword").value.trim();
   const msg = document.getElementById("passMsg");
-  if (!p || p.length < 4) { msg.textContent = "Sandi minimal 4 karakter."; return; }
+  if (!p || p.length < 12) { msg.textContent = "Sandi minimal 12 karakter."; return; }
   msg.textContent = "Menyimpan sandi baru...";
   try {
     await api("/admin/api/password", { method: "POST", body: JSON.stringify({ password: p }) });
