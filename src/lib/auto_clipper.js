@@ -167,13 +167,17 @@ export async function handleAutoClipperTelegramWebhook(request, env) {
       "• /clipstatus — lihat 5 pekerjaan terakhir.\n" +
       "• /clipmenu — perbarui menu perintah Telegram (khusus admin).\n" +
       "• /clipretry ID — antrekan ulang pekerjaan yang gagal.\n" +
-      "• /clipcancel ID — batalkan pekerjaan yang masih menunggu.\n\n" +
+      "• /clipcancel ID — batalkan pekerjaan yang masih menunggu.\n" +
+      "• /clipdelete ID — hapus pekerjaan dari riwayat Anda.\n\n" +
       "Gunakan ID minimal 8 karakter dari /clipstatus. Pekerjaan yang sudah diproses tidak dapat dibatalkan. Worker Termux harus aktif agar antrean diproses."
     );
     return json({ ok: true, autoClipper: true, command: "cliphelp" });
   }
 
   if (/^\/clipstatus(?:@\w+)?(?:\s|$)/i.test(text)) {
+    await env.DB.prepare(
+      "UPDATE auto_clipper_jobs SET status='failed',error=?,updated_at=? WHERE status='processing' AND updated_at<?"
+    ).bind("Worker Termux tidak mengirim heartbeat selama lebih dari 2 menit. Periksa Termux, lalu gunakan /clipretry jika ingin mencoba ulang.", Date.now(), Date.now() - JOB_HEARTBEAT_TIMEOUT_MS).run();
     const result = await env.DB.prepare(
       "SELECT id,status,error FROM auto_clipper_jobs WHERE user_id=? AND chat_id=? ORDER BY created_at DESC LIMIT 5"
     ).bind(String(userId), String(chatId)).all();
