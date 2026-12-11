@@ -282,10 +282,18 @@ export async function runPrayerRemindersCron(env, { sendWaFn, nowMs = Date.now()
           ? Date.parse(String(row.last_attempt_at).replace(" ", "T") + (String(row.last_attempt_at).endsWith("Z") ? "" : "Z"))
           : NaN;
         const stalePending = previous.wa === "pending" && Number.isFinite(attemptAt) && nowMs - attemptAt >= 4 * 60 * 1000;
-        // A pending send that outlives the claim window is ambiguous: mark it
-        // unknown for manual reconciliation, never resend it automatically.
-        const previousWa = stalePending ? "unknown" : previous.wa;
-        const current = { ...previous, wa: previousWa === true ? true : (["unknown", "pending", "skipped", "rejected"].includes(previousWa) ? previousWa : (previousWa === "retryable" ? "retryable" : false)) };
+        // A pending send is already claimed. Never claim or send it a second
+        // time; once its claim window expires, persist unknown for manual review.
+        if (previous.wa === "pending") {
+          if (stalePending) {
+            todayState[prayer.key] = { ...previous, wa: "unknown" };
+            delivery[dateInfo.date] = todayState;
+            await env.DB.prepare("UPDATE prayer_reminders SET sent_json=?,last_status=?,last_error=?,updated_at=datetime('now') WHERE id=?")
+              .bind(JSON.stringify(delivery), "partial/unknown " + prayer.label, "WhatsApp: pending melewati batas 4 menit; perlu pemeriksaan manual", row.id).run();
+          }
+          continue;
+        }
+        const current = { ...previous, wa: previous.wa === true ? true : (["unknown", "skipped", "rejected"].includes(previous.wa) ? previous.wa : (previous.wa === "retryable" ? "retryable" : false)) };
         if ([true, "skipped"].includes(current.wa)) continue;
         if (!isPrayerReminderDue(dateInfo.minute, timings[prayer.key])) {
           todayState[prayer.key] = getLatePrayerDeliveryState(current);
