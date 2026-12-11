@@ -245,7 +245,28 @@ test("Cron converts stale pending sends to unknown and does not resend them", as
   });
   const saved = JSON.parse(env.DB.row.sent_json)["2026-12-09"].Fajr;
   assert.equal(waCalls, 0);
-  assert.equal(result.attempted, 1);
+  assert.equal(result.attempted, 0);
+  assert.equal(result.sent, 0);
+  assert.equal(result.failed, 0);
   assert.equal(saved.wa, "unknown");
   assert.equal(env.DB.row.last_status, "partial/unknown Subuh");
+});
+
+test("Cron leaves a recent pending WhatsApp send untouched and never reclaims it", async () => {
+  const { runPrayerRemindersCron } = await import("../src/lib/prayer_reminders.js");
+  const env = makePrayerCronEnv();
+  env.DB.row.sent_json = JSON.stringify({
+    "2026-12-09": { Fajr: { wa: "pending" } }
+  });
+  env.DB.row.last_attempt_key = "2026-12-09:Fajr";
+  env.DB.row.last_attempt_at = "2026-12-08 21:29:00";
+  const nowMs = Date.parse("2026-12-08T21:30:00.000Z");
+  let waCalls = 0;
+  const result = await runPrayerRemindersCron(env, {
+    sendWaFn: async () => { waCalls++; return true; }, nowMs
+  });
+  const saved = JSON.parse(env.DB.row.sent_json)["2026-12-09"].Fajr;
+  assert.equal(waCalls, 0);
+  assert.equal(result.attempted, 0);
+  assert.equal(saved.wa, "pending");
 });
