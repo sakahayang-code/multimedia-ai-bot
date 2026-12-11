@@ -4,11 +4,9 @@ on:
   pull_request:
     branches:
       - main
-      - feat/automatic-prayer-reminders
   push:
     branches:
       - main
-      - feat/automatic-prayer-reminders
 
 permissions:
   contents: read
@@ -21,7 +19,7 @@ jobs:
   test:
     name: Run automated tests
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -31,21 +29,35 @@ jobs:
         with:
           node-version: 22
 
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
       - name: Install dependencies
         run: npm install --ignore-scripts --no-audit --no-fund
 
-      - name: Run test suite
+      - name: Run Node.js regression suite
         run: npm test
+
+      - name: Smoke-test Cloudflare Worker module imports
+        run: node --input-type=module -e 'await import("./src/index.js")'
 
       - name: Check JavaScript syntax across repository
         run: |
           find src local-agent whatsapp-gateway test -type f -name '*.js' -print0 | xargs -0 -r -n1 node --check
 
-      - name: Validate Termux shell installer syntax
-        run: bash -n termux-auto-clipper/install.sh
+      - name: Validate every shell script and the runit service entrypoint
+        run: |
+          find . -type f -name '*.sh' -not -path './.git/*' -print0 | xargs -0 -r -n1 bash -n
+          bash -n termux-updater/service/run
 
-      - name: Validate Python worker and diagnostics syntax
-        run: python -m py_compile termux-auto-clipper/worker.py termux-auto-clipper/diagnose.py test/test_auto_clipper_worker.py
+      - name: Compile all Python source and test files
+        run: |
+          find . -type f -name '*.py' -not -path './.git/*' -not -path '*/__pycache__/*' -print0 | xargs -0 -r python -m py_compile
 
-      - name: Test long-video segmentation helpers
-        run: python -m unittest discover -s test -p 'test_auto_clipper_worker.py'
+      - name: Run Auto Clipper Python regression tests
+        run: python -m unittest discover -s termux-auto-clipper/tests -p 'test_*.py' -v
+
+      - name: Run shared Python worker regression tests
+        run: python -m unittest discover -s test -p 'test_auto_clipper_worker.py' -v
