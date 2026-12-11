@@ -379,9 +379,15 @@ export async function handleAutoClipperAgentRoute(request, env, url) {
     const body = await request.json().catch(() => null);
     const id = String(body?.jobId || "");
     if (!/^[0-9a-f-]{36}$/i.test(id)) return json({ ok: false, error: "jobId tidak valid." }, 400);
+    const now = Date.now();
     const result = await env.DB.prepare(
-      "UPDATE auto_clipper_jobs SET updated_at=? WHERE id=? AND status='processing'"
-    ).bind(Date.now(), id).run();
+      "UPDATE auto_clipper_jobs SET updated_at=? WHERE id=? AND status='processing' AND updated_at>=?"
+    ).bind(now, id, now - JOB_HEARTBEAT_TIMEOUT_MS).run();
+    if (!result.meta?.changes) {
+      await env.DB.prepare(
+        "UPDATE auto_clipper_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND status='processing' AND updated_at<?"
+      ).bind("Worker Termux tidak mengirim heartbeat selama lebih dari 2 menit. Pekerjaan dihentikan untuk mencegah upload hasil kedaluwarsa.", now, id, now - JOB_HEARTBEAT_TIMEOUT_MS).run();
+    }
     return json({ ok: true, renewed: Boolean(result.meta?.changes) });
   }
 
@@ -431,8 +437,15 @@ export async function handleAutoClipperAgentRoute(request, env, url) {
     const body = await request.json().catch(() => null);
     const id = String(body?.jobId || "");
     if (!/^[0-9a-f-]{36}$/i.test(id)) return json({ ok: false, error: "jobId tidak valid." }, 400);
-    const result = await env.DB.prepare("UPDATE auto_clipper_jobs SET status='completed',updated_at=? WHERE id=? AND status='processing'")
-      .bind(Date.now(), id).run();
+    const now = Date.now();
+    const result = await env.DB.prepare(
+      "UPDATE auto_clipper_jobs SET status='completed',updated_at=? WHERE id=? AND status='processing' AND updated_at>=?"
+    ).bind(now, id, now - JOB_HEARTBEAT_TIMEOUT_MS).run();
+    if (!result.meta?.changes) {
+      await env.DB.prepare(
+        "UPDATE auto_clipper_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND status='processing' AND updated_at<?"
+      ).bind("Lease pekerjaan kedaluwarsa sebelum proses selesai. Silakan gunakan /clipretry.", now, id, now - JOB_HEARTBEAT_TIMEOUT_MS).run();
+    }
     return json({ ok: true, completed: Boolean(result.meta?.changes) });
   }
 
