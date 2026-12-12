@@ -272,27 +272,93 @@ def download_source(job, folder):
             ["--extractor-args", "youtube:player_client=android",
              "-f", "b[height<=720]/b"],
         ]
+        def is_youtube_access_challenge(error):
+            message = str(error).lower()
+            return any(marker in message for marker in (
+                "sign in to confirm", "not a bot", "confirm you're not a bot",
+                "confirm you are not a bot", "cookies are required",
+                "login required", "http 403", "forbidden",
+            ))
+
+        # YouTube may require an authenticated session after detecting automated
+        # traffic. Keep cookies outside the repository and supply their path only
+        # through the Termux environment variable YTDLP_COOKIES_FILE.
+        cookies_file = os.path.expanduser(
+            os.environ.get("YTDLP_COOKIES_FILE", "").strip()
+        )
         last_error = None
+        cookies_mode = False
         for attempt, options in enumerate(strategies, 1):
+            command = common + (["--cookies", cookies_file] if cookies_mode else [])
             try:
-                run(common + options + [job["sourceValue"]], timeout=1800)
+                run(command + options + [job["sourceValue"]], timeout=1800)
                 last_error = None
                 break
             except RuntimeError as error:
                 last_error = error
-                message = str(error).lower()
-                if "403" not in message and "forbidden" not in message:
-                    raise
-                if attempt < len(strategies):
+                if is_youtube_access_challenge(error):
+                    if not cookies_mode:
+                        if not cookies_file:
+                            raise RuntimeError(
+                                "YouTube meminta verifikasi anti-bot untuk mengunduh video ini. "
+                                "Worker belum dikonfigurasi dengan cookies. Ekspor cookies "
+                                "YouTube milik Anda ke file lokal di Termux, lalu atur "
+                                "YTDLP_COOKIES_FILE ke path file tersebut dan jalankan ulang "
+                                "pekerjaan. Jangan unggah atau membagikan file cookies; "
+                                "jangan simpan di GitHub. Detail: " + str(error)
+                            ) from None
+                        if not os.path.isfile(cookies_file) or not os.access(cookies_file, os.R_OK):
+                            raise RuntimeError(
+                                "YTDLP_COOKIES_FILE sudah diatur tetapi file tidak ditemukan "
+                                "atau tidak dapat dibaca. Periksa path dan izin file cookies "
+                                "di Termux. File harus tetap privat. Path: " + cookies_file
+                            ) from None
+                        cookies_mode = True
+                        print(
+                            "YouTube meminta verifikasi anti-bot; mencoba ulang "
+                            "menggunakan cookies lokal yang dikonfigurasi."
+                        )
+                        # Retry this same format strategy with the authenticated session.
+                        try:
+                            run(
+                                common + ["--cookies", cookies_file] + options
+                                + [job["sourceValue"]],
+                                timeout=1800,
+                            )
+                            last_error = None
+                            break
+                        except RuntimeError as cookie_error:
+                            last_error = cookie_error
+                            if not is_youtube_access_challenge(cookie_error):
+                                raise
+                            print(
+                                "Cookies belum melewati verifikasi YouTube; "
+                                f"mencoba strategi format berikutnya ({attempt + 1}/{len(strategies)})."
+                            )
+                    elif attempt < len(strategies):
+                        print(
+                            "YouTube masih menolak sesi cookies; "
+                            f"mencoba strategi format berikutnya ({attempt + 1}/{len(strategies)})."
+                        )
+                elif ("403" in str(error).lower() or "forbidden" in str(error).lower()) and attempt < len(strategies):
                     print(
                         f"YouTube menolak unduhan (HTTP 403); "
                         f"mencoba metode alternatif {attempt + 1}/{len(strategies)}."
                     )
+                else:
+                    raise
         if last_error is not None:
+            if cookies_mode:
+                raise RuntimeError(
+                    "YouTube tetap menolak unduhan setelah mencoba 3 strategi dengan cookies. "
+                    "Perbarui yt-dlp dan ekspor ulang cookies dari sesi YouTube yang masih aktif. "
+                    "Pastikan akun tersebut memang dapat menonton video ini. Detail: "
+                    + str(last_error)
+                ) from None
             raise RuntimeError(
-                "YouTube tetap menolak unduhan (HTTP 403) setelah 3 metode. "
-                "Perbarui yt-dlp dan coba tautan lain; beberapa video memerlukan "
-                "akses/cookie akun atau dibatasi oleh YouTube. Detail: " + str(last_error)
+                "YouTube tetap menolak unduhan setelah 3 metode. Perbarui yt-dlp dan "
+                "coba tautan lain; video mungkin dibatasi oleh YouTube. Detail: "
+                + str(last_error)
             ) from None
     elif job["sourceType"] == "telegram_file":
         if not TELEGRAM_TOKEN:
