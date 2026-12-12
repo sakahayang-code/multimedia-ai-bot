@@ -1,4 +1,5 @@
 import { telegram, sendText, sendVideo } from "./telegram.js";
+import { getGeminiKeyPool } from "./gemini.js";
 
 const MAX_TELEGRAM_UPLOAD = 20 * 1024 * 1024;
 const JOB_HEARTBEAT_TIMEOUT_MS = 2 * 60 * 1000;
@@ -359,6 +360,11 @@ export async function handleAutoClipperAgentRoute(request, env, url) {
   if (!env.DB) return json({ ok: false, error: "D1 tidak tersedia." }, 503);
   if (!authorizedAgent(request, env)) return json({ ok: false, error: "Unauthorized" }, 401);
   await ensureClipperTables(env);
+
+  if (url.pathname === "/api/clipper/agent/gemini-keys" && request.method === "GET") {
+    const keys = await getGeminiKeyPool(env);
+    return json({ ok: true, keys }, 200);
+  }
 
   if (url.pathname === "/api/clipper/agent/jobs" && request.method === "GET") {
     const now = Date.now();
