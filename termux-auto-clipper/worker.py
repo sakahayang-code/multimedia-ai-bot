@@ -72,12 +72,13 @@ def _safe_endpoint(url):
     return f"{parts.scheme}://{parts.netloc}{path}"
 
 
-def _format_http_error(error, url):
+def _format_http_error(error, url, body=None):
     """Build a useful HTTP diagnostic while redacting credentials and long bodies."""
-    try:
-        body = error.read().decode("utf-8", "replace").strip()
-    except Exception:
-        body = ""
+    if body is None:
+        try:
+            body = error.read().decode("utf-8", "replace").strip()
+        except Exception:
+            body = ""
     for secret in (GEMINI_KEY, AGENT_TOKEN, TELEGRAM_TOKEN):
         if secret:
             body = body.replace(secret, "[REDACTED]")
@@ -110,8 +111,28 @@ def request_json(url, method="GET", data=None, headers=None, timeout=60):
                 raw = response.read()
                 return json.loads(raw.decode("utf-8")) if raw else {}
         except urllib.error.HTTPError as error:
+            try:
+                error_body = error.read().decode("utf-8", "replace").strip()
+            except Exception:
+                error_body = ""
+            formatted_error = _format_http_error(error, url, error_body)
+            quota_text = error_body.lower()
+            is_gemini_daily_quota = (
+                error.code == 429
+                and "generativelanguage.googleapis.com" in url.lower()
+                and ("quota exceeded" in quota_text or "resource_exhausted" in quota_text)
+                and (
+                    "per day" in quota_text
+                    or "free_tier_requests" in quota_text
+                    or "daily" in quota_text
+                )
+            )
+            if is_gemini_daily_quota:
+                # Daily quota cannot recover with short HTTP retries. Let model
+                # fallback try once per distinct model instead of burning requests.
+                raise RuntimeError("GEMINI_QUOTA_EXCEEDED: " + str(formatted_error)) from None
             if error.code not in RETRYABLE_HTTP_STATUS or attempt >= MAX_HTTP_RETRIES:
-                raise _format_http_error(error, url) from None
+                raise formatted_error from None
             delay = _retry_delay(attempt, error.headers.get("Retry-After") if error.headers else None)
             print(f"HTTP {error.code} pada {_safe_endpoint(url)}; mencoba ulang {attempt + 1}/{MAX_HTTP_RETRIES} dalam {delay:g} detik.")
         except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
@@ -149,6 +170,9 @@ def gemini_generate_content(body, timeout=240):
             f"?key={urllib.parse.quote(GEMINI_KEY)}"
         )
 
+    def is_daily_quota_exceeded(error):
+        return "gemini_quota_exceeded:" in str(error).lower()
+
     def is_model_unavailable(error):
         message = str(error).lower()
         if "http 404" not in message:
@@ -173,10 +197,11 @@ def gemini_generate_content(body, timeout=240):
             {"Content-Type": "application/json"}, timeout=timeout
         )
     except RuntimeError as error:
-        if not is_model_unavailable(error):
+        if not is_model_unavailable(error) and not is_daily_quota_exceeded(error):
             raise
 
         previous_model = GEMINI_MODEL
+        quota_fallback = is_daily_quota_exceeded(error)
         failures = [f"{previous_model}: {error}"]
         candidates = [model for model in FALLBACK_GEMINI_MODELS if model != previous_model]
         for fallback_model in candidates:
@@ -193,10 +218,22 @@ def gemini_generate_content(body, timeout=240):
                 print(f"Gemini berhasil dialihkan ke {fallback_model}.")
                 return result
             except RuntimeError as fallback_error:
-                if not is_model_unavailable(fallback_error):
-                    raise
-                failures.append(f"{fallback_model}: {fallback_error}")
+                if is_model_unavailable(fallback_error):
+                    failures.append(f"{fallback_model}: {fallback_error}")
+                    continue
+                if quota_fallback and is_daily_quota_exceeded(fallback_error):
+                    failures.append(f"{fallback_model}: kuota harian habis")
+                    continue
+                raise
 
+        if quota_fallback:
+            raise RuntimeError(
+                "GEMINI_QUOTA_EXHAUSTED: kuota harian Gemini habis pada model utama "
+                "dan seluruh model cadangan yang dikonfigurasi. Pekerjaan dihentikan "
+                "tanpa mengulang permintaan berulang; coba /clipretry setelah kuota pulih "
+                "atau gunakan API key dengan kuota tersedia. "
+                + " | ".join(failures)[:600]
+            ) from None
         raise RuntimeError(
             "Semua model Gemini cadangan tidak tersedia. "
             + " | ".join(failures)[:900]
