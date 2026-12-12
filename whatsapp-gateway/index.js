@@ -344,11 +344,17 @@ process.on("unhandledRejection", (reason) => {
   logger.error({ err: reason?.message || String(reason) }, "Unhandled Promise Rejection tertangkap (proses tetap aman berjalan)");
 });
 process.on("uncaughtException", (err) => {
-  if (err?.code === "EADDRINUSE") {
-    logger.error({ err: err.message, port: PORT }, "Port sudah dipakai instance gateway lain — proses duplikat keluar bersih agar tidak menjadi zombie");
-    process.exit(1);
-  }
-  logger.error({ err: err?.message || String(err) }, "Uncaught Exception tertangkap (proses tetap aman berjalan)");
+  // Jangan lanjutkan proses setelah exception yang tidak tertangani: state socket,
+  // timer, atau transaksi dapat sudah tidak konsisten. Supervisor runit akan restart.
+  const addressInUse = err?.code === "EADDRINUSE";
+  logger.fatal(
+    { err: err?.stack || err?.message || String(err), port: addressInUse ? PORT : undefined },
+    addressInUse
+      ? "Port gateway sudah dipakai; menghentikan proses agar supervisor dapat menangani restart"
+      : "Uncaught exception; menghentikan proses untuk mencegah gateway berjalan dalam state rusak"
+  );
+  process.exitCode = 1;
+  setTimeout(() => process.exit(1), 100).unref?.();
 });
 
 /**
@@ -860,25 +866,21 @@ class WhatsAppSession {
     const safeContent = (content && typeof content === "object" && "text" in content && typeof content.linkPreview === "undefined")
       ? { ...content, linkPreview: null }
       : content;
-    const attempts = Math.max(1, Math.min(2, Number(maxAttempts) || 1));
-    for (let attempt = 1; attempt <= attempts; attempt++) {
-      try {
-        if (!this.sock) throw new Error("Socket WhatsApp belum aktif");
-        const sent = await withTimeout(this.sock.sendMessage(targetJid, safeContent), timeoutMs, "sendMessage");
-        if (sent?.key?.id) {
-          markBotOutbound(sent.key.id);
-          if (sent.message) saveMessageToCache(sent.key.id, sent.message);
-        }
-        this.lastPongAt = Date.now();
-        this.missedPings = 0;
-        return sent;
-      } catch (err) {
-        lastErr = err;
-        logger.warn({ session: this.id, to: targetJid, attempt, err: err.message }, `[${this.name}] sendMessage percobaan ${attempt} gagal`);
-        if (attempt < attempts) {
-          await new Promise(r => setTimeout(r, 2500));
-        }
+    // sendMessage bukan operasi idempoten. Timeout/putus koneksi tidak membuktikan
+    // pesan gagal terkirim; retry otomatis dapat mengirim pesan yang sama dua kali.
+    try {
+      if (!this.sock) throw new Error("Socket WhatsApp belum aktif");
+      const sent = await withTimeout(this.sock.sendMessage(targetJid, safeContent), timeoutMs, "sendMessage");
+      if (sent?.key?.id) {
+        markBotOutbound(sent.key.id);
+        if (sent.message) saveMessageToCache(sent.key.id, sent.message);
       }
+      this.lastPongAt = Date.now();
+      this.missedPings = 0;
+      return sent;
+    } catch (err) {
+      lastErr = err;
+      logger.warn({ session: this.id, to: targetJid, err: err.message }, `[${this.name}] sendMessage gagal; tidak diulang otomatis untuk mencegah duplikasi`);
     }
     const errMsg = String(lastErr?.message || "");
     if (/timeout|closed|connection|socket|stream|not open/i.test(errMsg) && this.hasSavedSession()) {
