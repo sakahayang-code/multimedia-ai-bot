@@ -57,6 +57,7 @@ if [ "$REPLACE" != "no" ]; then
   read -r -s -p "CLIPPER_AGENT_TOKEN: " AGENT_TOKEN; echo
   read -r -s -p "GEMINI_API_KEY: " GEMINI_KEY; echo
   read -r -s -p "TELEGRAM_BOT_TOKEN: " TELEGRAM_TOKEN; echo
+  read -r -p "Path file cookies YouTube (opsional, Enter untuk melewati): " YTDLP_COOKIES_FILE
 
   for pair in "CLIPPER_AGENT_TOKEN:$AGENT_TOKEN" "GEMINI_API_KEY:$GEMINI_KEY" "TELEGRAM_BOT_TOKEN:$TELEGRAM_TOKEN"; do
     if [ -z "${pair#*:}" ]; then echo "ERROR: Semua token wajib diisi."; exit 1; fi
@@ -69,9 +70,10 @@ if [ "$REPLACE" != "no" ]; then
     printf 'export GEMINI_API_KEY=%q\n' "$GEMINI_KEY"
     printf 'export TELEGRAM_BOT_TOKEN=%q\n' "$TELEGRAM_TOKEN"
     printf 'export GEMINI_MODEL=%q\n' "gemini-3.5-flash-lite"
+    printf 'export YTDLP_COOKIES_FILE=%q\\n' "$YTDLP_COOKIES_FILE"
   } > "$CONFIG_FILE"
   chmod 600 "$CONFIG_FILE"
-  unset AGENT_TOKEN GEMINI_KEY TELEGRAM_TOKEN
+  unset AGENT_TOKEN GEMINI_KEY TELEGRAM_TOKEN YTDLP_COOKIES_FILE
 fi
 
 cat > "$CLIPPER_DIR/run.sh" <<'RUNNER'
