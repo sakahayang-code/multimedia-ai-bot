@@ -214,5 +214,66 @@ class LeaseSafetyTests(unittest.TestCase):
         self.assertTrue(payload["error"].startswith("yt-dlp failed: "))
 
 
+    def test_daily_gemini_quota_is_not_retried(self):
+        calls = []
+        body = b'{"error":{"message":"Quota exceeded for metric generate_content_free_tier_requests; per day limit exceeded"}}'
+
+        def fake_urlopen(req, timeout=60):
+            calls.append(req)
+            raise WORKER.urllib.error.HTTPError(
+                req.full_url, 429, "Too Many Requests", {}, __import__("io").BytesIO(body)
+            )
+
+        with patch.object(WORKER.urllib.request, "urlopen", side_effect=fake_urlopen), \\
+             patch.object(WORKER.time, "sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "GEMINI_QUOTA_EXCEEDED"):
+                WORKER.request_json(
+                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-test:generateContent"
+                )
+        self.assertEqual(len(calls), 1)
+        sleep.assert_not_called()
+
+    def test_daily_quota_tries_each_configured_fallback_once(self):
+        original_model = WORKER.GEMINI_MODEL
+        original_candidates = WORKER.FALLBACK_GEMINI_MODELS
+        WORKER.GEMINI_MODEL = "gemini-primary"
+        WORKER.FALLBACK_GEMINI_MODELS = ("gemini-fallback-a", "gemini-fallback-b")
+        calls = []
+
+        def fake_request(url, method, data, headers, timeout):
+            calls.append(url)
+            if "gemini-fallback-b" in url:
+                return {"ok": True}
+            raise RuntimeError("GEMINI_QUOTA_EXCEEDED: daily quota exceeded")
+
+        try:
+            with patch.object(WORKER, "request_json", side_effect=fake_request):
+                result = WORKER.gemini_generate_content(b"{}")
+            self.assertEqual(result, {"ok": True})
+            self.assertEqual(len(calls), 3)
+            self.assertIn("gemini-fallback-a", calls[1])
+            self.assertIn("gemini-fallback-b", calls[2])
+            self.assertEqual(WORKER.GEMINI_MODEL, "gemini-fallback-b")
+        finally:
+            WORKER.GEMINI_MODEL = original_model
+            WORKER.FALLBACK_GEMINI_MODELS = original_candidates
+
+    def test_all_daily_quotas_return_clear_terminal_error(self):
+        original_model = WORKER.GEMINI_MODEL
+        original_candidates = WORKER.FALLBACK_GEMINI_MODELS
+        WORKER.GEMINI_MODEL = "gemini-primary"
+        WORKER.FALLBACK_GEMINI_MODELS = ("gemini-fallback-a",)
+        try:
+            with patch.object(
+                WORKER, "request_json",
+                side_effect=RuntimeError("GEMINI_QUOTA_EXCEEDED: daily quota exceeded")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "GEMINI_QUOTA_EXHAUSTED"):
+                    WORKER.gemini_generate_content(b"{}")
+        finally:
+            WORKER.GEMINI_MODEL = original_model
+            WORKER.FALLBACK_GEMINI_MODELS = original_candidates
+
+
 if __name__ == "__main__":
     unittest.main()
