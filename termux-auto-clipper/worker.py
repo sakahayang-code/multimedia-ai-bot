@@ -6,6 +6,7 @@ WORKER_URL = os.environ.get("CLIPPER_WORKER_URL", "").rstrip("/")
 AGENT_TOKEN = os.environ.get("CLIPPER_AGENT_TOKEN", "")
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_KEYS = []
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 FALLBACK_GEMINI_MODELS = ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash-lite")
 POLL_SECONDS = max(3, int(os.environ.get("CLIPPER_POLL_SECONDS", "8")))
@@ -79,7 +80,7 @@ def _format_http_error(error, url, body=None):
             body = error.read().decode("utf-8", "replace").strip()
         except Exception:
             body = ""
-    for secret in (GEMINI_KEY, AGENT_TOKEN, TELEGRAM_TOKEN):
+    for secret in tuple(dict.fromkeys([GEMINI_KEY, *GEMINI_KEYS, AGENT_TOKEN, TELEGRAM_TOKEN])):
         if secret:
             body = body.replace(secret, "[REDACTED]")
     body = re.sub(r"(?i)(key=)[^&\s]+", r"\1[REDACTED]", body)
@@ -160,14 +161,40 @@ def available_gemini_models(models, candidates):
     return available
 
 
-def gemini_generate_content(body, timeout=240):
-    """Call Gemini and fall back across current models when the configured model is unavailable."""
-    global GEMINI_MODEL
+def load_gemini_keys():
+    """Fetch the complete Gemini key pool from the authenticated Cloudflare agent endpoint."""
+    global GEMINI_KEYS, GEMINI_KEY
+    result = request_json(
+        WORKER_URL + "/api/clipper/agent/gemini-keys",
+        headers={"Authorization": "Bearer " + AGENT_TOKEN},
+        timeout=30,
+    )
+    keys = result.get("keys", [])
+    if not isinstance(keys, list):
+        raise RuntimeError("Server mengembalikan daftar Gemini API key yang tidak valid.")
+    clean = list(dict.fromkeys(str(key).strip() for key in keys if isinstance(key, str) and len(key.strip()) >= 15))
+    if not clean and GEMINI_KEY:
+        clean = [GEMINI_KEY]
+    if not clean:
+        raise RuntimeError("Tidak ada Gemini API key yang tersedia untuk Auto Clipper.")
+    GEMINI_KEYS = clean
+    GEMINI_KEY = clean[0]
+    print(f"Pool Gemini Auto Clipper dimuat: {len(GEMINI_KEYS)} API key tersedia.")
+    return GEMINI_KEYS
 
-    def endpoint(model):
+
+def gemini_generate_content(body, timeout=240):
+    """Try every configured Gemini key and each supported fallback model before failing."""
+    global GEMINI_MODEL
+    keys = list(GEMINI_KEYS) or ([GEMINI_KEY] if GEMINI_KEY else [])
+    if not keys:
+        load_gemini_keys()
+        keys = list(GEMINI_KEYS)
+
+    def endpoint(model, key):
         return (
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            f"?key={urllib.parse.quote(GEMINI_KEY)}"
+            f"?key={urllib.parse.quote(key)}"
         )
 
     def is_daily_quota_exceeded(error):
@@ -177,67 +204,57 @@ def gemini_generate_content(body, timeout=240):
         message = str(error).lower()
         if "http 404" not in message:
             return False
-        # Gemini's retired-model response is explicit. Do not treat a generic
-        # endpoint/resource 404 (for example, "endpoint not found") as a model error.
         if "no longer available" in message and "model" in message:
             return True
         if "model is not available" in message or "model not available" in message:
             return True
-        return (
-            "models/" in message
-            and (
-                "is not found for api version" in message
-                or "is not supported for generatecontent" in message
-            )
+        return "models/" in message and (
+            "is not found for api version" in message
+            or "is not supported for generatecontent" in message
         )
 
-    try:
-        return request_json(
-            endpoint(GEMINI_MODEL), "POST", body,
-            {"Content-Type": "application/json"}, timeout=timeout
-        )
-    except RuntimeError as error:
-        if not is_model_unavailable(error) and not is_daily_quota_exceeded(error):
-            raise
-
-        previous_model = GEMINI_MODEL
-        quota_fallback = is_daily_quota_exceeded(error)
-        failures = [f"{previous_model}: {error}"]
-        candidates = [model for model in FALLBACK_GEMINI_MODELS if model != previous_model]
-        for fallback_model in candidates:
-            print(
-                f"Model Gemini {GEMINI_MODEL} tidak tersedia; "
-                f"mencoba model cadangan {fallback_model}."
-            )
+    failures = []
+    candidates = list(dict.fromkeys([GEMINI_MODEL, *FALLBACK_GEMINI_MODELS]))
+    for key_index, api_key in enumerate(keys, 1):
+        key_succeeded = False
+        for model in candidates:
             try:
                 result = request_json(
-                    endpoint(fallback_model), "POST", body,
+                    endpoint(model, api_key), "POST", body,
                     {"Content-Type": "application/json"}, timeout=timeout
                 )
-                GEMINI_MODEL = fallback_model
-                print(f"Gemini berhasil dialihkan ke {fallback_model}.")
+                GEMINI_MODEL = model
+                key_succeeded = True
+                if key_index > 1:
+                    print(f"Gemini Auto Clipper berhasil beralih ke API key #{key_index}.")
+                if model != candidates[0]:
+                    print(f"Gemini Auto Clipper menggunakan model cadangan {model}.")
                 return result
-            except RuntimeError as fallback_error:
-                if is_model_unavailable(fallback_error):
-                    failures.append(f"{fallback_model}: {fallback_error}")
+            except RuntimeError as error:
+                if is_model_unavailable(error):
+                    failures.append(f"key#{key_index}/{model}: model tidak tersedia")
                     continue
-                if quota_fallback and is_daily_quota_exceeded(fallback_error):
-                    failures.append(f"{fallback_model}: kuota harian habis")
-                    continue
+                if is_daily_quota_exceeded(error):
+                    failures.append(f"key#{key_index}/{model}: kuota harian habis")
+                    # Daily quota applies to the key's owning Google Cloud project;
+                    # skip remaining models for this key and try the next key.
+                    break
+                if "http 429" in str(error).lower():
+                    failures.append(f"key#{key_index}/{model}: rate limit sementara")
+                    break
+                if "http 401" in str(error).lower() or "api key not valid" in str(error).lower():
+                    failures.append(f"key#{key_index}: autentikasi ditolak")
+                    break
                 raise
+        if key_succeeded:
+            break
 
-        if quota_fallback:
-            raise RuntimeError(
-                "GEMINI_QUOTA_EXHAUSTED: kuota harian Gemini habis pada model utama "
-                "dan seluruh model cadangan yang dikonfigurasi. Pekerjaan dihentikan "
-                "tanpa mengulang permintaan berulang; coba /clipretry setelah kuota pulih "
-                "atau gunakan API key dengan kuota tersedia. "
-                + " | ".join(failures)[:600]
-            ) from None
+    if failures and all("kuota harian habis" in item or "rate limit sementara" in item or "autentikasi ditolak" in item or "model tidak tersedia" in item for item in failures):
         raise RuntimeError(
-            "Semua model Gemini cadangan tidak tersedia. "
-            + " | ".join(failures)[:900]
+            "GEMINI_QUOTA_EXHAUSTED: seluruh API key/model yang tersedia sudah dicoba; "
+            "tidak ada kuota atau model yang dapat digunakan. " + " | ".join(failures)[:700]
         ) from None
+    raise RuntimeError("Semua API key/model Gemini gagal. " + " | ".join(failures)[:700]) from None
 
 def download_source(job, folder):
     target = os.path.join(folder, "source.mp4")
@@ -674,7 +691,7 @@ def cleanup_completed_job_folders():
 
 def main():
     global ACTIVE_LEASE_LOST_EVENT
-    missing = [name for name, value in [("CLIPPER_WORKER_URL",WORKER_URL),("CLIPPER_AGENT_TOKEN",AGENT_TOKEN),("GEMINI_API_KEY",GEMINI_KEY)] if not value]
+    missing = [name for name, value in [("CLIPPER_WORKER_URL",WORKER_URL),("CLIPPER_AGENT_TOKEN",AGENT_TOKEN)] if not value]
     if missing:
         raise SystemExit("Konfigurasi belum lengkap: " + ", ".join(missing))
     for binary in ("ffmpeg","ffprobe","yt-dlp"):
@@ -682,11 +699,19 @@ def main():
             raise SystemExit(f"Perintah {binary} belum terpasang.")
     print("AI Auto Clipper Termux aktif. Tekan Ctrl+C untuk berhenti.")
     cleanup_completed_job_folders()
+    try:
+        load_gemini_keys()
+    except Exception as error:
+        print("Gagal memuat pool Gemini:", error)
     while True:
         try:
             data = request_json(WORKER_URL + "/api/clipper/agent/jobs",headers={"Authorization":"Bearer "+AGENT_TOKEN},timeout=30)
             job = data.get("job")
             if job:
+                try:
+                    load_gemini_keys()
+                except Exception as key_error:
+                    print("Gagal memperbarui pool Gemini; menggunakan key yang sudah dimuat:", key_error)
                 print("Memproses job", job["id"], job["sourceType"])
                 stop_heartbeat = threading.Event()
                 lease_lost = threading.Event()
