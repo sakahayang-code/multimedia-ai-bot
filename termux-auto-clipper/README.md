@@ -58,6 +58,24 @@ export GEMINI_MODEL="gemini-3.5-flash-lite"
 
 Lalu jalankan python worker.py.
 
+### Cookies YouTube untuk pemeriksaan anti-bot (opsional)
+
+Jika YouTube menampilkan pesan `Sign in to confirm you're not a bot`, ekspor cookies dari sesi browser YouTube milik Anda ke file format Netscape cookies di penyimpanan privat Termux. Jangan kirim file ini ke siapa pun, jangan masukkan isinya ke chat, dan jangan commit ke GitHub.
+
+Saat menjalankan installer, isi prompt `Path file cookies YouTube` dengan path file lokal (atau tekan Enter untuk melewati). Jika konfigurasi sudah ada, tambahkan baris berikut ke `~/.config/multimedia-ai-bot/clipper.env` dengan path yang benar:
+
+```bash
+export YTDLP_COOKIES_FILE="$HOME/cookies-youtube.txt"
+```
+
+Pastikan file benar-benar ada dan batasi izinnya:
+
+```bash
+chmod 600 "$HOME/cookies-youtube.txt"
+```
+
+Worker mencoba unduh normal terlebih dahulu. Hanya ketika YouTube meminta login/verifikasi anti-bot, worker mencoba ulang dengan file cookies tersebut. Cookies tidak diperlukan untuk video yang bisa diunduh tanpa autentikasi. Jika pemeriksaan tetap gagal, perbarui/ekspor ulang cookies dari sesi yang masih aktif dan pastikan akun tersebut berhak menonton videonya.
+
 ## Alur penggunaan
 
 1. Kirim /clip lalu unggah video Telegram (maksimum unduhan Bot API 20 MB), atau kirim /clip https://youtu.be/....
@@ -126,7 +144,7 @@ Worker otomatis mencoba ulang hingga 3 kali untuk gangguan jaringan sementara da
 - D1 tidak tersedia: pastikan binding D1 DB dikonfigurasi pada Worker.
 - Tidak ada job diproses: pastikan webhook Telegram menuju Worker dan kirim perintah /clip.
 - ffmpeg/ffprobe tidak ditemukan: jalankan pkg install ffmpeg.
-- YouTube gagal diekstrak: pastikan `deno --version` menunjukkan Deno 2.3.0 atau lebih baru dan `yt-dlp-ejs` terpasang. Jalankan `pkg install deno -y` lalu `python -m pip install -U "yt-dlp[default]"`. Worker secara eksplisit mengaktifkan Deno dan mengulang kegagalan jaringan/fragmen yang bersifat sementara. Jika pesan YouTube menyebut 403, bot-check, atau perlu login, runtime JavaScript bukan penyebabnya; gunakan sumber video yang dapat diakses publik atau sumber Telegram yang Anda miliki izin untuk diproses.
+- YouTube gagal diekstrak: pastikan `deno --version` menunjukkan Deno 2.3.0 atau lebih baru dan `yt-dlp-ejs` terpasang. Jalankan `pkg install deno -y` lalu `python -m pip install -U "yt-dlp[default]"`. Worker secara eksplisit mengaktifkan Deno dan mengulang kegagalan jaringan/fragmen yang bersifat sementara. Jika muncul pesan `Sign in to confirm you're not a bot`, konfigurasi `YTDLP_COOKIES_FILE` seperti bagian cookies di atas; jangan pernah membagikan file cookies. Jika tidak menggunakan cookies, worker akan memberi pesan konfigurasi yang jelas. Cookies yang kedaluwarsa atau akun yang tidak berhak menonton video tetap akan ditolak.
 - yt-dlp tidak ditemukan: jalankan `python -m pip install -U "yt-dlp[default]"`.
 - Gemini gagal: periksa API key, kuota, billing, dan ketersediaan model.
 - Konfigurasi lokal tersimpan di ~/.config/multimedia-ai-bot/clipper.env; jangan unggah atau kirim file tersebut.
