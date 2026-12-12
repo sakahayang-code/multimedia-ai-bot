@@ -22,8 +22,10 @@ class NetworkRetryTests(unittest.TestCase):
             import io
             return io.BytesIO(b'{"ok":true}')
 
-        with patch.object(WORKER.urllib.request, "urlopen", side_effect=fake_urlopen), \
-             patch.object(WORKER.time, "sleep") as sleep:
+        with (
+            patch.object(WORKER.urllib.request, "urlopen", side_effect=fake_urlopen),
+            patch.object(WORKER.time, "sleep") as sleep,
+        ):
             result = WORKER.request_json("https://example.test/api")
         self.assertEqual(result, {"ok": True})
         self.assertEqual(len(calls), 2)
