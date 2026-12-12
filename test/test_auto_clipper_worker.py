@@ -237,16 +237,20 @@ class LeaseSafetyTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         sleep.assert_not_called()
 
-    def test_daily_quota_tries_each_configured_fallback_once(self):
+    def test_daily_quota_rotates_to_next_api_key(self):
         original_model = WORKER.GEMINI_MODEL
         original_candidates = WORKER.FALLBACK_GEMINI_MODELS
+        original_keys = WORKER.GEMINI_KEYS
+        original_key = WORKER.GEMINI_KEY
         WORKER.GEMINI_MODEL = "gemini-primary"
         WORKER.FALLBACK_GEMINI_MODELS = ("gemini-fallback-a", "gemini-fallback-b")
+        WORKER.GEMINI_KEYS = ["AIza" + "A" * 30, "AIza" + "B" * 30]
+        WORKER.GEMINI_KEY = WORKER.GEMINI_KEYS[0]
         calls = []
 
         def fake_request(url, method, data, headers, timeout):
             calls.append(url)
-            if "gemini-fallback-b" in url:
+            if "key=" + WORKER.GEMINI_KEYS[1] in url:
                 return {"ok": True}
             raise RuntimeError("GEMINI_QUOTA_EXCEEDED: daily quota exceeded")
 
@@ -254,13 +258,15 @@ class LeaseSafetyTests(unittest.TestCase):
             with patch.object(WORKER, "request_json", side_effect=fake_request):
                 result = WORKER.gemini_generate_content(b"{}")
             self.assertEqual(result, {"ok": True})
-            self.assertEqual(len(calls), 3)
-            self.assertIn("gemini-fallback-a", calls[1])
-            self.assertIn("gemini-fallback-b", calls[2])
-            self.assertEqual(WORKER.GEMINI_MODEL, "gemini-fallback-b")
+            self.assertEqual(len(calls), 2)
+            self.assertIn("gemini-primary", calls[0])
+            self.assertIn("gemini-primary", calls[1])
+            self.assertIn(WORKER.GEMINI_KEYS[1], calls[1])
         finally:
             WORKER.GEMINI_MODEL = original_model
             WORKER.FALLBACK_GEMINI_MODELS = original_candidates
+            WORKER.GEMINI_KEYS = original_keys
+            WORKER.GEMINI_KEY = original_key
 
     def test_all_daily_quotas_return_clear_terminal_error(self):
         original_model = WORKER.GEMINI_MODEL
