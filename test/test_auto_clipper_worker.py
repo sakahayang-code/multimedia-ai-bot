@@ -226,8 +226,10 @@ class LeaseSafetyTests(unittest.TestCase):
                 req.full_url, 429, "Too Many Requests", {}, __import__("io").BytesIO(body)
             )
 
-        with patch.object(WORKER.urllib.request, "urlopen", side_effect=fake_urlopen), \\
-             patch.object(WORKER.time, "sleep") as sleep:
+        with (
+            patch.object(WORKER.urllib.request, "urlopen", side_effect=fake_urlopen),
+            patch.object(WORKER.time, "sleep") as sleep,
+        ):
             with self.assertRaisesRegex(RuntimeError, "GEMINI_QUOTA_EXCEEDED"):
                 WORKER.request_json(
                     "https://generativelanguage.googleapis.com/v1beta/models/gemini-test:generateContent"
