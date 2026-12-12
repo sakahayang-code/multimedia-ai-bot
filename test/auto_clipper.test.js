@@ -606,3 +606,41 @@ test("finish cannot mark an expired processing lease as completed", async () => 
   assert.deepEqual(await response.json(), { ok: true, completed: false });
   assert.equal(job.status, "failed");
 });
+
+
+test("authenticated clipper agent receives all configured Gemini keys without caching", async () => {
+  const primary = "AIza" + "A".repeat(30);
+  const backupA = "AIza" + "B".repeat(30);
+  const backupB = "AIza" + "C".repeat(30);
+  const DB = {
+    prepare(sql) {
+      return {
+        bind() { return this; },
+        async run() { return { meta: { changes: 1 } }; },
+        async first() {
+          if (sql.includes("gemini_api_key")) return { value: primary };
+          if (sql.includes("gemini_backup_keys")) return { value: JSON.stringify([backupA, backupB, primary]) };
+          return null;
+        },
+        async all() { return { results: [] }; }
+      };
+    }
+  };
+  const env = { DB, CLIPPER_AGENT_TOKEN: "agent-secret" };
+  const req = new Request("https://example.workers.dev/api/clipper/agent/gemini-keys", {
+    headers: { Authorization: "Bearer agent-secret" }
+  });
+  const response = await handleAutoClipperAgentRoute(
+    req, env, new URL(req.url)
+  );
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual((await response.json()).keys, [primary, backupA, backupB]);
+});
+
+test("Gemini key pool endpoint rejects unauthenticated clipper agents", async () => {
+  const env = { DB: { prepare() { throw new Error("D1 must not be queried"); } }, CLIPPER_AGENT_TOKEN: "agent-secret" };
+  const req = new Request("https://example.workers.dev/api/clipper/agent/gemini-keys");
+  const response = await handleAutoClipperAgentRoute(req, env, new URL(req.url));
+  assert.equal(response.status, 401);
+});
