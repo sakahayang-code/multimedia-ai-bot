@@ -259,7 +259,41 @@ def gemini_generate_content(body, timeout=240):
 def download_source(job, folder):
     target = os.path.join(folder, "source.mp4")
     if job["sourceType"] == "youtube":
-        run(["yt-dlp", "--no-playlist", "--js-runtimes", "deno", "--retries", "10", "--fragment-retries", "10", "--extractor-retries", "3", "--socket-timeout", "30", "--max-filesize", "1G", "-f", "bv*[height<=1080]+ba/b[height<=1080]", "--merge-output-format", "mp4", "-o", target, job["sourceValue"]], timeout=1800)
+        common = [
+            "yt-dlp", "--no-playlist", "--js-runtimes", "deno",
+            "--retries", "10", "--fragment-retries", "10",
+            "--extractor-retries", "3", "--socket-timeout", "30",
+            "--max-filesize", "1G", "--merge-output-format", "mp4",
+            "-o", target,
+        ]
+        strategies = [
+            ["-f", "bv*[height<=1080]+ba/b[height<=1080]"],
+            ["--force-ipv4", "-f", "bv*[height<=720]+ba/b[height<=720]"],
+            ["--extractor-args", "youtube:player_client=android",
+             "-f", "b[height<=720]/b"],
+        ]
+        last_error = None
+        for attempt, options in enumerate(strategies, 1):
+            try:
+                run(common + options + [job["sourceValue"]], timeout=1800)
+                last_error = None
+                break
+            except RuntimeError as error:
+                last_error = error
+                message = str(error).lower()
+                if "403" not in message and "forbidden" not in message:
+                    raise
+                if attempt < len(strategies):
+                    print(
+                        f"YouTube menolak unduhan (HTTP 403); "
+                        f"mencoba metode alternatif {attempt + 1}/{len(strategies)}."
+                    )
+        if last_error is not None:
+            raise RuntimeError(
+                "YouTube tetap menolak unduhan (HTTP 403) setelah 3 metode. "
+                "Perbarui yt-dlp dan coba tautan lain; beberapa video memerlukan "
+                "akses/cookie akun atau dibatasi oleh YouTube. Detail: " + str(last_error)
+            ) from None
     elif job["sourceType"] == "telegram_file":
         if not TELEGRAM_TOKEN:
             raise RuntimeError("TELEGRAM_BOT_TOKEN belum dikonfigurasi pada Termux.")
