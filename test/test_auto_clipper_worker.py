@@ -7,6 +7,8 @@ WORKER_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "termux-a
 SPEC = importlib.util.spec_from_file_location("auto_clipper_worker", WORKER_PATH)
 WORKER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(WORKER)
+WORKER.GEMINI_KEYS = ["AIza" + "T" * 30]
+WORKER.GEMINI_KEY = WORKER.GEMINI_KEYS[0]
 
 
 class NetworkRetryTests(unittest.TestCase):
