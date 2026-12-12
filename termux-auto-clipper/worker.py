@@ -272,12 +272,12 @@ def download_source(job, folder):
             ["--extractor-args", "youtube:player_client=android",
              "-f", "b[height<=720]/b"],
         ]
-        def is_youtube_access_challenge(error):
+        def is_youtube_bot_challenge(error):
             message = str(error).lower()
             return any(marker in message for marker in (
                 "sign in to confirm", "not a bot", "confirm you're not a bot",
                 "confirm you are not a bot", "cookies are required",
-                "login required", "http 403", "forbidden",
+                "login required",
             ))
 
         # YouTube may require an authenticated session after detecting automated
@@ -296,7 +296,7 @@ def download_source(job, folder):
                 break
             except RuntimeError as error:
                 last_error = error
-                if is_youtube_access_challenge(error):
+                if is_youtube_bot_challenge(error):
                     if not cookies_mode:
                         if not cookies_file:
                             raise RuntimeError(
@@ -329,7 +329,7 @@ def download_source(job, folder):
                             break
                         except RuntimeError as cookie_error:
                             last_error = cookie_error
-                            if not is_youtube_access_challenge(cookie_error):
+                            if not is_youtube_bot_challenge(cookie_error):
                                 raise
                             print(
                                 "Cookies belum melewati verifikasi YouTube; "
